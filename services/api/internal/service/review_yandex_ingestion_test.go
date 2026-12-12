@@ -20,8 +20,8 @@ func TestReviewFromMap_YandexKeepsPublicationDateSeparateFromIngestion(t *testin
 	unknown := reviewFromMap(map[string]interface{}{"id": "unknown", "date": "давно", "rating": 5}, "business", "yandex_business")
 	assert.NotContains(t, unknown.PlatformMeta, apiplatform.YandexReviewPublishedAtKey)
 	cfg := apiplatform.ReviewAutopilotFromSettings(nil)
-	assert.False(t, autopilotShouldPublish(cfg, unknown, "Спасибо!", false))
+	assert.False(t, autopilotShouldPublish(cfg, unknown, "Спасибо!", false, ""))
 	current := reviewFromMap(map[string]interface{}{"id": "new", "created_at": time.Now().Add(-time.Hour).Format(time.RFC3339), "rating": 5}, "business", "yandex_business")
 	current.ReplyStatus = domain.ReviewReplyStatusPending
-	assert.True(t, autopilotShouldPublish(cfg, current, "Спасибо!", false))
+	assert.True(t, autopilotShouldPublish(cfg, current, "Спасибо!", false, ""))
 }

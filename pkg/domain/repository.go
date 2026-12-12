@@ -513,19 +513,22 @@ type ReviewRepository interface {
 	// read-only GET /businesses/{id}/presence-health aggregate endpoint.
 	ListForRatingStats(ctx context.Context, businessID string) ([]Review, error)
 
-	// ListPendingWithoutDraft excludes status="generating" so concurrent passes don't double-call the LLM.
+	// ListPendingWithoutDraft excludes active claims and permanent failures.
 	ListPendingWithoutDraft(ctx context.Context, businessID, platform string, limit int) ([]Review, error)
 
 	ListRepliedExamples(ctx context.Context, businessID, platform string, limit int) ([]Review, error)
 
 	// ClaimDraftForGenerating atomically transitions a review to
 	// status="generating" only if its draft_status is currently absent, empty,
-	// or "failed" (the predicate ListPendingWithoutDraft selects on). It returns
+	// "failed", or a stale "generating" claim. It returns
 	// claimed=true when this caller won the row and may proceed to the LLM;
 	// claimed=false means another concurrent pass already claimed it, so the
 	// caller must skip the review (no orchestrator call). This compare-and-swap
 	// is what stops two overlapping sync passes from drafting one review twice.
 	ClaimDraftForGenerating(ctx context.Context, id string) (claimed bool, err error)
+
+	// FailDraftPermanently records a failed draft that needs a manual retry.
+	FailDraftPermanently(ctx context.Context, id, message string) error
 
 	// UpdateDraft writes draft_* atomically; the ready/failed transitions persist
 	// the outcome after the LLM call. needsReview is persisted alongside a "ready"

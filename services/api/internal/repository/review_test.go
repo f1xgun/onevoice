@@ -815,3 +815,158 @@ func TestReviewUpsert_VKAuthorRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewPermanentFailureDoesNotStarveQueue(t *testing.T) {
+	r := NewReviewRepository(setupMongoTestDB(t)).(*reviewRepository)
+	ctx := context.Background()
+	for i, id := range []string{"older", "invalid"} {
+		require.NoError(t, r.Upsert(ctx, &domain.Review{ID: id, ExternalID: id, BusinessID: "biz", Platform: "vk", ReplyStatus: "pending", CreatedAt: time.Unix(int64(i), 0)}))
+	}
+	require.NoError(t, r.FailDraftPermanently(ctx, "invalid", "bad request"))
+	row, err := r.GetByID(ctx, "invalid")
+	require.NoError(t, err)
+	require.True(t, row.DraftPermanentError)
+	require.Equal(t, "failed", row.DraftStatus)
+	rows, err := r.ListPendingWithoutDraft(ctx, "biz", "", 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "older", rows[0].ID)
+	require.NoError(t, r.PrepareRegeneration(ctx, "biz", "invalid"))
+	rows, err = r.ListPendingWithoutDraft(ctx, "biz", "", 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "invalid", rows[0].ID)
+}
+
+func TestDraftClaimRecovery(t *testing.T) {
+	db := setupMongoTestDB(t)
+	r := NewReviewRepository(db).(*reviewRepository)
+	ctx := context.Background()
+	for _, id := range []string{"legacy", "stale", "fresh"} {
+		doc := bson.M{"_id": id, "business_id": "biz", "reply_status": "pending", "draft_status": "generating"}
+		switch id {
+		case "stale":
+			doc["draft_started_at"] = time.Now().Add(-11 * time.Minute)
+		case "fresh":
+			doc["draft_started_at"] = time.Now().Add(-9 * time.Minute)
+		}
+		_, err := db.Collection("reviews").InsertOne(ctx, doc)
+		require.NoError(t, err)
+	}
+	rows, err := r.ListPendingWithoutDraft(ctx, "biz", "", 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	for _, id := range []string{"legacy", "stale"} {
+		won, err := r.ClaimDraftForGenerating(ctx, id)
+		require.NoError(t, err)
+		require.True(t, won)
+		stored, err := r.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.WithinDuration(t, time.Now(), stored.DraftStartedAt, time.Minute)
+		require.ErrorIs(t, r.PrepareRegeneration(ctx, "biz", id), domain.ErrReviewAlreadyAnswered)
+		_, err = db.Collection("reviews").UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{"draft_started_at": time.Now().Add(-11 * time.Minute), "auto_reply_deferred": true}})
+		require.NoError(t, err)
+		require.NoError(t, r.PrepareRegeneration(ctx, "biz", id))
+	}
+	won, err := r.ClaimDraftForGenerating(ctx, "fresh")
+	require.NoError(t, err)
+	require.False(t, won)
+}
+
+func TestReviewDispositionClearsDraftMarkers(t *testing.T) {
+	db := setupMongoTestDB(t)
+	r := NewReviewRepository(db).(*reviewRepository)
+	ctx := context.Background()
+	for _, id := range []string{"skip", "send", "sync"} {
+		_, err := db.Collection("reviews").InsertOne(ctx, bson.M{
+			"_id": id, "external_id": id, "platform": "vk", "business_id": "biz", "reply_status": "pending",
+			"draft_started_at": time.Now(), "auto_reply_deferred": true,
+		})
+		require.NoError(t, err)
+		switch id {
+		case "skip":
+			require.NoError(t, r.SkipPending(ctx, "biz", id))
+		case "send":
+			require.NoError(t, r.UpdateReply(ctx, id, "OK", "replied", nil))
+		case "sync":
+			require.NoError(t, r.Upsert(ctx, &domain.Review{ExternalID: id, Platform: "vk", BusinessID: "biz", ReplyStatus: "replied"}))
+		}
+		var doc bson.M
+		require.NoError(t, db.Collection("reviews").FindOne(ctx, bson.M{"_id": id}).Decode(&doc))
+		assert.NotContains(t, doc, "draft_started_at")
+		assert.NotContains(t, doc, "auto_reply_deferred")
+	}
+}
+
+func TestReviewPublishClaimAndOwnedCompletion(t *testing.T) {
+	db := setupMongoTestDB(t)
+	r := NewReviewRepository(db).(*reviewRepository)
+	ctx := context.Background()
+	row := &domain.Review{ID: "r", BusinessID: "biz", ExternalID: "ext", Platform: "vk", ReplyStatus: "pending"}
+	require.NoError(t, r.Upsert(ctx, row))
+	other := *row
+	other.BusinessID = "other"
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &other, "wrong", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	errs := make(chan error, 2)
+	for _, owner := range []string{"one", "two"} {
+		go func() { errs <- r.ClaimReplyForPublishing(ctx, row, owner, "text", "key") }()
+	}
+	winners := 0
+	for range 2 {
+		if err := <-errs; err == nil {
+			winners++
+		} else {
+			require.ErrorIs(t, err, domain.ErrReviewAlreadyAnswered)
+		}
+	}
+	require.Equal(t, 1, winners)
+	claimed, err := r.GetByID(ctx, row.ID)
+	require.NoError(t, err)
+	require.Equal(t, "publishing", claimed.ReplyStatus)
+	require.NoError(t, r.StampReplyDispatchApprovalID(ctx, row.BusinessID, row.Platform, row.ExternalID, "unrelated"))
+	inFlight, err := r.GetByID(ctx, row.ID)
+	require.NoError(t, err)
+	require.Equal(t, "key", inFlight.DispatchApprovalID)
+	require.Equal(t, "text", inFlight.ReplyText)
+	require.WithinDuration(t, time.Now(), claimed.ReplyClaimedAt, time.Minute)
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	_, err = db.Collection("reviews").UpdateOne(ctx, bson.M{"_id": row.ID}, bson.M{"$set": bson.M{"reply_claimed_at": time.Now().Add(-6 * time.Minute)}})
+	require.NoError(t, err)
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key"))
+	require.ErrorIs(t, r.CompleteReply(ctx, row.ID, claimed.ReplyPublishOwner, "text", "replied", "key", nil), domain.ErrReviewAlreadyAnswered)
+	require.NoError(t, r.CompleteReply(ctx, row.ID, "next", "text", "error", "key", nil))
+	failed, err := r.GetByID(ctx, row.ID)
+	require.NoError(t, err)
+	require.Equal(t, "error", failed.ReplyStatus)
+	require.Equal(t, "key", failed.DispatchApprovalID)
+	require.Empty(t, failed.ReplyPublishOwner)
+	older := *failed
+	older.DispatchApprovalID = ""
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &older, "stale", "text", "old-key"), domain.ErrReviewAlreadyAnswered)
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, failed, "retry", "edited", "new-key"))
+	require.NoError(t, r.CompleteReply(ctx, row.ID, "retry", "edited", "replied", "new-key", &domain.ReviewDraftFeedback{EditDistance: 3}))
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, failed, "late", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	got, err := r.GetByID(ctx, row.ID)
+	require.NoError(t, err)
+	require.Equal(t, "replied", got.ReplyStatus)
+	require.Equal(t, "edited", got.ReplyText)
+	require.Equal(t, "new-key", got.DispatchApprovalID)
+	require.NotNil(t, got.RepliedAt)
+	require.Equal(t, 3, *got.DraftEditDistance)
+	require.False(t, *got.DraftAcceptedUnedited)
+	require.Empty(t, got.ReplyPublishOwner)
+	require.Zero(t, got.ReplyClaimedAt)
+	count, err := db.Collection("reviews").CountDocuments(ctx, bson.M{"_id": row.ID, "successful_action": true})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+
+	// Explicit manual reply after Skip can claim skipped -> publishing -> replied.
+	skipped := &domain.Review{ID: "r-skipped", BusinessID: "biz", ExternalID: "ext-s", Platform: "vk", ReplyStatus: "pending"}
+	require.NoError(t, r.Upsert(ctx, skipped))
+	require.NoError(t, r.SkipPending(ctx, "biz", skipped.ID))
+	skippedRow, err := r.GetByID(ctx, skipped.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.ReviewReplyStatusSkipped, skippedRow.ReplyStatus)
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, skippedRow, "manual-after-skip", "reply", "key-s"))
+	require.NoError(t, r.CompleteReply(ctx, skipped.ID, "manual-after-skip", "reply", domain.ReviewReplyStatusReplied, "key-s", nil))
+}

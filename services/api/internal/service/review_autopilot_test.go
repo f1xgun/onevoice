@@ -102,11 +102,12 @@ func newAutopilotDrafter(t *testing.T, pub AutoPublisher, auditLog audit.Logger,
 	return d
 }
 
-// runDraftOne drives generateOne for one review under the given business and
-// returns the fake publisher used, so a test can assert the auto-publish outcome.
-func runDraftOne(t *testing.T, d *ReviewDrafter, business *domain.Business, review *domain.Review) error {
+// runDraftOne models a passive pass with unchanged settings at publication time.
+func runDraftOne(t *testing.T, drafter *ReviewDrafter, business *domain.Business, review *domain.Review) error {
 	t.Helper()
-	return d.DraftReviewByID(context.Background(), business, review, nil)
+	d := *drafter
+	d.businessRepo = &fakeBusinessRepo{business: business}
+	return d.generateOne(context.Background(), business, review, nil, true)
 }
 
 func positiveTelegramReview() *domain.Review {
@@ -183,7 +184,7 @@ func TestAutopilot_NeedsReviewPositive_NoPublish(t *testing.T) {
 	cfg := apiplatform.ReviewAutopilotFromSettings(biz.Settings)
 	review := positiveTelegramReview()
 	review.Rating = 4
-	if autopilotShouldPublish(cfg, review, "Спасибо!", true) {
+	if autopilotShouldPublish(cfg, review, "Спасибо!", true, biz.Phone) {
 		t.Fatal("a needs_review draft must never be auto-publishable even when positive")
 	}
 }
@@ -397,7 +398,7 @@ func TestAutopilot_FailOnRevert_GuardMatrix(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := autopilotShouldPublish(tc.cfg, tc.review, tc.draft, tc.needsReview)
+			got := autopilotShouldPublish(tc.cfg, tc.review, tc.draft, tc.needsReview, "")
 			if got != tc.wantPublish {
 				t.Fatalf("autopilotShouldPublish = %v, want %v", got, tc.wantPublish)
 			}
@@ -407,3 +408,48 @@ func TestAutopilot_FailOnRevert_GuardMatrix(t *testing.T) {
 
 // Compile-time guard: fakeAutoPublisher implements AutoPublisher.
 var _ AutoPublisher = (*fakeAutoPublisher)(nil)
+
+func TestAutopilot_DraftContent(t *testing.T) {
+	biz := businessWithID()
+	biz.Phone = "+74951234567"
+	for _, draft := range []string{
+		"[Скрыто]", "SHOP.RU", "магазин.рф", "t.me/chat", "wa.me/123", "vk.com/test", "shop.io",
+		"+79991112233", "test@example.dev", "ИНН 1234567890", "паспорт 1234 567890",
+		"4111-1111-1111-1111", "DE89370400440532013000", "8 (495) 123-45-67",
+	} {
+		t.Run(draft, func(t *testing.T) {
+			pub := &fakeAutoPublisher{}
+			d := newAutopilotDrafter(t, pub, nil, draft)
+			if err := runDraftOne(t, d, biz, positiveTelegramReview()); err != nil {
+				t.Fatal(err)
+			}
+			if (pub.count() == 1) != (draft == "8 (495) 123-45-67") {
+				t.Errorf("unexpected publication count %d", pub.count())
+			}
+		})
+	}
+}
+
+func TestAutopilot_ShortenersBlockedAndNeedsReviewParamEnforced(t *testing.T) {
+	for _, draft := range []string{
+		"Переходите по vk.cc/promo",
+		"Подробности на bit.ly/abc",
+		"Смотрите ya.cc/123",
+	} {
+		if isDraftSafeForAutoPublish(draft, "") {
+			t.Errorf("expected shortener draft %q to be blocked", draft)
+		}
+	}
+
+	biz := businessWithID()
+	biz.Settings = autopilotSettings(true, 5)
+	pub := &fakeAutoPublisher{}
+	d := newAutopilotDrafter(t, pub, nil, "Спасибо за отзыв!")
+	rev := positiveTelegramReview()
+	rev.NeedsReview = false // stale struct value; explicit needsReview=true must still block
+	d.businessRepo = &fakeBusinessRepo{business: biz}
+	d.publishAutomaticReply(context.Background(), biz.ID, rev, "Спасибо за отзыв!", true, false)
+	if pub.count() != 0 {
+		t.Fatalf("expected publishAutomaticReply to block when needsReview=true, got %d publishes", pub.count())
+	}
+}

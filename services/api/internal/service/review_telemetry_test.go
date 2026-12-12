@@ -96,7 +96,6 @@ func TestReviewTelemetry_EditSavedRequiresPersistedNonEmptyChangedDraft(t *testi
 		draftStatus     string
 		final           string
 		updateErr       error
-		dispatchedErr   error
 		requester       natsRequester
 		decisionOutcome string
 		wantEditSaved   int
@@ -106,8 +105,7 @@ func TestReviewTelemetry_EditSavedRequiresPersistedNonEmptyChangedDraft(t *testi
 		{name: "whitespace draft", draft: "   ", draftStatus: domain.ReviewDraftStatusReady, final: "MANUAL PRIVATE REPLY", requester: &capturingRequester{}, decisionOutcome: "approve"},
 		{name: "draft not ready", draft: "PRIVATE DRAFT", final: "EDITED PRIVATE DRAFT", requester: &capturingRequester{}, decisionOutcome: "approve"},
 		{name: "unchanged", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "PRIVATE DRAFT", requester: &capturingRequester{}, decisionOutcome: "approve"},
-		{name: "successful dispatch first write persists despite second failure", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "EDITED PRIVATE DRAFT", requester: &capturingRequester{}, updateErr: errors.New("mongo unavailable"), decisionOutcome: "edit", wantEditSaved: 1, wantErr: true},
-		{name: "successful dispatch first write failure", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "EDITED PRIVATE DRAFT", requester: &capturingRequester{}, dispatchedErr: errors.New("mongo unavailable"), decisionOutcome: "edit", wantErr: true},
+		{name: "successful dispatch persistence failure", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "EDITED PRIVATE DRAFT", requester: &capturingRequester{}, updateErr: errors.New("mongo unavailable"), decisionOutcome: "edit", wantErr: true},
 		{name: "dispatch error and update failure", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "EDITED PRIVATE DRAFT", requester: &failingRequester{}, updateErr: errors.New("mongo unavailable"), decisionOutcome: "edit", wantErr: true},
 		{name: "dispatch error and update success", draft: "PRIVATE DRAFT", draftStatus: domain.ReviewDraftStatusReady, final: "EDITED PRIVATE DRAFT", requester: &failingRequester{}, decisionOutcome: "edit", wantEditSaved: 1, wantErr: true},
 	}
@@ -120,7 +118,7 @@ func TestReviewTelemetry_EditSavedRequiresPersistedNonEmptyChangedDraft(t *testi
 			review.DraftStatus = tt.draftStatus
 			sink := &capturedApprovalEvents{}
 			svc := &reviewService{
-				repo: &stubReviewRepo{review: review, updateReplyErr: tt.updateErr, dispatchedReplyErr: tt.dispatchedErr}, nc: tt.requester,
+				repo: &stubReviewRepo{review: review, updateReplyErr: tt.updateErr}, nc: tt.requester,
 				dispatchTimeout: time.Second, approvalTelemetry: sink,
 			}
 

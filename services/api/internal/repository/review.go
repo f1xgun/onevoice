@@ -150,12 +150,10 @@ func reviewUpsert(review *domain.Review) (filter, update bson.M) {
 		"$setOnInsert": insertFields,
 	}
 	if review.ReplyStatus == domain.ReviewReplyStatusReplied {
-		update["$unset"] = bson.M{
-			"draft_reply":        "",
-			"draft_status":       "",
-			"draft_generated_at": "",
-			"draft_error":        "",
-		}
+		unset := draftFieldsToClear()
+		unset["reply_publish_owner"] = ""
+		unset["reply_claimed_at"] = ""
+		update["$unset"] = unset
 	}
 	return filter, update
 }
@@ -291,18 +289,65 @@ func EnsureReviewIndexes(ctx context.Context, db *mongo.Database) error {
 	return nil
 }
 
+const staleReplyPublishingTTL = 5 * time.Minute
+
+// ClaimReplyForPublishing freezes the attempted payload and dedupe key before
+// dispatch so a crash after a platform send can be retried with the same key.
+func (r *reviewRepository) ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string) error {
+	now := time.Now().UTC()
+	filter := bson.M{"_id": review.ID, "business_id": review.BusinessID, "reply_status": review.ReplyStatus}
+	switch review.ReplyStatus {
+	case domain.ReviewReplyStatusPending, domain.ReviewReplyStatusError, domain.ReviewReplyStatusSkipped:
+		// A stale reader must not reuse a receipt for a newer failed payload.
+		filter["reply_text"] = storedReplyField(review.ReplyText)
+		filter["dispatch_approval_id"] = storedReplyField(review.DispatchApprovalID)
+	case domain.ReviewReplyStatusPublishing:
+		filter["reply_claimed_at"] = bson.M{"$lt": now.Add(-staleReplyPublishingTTL)}
+		filter["reply_publish_owner"] = storedReplyField(review.ReplyPublishOwner)
+	default:
+		return domain.ErrReviewAlreadyAnswered
+	}
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": bson.M{
+		"reply_status": domain.ReviewReplyStatusPublishing, "reply_claimed_at": now, "reply_publish_owner": opID,
+		"reply_text": replyText, "dispatch_approval_id": approvalID,
+	}})
+	if err != nil {
+		return fmt.Errorf("claim review publication: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return domain.ErrReviewAlreadyAnswered
+	}
+	return nil
+}
+
+// Empty strings with bson omitempty can be absent on legacy documents.
+func storedReplyField(value string) any {
+	if value == "" {
+		return bson.M{"$in": bson.A{nil, ""}}
+	}
+	return value
+}
+
+// CompleteReply persists the dispatch outcome and owner feedback together.
+func (r *reviewRepository) CompleteReply(ctx context.Context, id, opID, replyText, replyStatus, approvalID string, feedback *domain.ReviewDraftFeedback) error {
+	if opID == "" {
+		return domain.ErrReviewAlreadyAnswered
+	}
+	return r.updateReply(ctx, id, replyText, replyStatus, approvalID, opID, feedback)
+}
+
 func (r *reviewRepository) UpdateReply(ctx context.Context, id, replyText, replyStatus string, feedback *domain.ReviewDraftFeedback) error {
-	return r.updateReply(ctx, id, replyText, replyStatus, "", feedback)
+	return r.updateReply(ctx, id, replyText, replyStatus, "", "", feedback)
 }
 
 // UpdateReplyDispatched — see domain.ReviewRepository docstring. The chat-reply
 // path carries no draft-vs-final signal (the reply came from the LLM turn, not a
 // stored draft), so it records no feedback.
 func (r *reviewRepository) UpdateReplyDispatched(ctx context.Context, id, replyText, replyStatus, dispatchApprovalID string) error {
-	return r.updateReply(ctx, id, replyText, replyStatus, dispatchApprovalID, nil)
+	return r.updateReply(ctx, id, replyText, replyStatus, dispatchApprovalID, "", nil)
 }
 
-func (r *reviewRepository) updateReply(ctx context.Context, id, replyText, replyStatus, dispatchApprovalID string, feedback *domain.ReviewDraftFeedback) error {
+func (r *reviewRepository) updateReply(ctx context.Context, id, replyText, replyStatus, dispatchApprovalID, opID string, feedback *domain.ReviewDraftFeedback) error {
 	set := bson.M{
 		"reply_text":   replyText,
 		"reply_status": replyStatus,
@@ -326,26 +371,29 @@ func (r *reviewRepository) updateReply(ctx context.Context, id, replyText, reply
 			set["draft_edit_distance"] = feedback.EditDistance
 		}
 	}
-	update := bson.M{
-		"$set": set,
-		"$unset": bson.M{
-			"draft_reply":        "",
-			"draft_status":       "",
-			"draft_generated_at": "",
-			"draft_error":        "",
-		},
+	filter := bson.M{"_id": id, "reply_status": bson.M{"$ne": domain.ReviewReplyStatusPublishing}}
+	if opID != "" {
+		filter["reply_status"] = domain.ReviewReplyStatusPublishing
+		filter["reply_publish_owner"] = opID
 	}
-
+	unset := draftFieldsToClear()
 	if replyStatus == domain.ReviewReplyStatusError {
-		delete(update, "$unset")
+		unset = bson.M{}
 	}
-
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id}, update)
+	unset["reply_publish_owner"] = ""
+	unset["reply_claimed_at"] = ""
+	if opID != "" && dispatchApprovalID == "" {
+		unset["dispatch_approval_id"] = ""
+	}
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": set, "$unset": unset})
 	if err != nil {
 		return fmt.Errorf("update review reply: %w", err)
 	}
 
 	if result.MatchedCount == 0 {
+		if opID != "" {
+			return domain.ErrReviewAlreadyAnswered
+		}
 		return domain.ErrReviewNotFound
 	}
 
@@ -358,9 +406,10 @@ func (r *reviewRepository) StampReplyDispatchApprovalID(ctx context.Context, bus
 		return nil
 	}
 	filter := bson.M{
-		"business_id": businessID,
-		"platform":    platform,
-		"external_id": externalID,
+		"business_id":  businessID,
+		"platform":     platform,
+		"external_id":  externalID,
+		"reply_status": bson.M{"$ne": domain.ReviewReplyStatusPublishing},
 	}
 	update := bson.M{"$set": bson.M{"dispatch_approval_id": dispatchApprovalID}}
 	if _, err := r.collection.UpdateOne(ctx, filter, update); err != nil {
@@ -444,15 +493,8 @@ func (r *reviewRepository) ListPendingWithoutDraft(ctx context.Context, business
 		return nil, nil
 	}
 
-	f := bson.M{
-		"business_id":  businessID,
-		"reply_status": bson.M{"$in": []string{domain.ReviewReplyStatusPending, domain.ReviewReplyStatusError}},
-		"$or": []bson.M{
-			{"draft_status": bson.M{"$exists": false}},
-			{"draft_status": ""},
-			{"draft_status": domain.ReviewDraftStatusFailed},
-		},
-	}
+	f := draftClaimFilter(time.Now().UTC())
+	f["business_id"] = businessID
 	if platform != "" {
 		f["platform"] = platform
 	}
@@ -648,18 +690,38 @@ func normalizeReplyKey(reply string) string {
 	return s
 }
 
-// ClaimDraftForGenerating — see domain.ReviewRepository docstring.
-func (r *reviewRepository) ClaimDraftForGenerating(ctx context.Context, id string) (bool, error) {
-	filter := bson.M{
-		"_id":          id,
-		"reply_status": bson.M{"$ne": domain.ReviewReplyStatusSkipped},
-		"draft_status": bson.M{
-			"$in": []interface{}{nil, "", domain.ReviewDraftStatusFailed},
+const staleDraftGeneratingTTL = 10 * time.Minute
+
+func staleDraftClaim(now time.Time) bson.M {
+	return bson.M{
+		"draft_status": domain.ReviewDraftStatusGenerating,
+		"$or": []bson.M{
+			{"draft_started_at": bson.M{"$exists": false}},
+			{"draft_started_at": bson.M{"$lt": now.Add(-staleDraftGeneratingTTL)}},
 		},
 	}
+}
+
+func draftClaimFilter(now time.Time) bson.M {
+	return bson.M{
+		"reply_status":          bson.M{"$in": []string{domain.ReviewReplyStatusPending, domain.ReviewReplyStatusError}},
+		"draft_permanent_error": bson.M{"$ne": true},
+		"$or": []bson.M{
+			{"draft_status": bson.M{"$in": bson.A{nil, "", domain.ReviewDraftStatusFailed}}},
+			staleDraftClaim(now),
+		},
+	}
+}
+
+// ClaimDraftForGenerating — see domain.ReviewRepository docstring.
+func (r *reviewRepository) ClaimDraftForGenerating(ctx context.Context, id string) (bool, error) {
+	now := time.Now().UTC()
+	filter := draftClaimFilter(now)
+	filter["_id"] = id
 	update := bson.M{"$set": bson.M{
-		"draft_status": domain.ReviewDraftStatusGenerating,
-		"draft_error":  "",
+		"draft_status":     domain.ReviewDraftStatusGenerating,
+		"draft_started_at": now,
+		"draft_error":      "",
 	}}
 
 	result, err := r.collection.UpdateOne(ctx, filter, update)
@@ -685,7 +747,23 @@ func (r *reviewRepository) UpdateDraft(ctx context.Context, id, draft, status, e
 		set["draft_error"] = errMsg
 	}
 
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "reply_status": bson.M{"$ne": domain.ReviewReplyStatusSkipped}}, bson.M{"$set": set})
+	return r.writeDraft(ctx, id, set)
+}
+
+func (r *reviewRepository) FailDraftPermanently(ctx context.Context, id, message string) error {
+	return r.writeDraft(ctx, id, bson.M{
+		"draft_status": domain.ReviewDraftStatusFailed, "draft_error": message, "draft_permanent_error": true,
+	})
+}
+
+func (r *reviewRepository) writeDraft(ctx context.Context, id string, set bson.M) error {
+	filter := bson.M{
+		"_id": id,
+		"reply_status": bson.M{"$nin": []string{
+			domain.ReviewReplyStatusReplied, domain.ReviewReplyStatusSkipped, domain.ReviewReplyStatusPublishing,
+		}},
+	}
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": set, "$unset": bson.M{"draft_started_at": ""}})
 	if err != nil {
 		return fmt.Errorf("update review draft: %w", err)
 	}
@@ -697,7 +775,16 @@ func (r *reviewRepository) UpdateDraft(ctx context.Context, id, draft, status, e
 
 // PrepareRegeneration reopens a pending draft only when no generator owns it.
 func (r *reviewRepository) PrepareRegeneration(ctx context.Context, businessID, id string) error {
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "business_id": businessID, "reply_status": domain.ReviewReplyStatusPending, "draft_status": bson.M{"$ne": domain.ReviewDraftStatusGenerating}}, bson.M{"$set": bson.M{"draft_status": ""}})
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "business_id": businessID, "reply_status": domain.ReviewReplyStatusPending,
+		"$or": []bson.M{
+			{"draft_status": bson.M{"$ne": domain.ReviewDraftStatusGenerating}},
+			staleDraftClaim(time.Now().UTC()),
+		},
+	}, bson.M{
+		"$set":   bson.M{"draft_status": ""},
+		"$unset": bson.M{"draft_permanent_error": "", "draft_started_at": "", "auto_reply_deferred": ""},
+	})
 	if err != nil {
 		return fmt.Errorf("prepare review regeneration: %w", err)
 	}
@@ -707,9 +794,21 @@ func (r *reviewRepository) PrepareRegeneration(ctx context.Context, businessID, 
 	return nil
 }
 
+func draftFieldsToClear() bson.M {
+	return bson.M{
+		"draft_reply": "", "draft_status": "", "draft_generated_at": "", "draft_error": "",
+		"draft_started_at": "", "draft_permanent_error": "", "auto_reply_deferred": "",
+	}
+}
+
 // SkipPending cannot overwrite a concurrent published reply.
 func (r *reviewRepository) SkipPending(ctx context.Context, businessID, id string) error {
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "business_id": businessID, "reply_status": domain.ReviewReplyStatusPending}, bson.M{"$set": bson.M{"reply_status": domain.ReviewReplyStatusSkipped}, "$unset": bson.M{"draft_reply": "", "draft_status": "", "draft_generated_at": "", "draft_error": ""}})
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "business_id": businessID, "reply_status": domain.ReviewReplyStatusPending,
+	}, bson.M{
+		"$set":   bson.M{"reply_status": domain.ReviewReplyStatusSkipped},
+		"$unset": draftFieldsToClear(),
+	})
 	if err != nil {
 		return fmt.Errorf("skip pending review: %w", err)
 	}

@@ -14,12 +14,14 @@ import (
 
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/orchestratorclient"
+	"github.com/f1xgun/onevoice/services/api/internal/service/planresolver"
 )
 
 // fakeReviewRepo is a minimal in-memory ReviewRepository for drafter tests.
 // Only methods the drafter actually calls are real; the rest panic so a
 // drafter that grew an unintended dependency would surface immediately.
 type fakeReviewRepo struct {
+	permanent         bool
 	mu                sync.Mutex
 	pending           []domain.Review
 	examples          []domain.Review
@@ -202,7 +204,7 @@ func TestReviewDrafter_GenerateForBusiness_HappyPath(t *testing.T) {
 		}},
 	}
 	biz := &fakeBusinessRepo{business: &domain.Business{
-		Name: "Кофейня", Category: "Кафе", Description: "Уютное место",
+		Name: "Кофейня", Category: "Кафе", Description: "Уютное место", Phone: "+74951234567",
 	}}
 	orchC := &fakeDraftClient{
 		respFn: func(_ orchestratorclient.DraftReplyRequest) (*orchestratorclient.DraftReplyResponse, error) {
@@ -212,6 +214,7 @@ func TestReviewDrafter_GenerateForBusiness_HappyPath(t *testing.T) {
 		},
 	}
 	d := newDrafter(repo, biz, orchC)
+	d.SetPlanResolver(fakeSummaryResolver{plan: planresolver.Plan{RateLimitTier: "pro"}})
 
 	if err := d.GenerateForBusiness(context.Background(), uuid.MustParse("00000000-0000-0000-0000-0000000000b1"), "yandex_business"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -236,6 +239,9 @@ func TestReviewDrafter_GenerateForBusiness_HappyPath(t *testing.T) {
 	sent := orchC.requests[0]
 	if len(sent.Examples) != 1 || sent.Examples[0].ReviewText != "Хороший сервис" {
 		t.Errorf("examples not forwarded correctly: %+v", sent.Examples)
+	}
+	if sent.Tier != "pro" || sent.BusinessPhone != "+74951234567" {
+		t.Errorf("wrong tier or business phone: %+v", sent)
 	}
 	if sent.BusinessName != "Кофейня" {
 		t.Errorf("business name not forwarded: %q", sent.BusinessName)
@@ -563,10 +569,26 @@ func TestReviewFourStarIgnorePersistsWithoutDraftOrPublication(t *testing.T) {
 	drafter := NewReviewDrafter(repo, &fakeBusinessRepo{}, orch, 5, 10)
 	business := &domain.Business{ID: uuid.New()}
 	review := &domain.Review{ID: "four-star", BusinessID: business.ID.String(), Rating: 4, ReplyStatus: domain.ReviewReplyStatusPending}
-	if err := drafter.DraftReviewByID(context.Background(), business, review, nil); err != nil {
+	if err := runDraftOne(t, drafter, business, review); err != nil {
 		t.Fatal(err)
 	}
 	if len(repo.skippedIDs) != 1 || len(repo.claimCalls) != 0 || len(repo.updateDraftCalls) != 0 {
 		t.Fatal("ignored review should persist disposition without drafting")
+	}
+}
+
+func (f *fakeReviewRepo) FailDraftPermanently(ctx context.Context, id, message string) error {
+	f.permanent = true
+	return f.UpdateDraft(ctx, id, "", domain.ReviewDraftStatusFailed, message, false)
+}
+
+func TestDraftPermanentHTTPFailure(t *testing.T) {
+	for code, permanent := range map[int]bool{400: true, 422: true, 429: false, 502: false} {
+		repo := &fakeReviewRepo{}
+		d := newDrafter(repo, &fakeBusinessRepo{}, &fakeDraftClient{err: &orchestratorclient.HTTPStatusError{StatusCode: code}})
+		err := d.DraftReviewByID(context.Background(), businessWithID(), positiveTelegramReview(), nil)
+		if err == nil || repo.permanent != permanent || repo.updateDraftCalls[1].Status != domain.ReviewDraftStatusFailed {
+			t.Errorf("status %d: permanent=%v, updates=%+v, err=%v", code, repo.permanent, repo.updateDraftCalls, err)
+		}
 	}
 }

@@ -344,10 +344,11 @@ const (
 
 // Defines values for ReviewReplyStatus.
 const (
-	ReviewReplyStatusError   ReviewReplyStatus = "error"
-	ReviewReplyStatusPending ReviewReplyStatus = "pending"
-	ReviewReplyStatusReplied ReviewReplyStatus = "replied"
-	ReviewReplyStatusSkipped ReviewReplyStatus = "skipped"
+	ReviewReplyStatusError      ReviewReplyStatus = "error"
+	ReviewReplyStatusPending    ReviewReplyStatus = "pending"
+	ReviewReplyStatusPublishing ReviewReplyStatus = "publishing"
+	ReviewReplyStatusReplied    ReviewReplyStatus = "replied"
+	ReviewReplyStatusSkipped    ReviewReplyStatus = "skipped"
 )
 
 // Defines values for SSEConcurrencyErrorCode.
@@ -957,10 +958,12 @@ type DraftReplyRequest struct {
 	BusinessDescription *string              `json:"businessDescription,omitempty"`
 	BusinessId          string               `json:"businessId" validate:"required"`
 	BusinessName        *string              `json:"businessName,omitempty"`
+	BusinessPhone       *string              `json:"businessPhone,omitempty"`
 	Examples            *[]DraftReplyExample `json:"examples,omitempty"`
 	Platform            string               `json:"platform" validate:"required"`
 	Rating              int                  `json:"rating" validate:"required,min=0,max=5"`
 	ReviewText          string               `json:"reviewText" validate:"required"`
+	Tier                *string              `json:"tier,omitempty"`
 }
 
 // DraftReplyResponse defines model for DraftReplyResponse.
@@ -1683,7 +1686,7 @@ type Review struct {
 	Platform         string                  `json:"platform" validate:"required"`
 	PlatformMeta     *map[string]interface{} `json:"platformMeta,omitempty"`
 	Rating           int                     `json:"rating" validate:"required"`
-	ReplyStatus      ReviewReplyStatus       `json:"replyStatus" validate:"required,oneof=pending skipped replied error"`
+	ReplyStatus      ReviewReplyStatus       `json:"replyStatus" validate:"required,oneof=pending publishing skipped replied error"`
 	ReplyText        *string                 `json:"replyText,omitempty"`
 	Text             string                  `json:"text" validate:"required"`
 }

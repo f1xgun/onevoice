@@ -514,6 +514,14 @@ func TestRetryReviewReply_NotRetryableMapsTo409(t *testing.T) {
 	assert.Equal(t, "reply_not_retryable", body.Code)
 }
 
+func TestRetryReviewReply_ClaimConflict(t *testing.T) {
+	svc := &mockReviewService{retryReplyFn: func(context.Context, uuid.UUID, string) error {
+		return domain.ErrReviewAlreadyAnswered
+	}}
+	rr := retryReviewRequest(reviewUpdateCtx(uuid.New(), uuid.New()), t, svc)
+	assert.Equal(t, http.StatusConflict, rr.Code)
+}
+
 func TestRetryReviewReply_ReviewNotFound(t *testing.T) {
 	businessID := uuid.New()
 	userID := uuid.New()

@@ -14,7 +14,7 @@ func factualCommentReply(business *domain.Business, review *domain.Review) (stri
 		return "", false
 	}
 	reply, ok := platform.FactualBusinessReply(business, review.Text)
-	if !ok || !isDraftSafeForAutoPublish(reply) {
+	if !ok || !isDraftSafeForAutoPublish(reply, business.Phone) {
 		return "", false
 	}
 	tool, args, err := buildPlatformReply(review, reply)

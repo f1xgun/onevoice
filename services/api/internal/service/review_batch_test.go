@@ -57,10 +57,18 @@ func (m *multiReviewRepo) UpdateReply(_ context.Context, id, replyText, status s
 	return nil
 }
 
-func (m *multiReviewRepo) UpdateReplyDispatched(_ context.Context, id, replyText, status, approvalID string) error {
+func (m *multiReviewRepo) ClaimReplyForPublishing(_ context.Context, review *domain.Review, opID, _, _ string) error {
+	m.byID[review.ID].ReplyPublishOwner = opID
+	return nil
+}
+
+func (m *multiReviewRepo) CompleteReply(_ context.Context, id, opID, replyText, status, approvalID string, _ *domain.ReviewDraftFeedback) error {
 	rv, ok := m.byID[id]
 	if !ok {
 		return domain.ErrReviewNotFound
+	}
+	if rv.ReplyPublishOwner != opID {
+		return domain.ErrReviewAlreadyAnswered
 	}
 	rv.ReplyText = replyText
 	rv.ReplyStatus = status
@@ -452,5 +460,46 @@ func TestFailedReply_BatchDraftAndApproval(t *testing.T) {
 				require.Equal(t, "already_answered", result.Error)
 			}
 		})
+	}
+}
+
+type regenerationRepo struct{ *multiReviewRepo }
+
+func (r regenerationRepo) PrepareRegeneration(_ context.Context, _, id string) error {
+	r.byID[id].DraftStatus = ""
+	return nil
+}
+
+func TestManualDraftNeverPublishesOrSkips(t *testing.T) {
+	for _, action := range []string{"Regenerate", "BatchDraft"} {
+		for _, review := range []*domain.Review{newYandexReview(), positiveReview("four", businessWithID().ID.String(), 4), factualReview()} {
+			t.Run(fmt.Sprintf("%s/%d", action, review.Rating), func(t *testing.T) {
+				biz := businessWithID()
+				biz.Address = "Бажова, 68"
+				biz.Settings = map[string]interface{}{"reviewAutopilot": map[string]interface{}{
+					"enabled": true, "minRating": 5, "ignoreFourStar": true, "autoAnswerFacts": true,
+				}}
+				review.BusinessID = biz.ID.String()
+				pub := &fakeAutoPublisher{}
+				d := newAutopilotDrafter(t, pub, nil, "Ручной черновик")
+				d.businessRepo = &fakeBusinessRepo{business: biz}
+				wireYandexCounter(t, d)
+				repo := regenerationRepo{&multiReviewRepo{byID: map[string]*domain.Review{review.ID: review}}}
+				svc := NewReviewService(repo, &healthyBusinessService{business: biz}, nil, nil, d, nil).(*reviewService)
+				if action == "Regenerate" {
+					require.NoError(t, svc.Regenerate(context.Background(), biz.ID, review.ID))
+				} else {
+					items, err := svc.BatchDraft(context.Background(), biz.ID, []string{review.ID})
+					require.NoError(t, err)
+					require.Equal(t, BatchItemStatusDrafted, items[0].Status)
+				}
+				saved := d.reviewRepo.(*fakeReviewRepo)
+				require.Zero(t, pub.count())
+				require.Empty(t, saved.skippedIDs)
+				require.Len(t, saved.updateDraftCalls, 2)
+				require.Equal(t, domain.ReviewDraftStatusReady, saved.updateDraftCalls[1].Status)
+				require.Equal(t, "Ручной черновик", saved.updateDraftCalls[1].Draft)
+			})
+		}
 	}
 }

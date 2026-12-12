@@ -43,6 +43,7 @@ func sanitizeReviewForPrompt(text string) string {
 // concrete next step, short enough to keep tokens cheap. Temperature 0.4
 // trims the boilerplate-heavy outputs of T=0.7 without sounding robotic.
 const (
+	draftReplyMaxRating   = 5
 	draftReplyMaxTokens   = 400
 	draftReplyTemperature = 0.4
 )
@@ -93,6 +94,8 @@ type DraftReplyExample struct {
 
 // DraftReplyRequest is the body of POST /internal/draft-reply.
 type DraftReplyRequest struct {
+	Tier                string              `json:"tier,omitempty"`
+	BusinessPhone       string              `json:"businessPhone,omitempty"`
 	BusinessID          string              `json:"businessId"`
 	BusinessName        string              `json:"businessName"`
 	BusinessCategory    string              `json:"businessCategory,omitempty"`
@@ -125,15 +128,15 @@ func (h *DraftReplyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.ReviewText) == "" {
-		http.Error(w, "reviewText is required", http.StatusBadRequest)
+	if strings.TrimSpace(req.ReviewText) == "" && (req.Rating < 1 || req.Rating > draftReplyMaxRating) {
+		http.Error(w, "reviewText or a rating from 1 to 5 is required", http.StatusBadRequest)
 		return
 	}
 
 	tag := i18n.LocaleFromContext(r.Context())
 	messages := buildDraftReplyPrompt(req, tag)
 	if h.redactPDn {
-		redactDraftMessages(messages)
+		redactDraftMessages(messages, req.BusinessPhone)
 	}
 
 	bizID := uuid.Nil
@@ -148,6 +151,7 @@ func (h *DraftReplyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	chatReq := llm.ChatRequest{
 		UserID:      uuid.Nil,
+		Tier:        req.Tier,
 		BusinessID:  bizID,
 		Model:       h.model,
 		Messages:    messages,
@@ -187,9 +191,13 @@ func (h *DraftReplyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // each is a verbatim copy of customer- or owner-authored content. The slice is
 // freshly built by buildDraftReplyPrompt on each request, so in-place mutation
 // is safe (no shared backing array, unlike the agent loop's redactRequestPDn).
-func redactDraftMessages(msgs []llm.Message) {
+func redactDraftMessages(msgs []llm.Message, businessPhone string) {
+	var allow []string
+	if phone := strings.TrimSpace(businessPhone); phone != "" && !strings.Contains(phone, "@") {
+		allow = []string{phone}
+	}
 	for i := range msgs {
-		msgs[i].Content = security.RedactPII(msgs[i].Content)
+		msgs[i].Content = security.RedactPIIExcept(msgs[i].Content, allow)
 	}
 }
 
@@ -216,7 +224,24 @@ func buildDraftReplyPrompt(req DraftReplyRequest, tag language.Tag) []llm.Messag
 		msgs = append(msgs, llm.Message{Role: "assistant", Content: ex.ReplyText})
 	}
 
-	msgs = append(msgs, llm.Message{Role: "user", Content: formatExampleReview(req.ReviewText, req.Rating, tag)})
+	text := req.ReviewText
+	author := strings.TrimSpace(req.AuthorName)
+	switch strings.ToLower(author) {
+	case "", "unknown", "anonymous", "user", "аноним", "пользователь", "пользователь вконтакте", "сообщество вконтакте", "неизвестный":
+	default:
+		label := "Автор: "
+		if tag == language.English {
+			label = "Author: "
+		}
+		if strings.TrimSpace(text) == "" {
+			text = "(оценка без текста)"
+			if tag == language.English {
+				text = "(rating without text)"
+			}
+		}
+		text = label + author + "\n" + text
+	}
+	msgs = append(msgs, llm.Message{Role: "user", Content: formatExampleReview(text, req.Rating, tag)})
 	return msgs
 }
 
@@ -230,6 +255,9 @@ func draftReplySystemPrompt(req DraftReplyRequest, tag language.Tag) string {
 		sys.WriteString("You are an assistant that writes short replies to customer reviews on behalf of the business owner. ")
 		sys.WriteString("Preserve the tone and style shown in the examples below. ")
 		sys.WriteString("Do not invent facts, promises, or discounts not present in the examples. ")
+		if strings.TrimSpace(req.ReviewText) == "" {
+			sys.WriteString("For a rating without text, briefly thank the customer or apologize for a low rating. Do not guess what happened. ")
+		}
 		sys.WriteString("Do not use greetings like 'Hello' if the examples don't use them. ")
 		sys.WriteString("Reply with the response text only — no prefixes like 'Reply:' or quotes.\n\n")
 
@@ -257,6 +285,9 @@ func draftReplySystemPrompt(req DraftReplyRequest, tag language.Tag) string {
 	sys.WriteString("Ты — ассистент, который пишет короткие ответы на отзывы клиентов от лица владельца бизнеса. ")
 	sys.WriteString("Сохраняй тон и манеру ответов, которые видны в примерах ниже. ")
 	sys.WriteString("Не придумывай факты, не давай скидок и обещаний, которых не было в примерах. ")
+	if strings.TrimSpace(req.ReviewText) == "" {
+		sys.WriteString("Если есть только оценка, кратко поблагодари клиента или извинись за низкую оценку. Не додумывай обстоятельства. ")
+	}
 	sys.WriteString("Не используй приветствия типа 'Здравствуйте' если в примерах их нет. ")
 	sys.WriteString("Отвечай только текстом ответа, без префиксов вроде 'Ответ:' или кавычек.\n\n")
 
@@ -288,6 +319,12 @@ func draftReplySystemPrompt(req DraftReplyRequest, tag language.Tag) string {
 // <review>…</review> and sanitized so injected instructions in customer text
 // are treated as data, not commands.
 func formatExampleReview(text string, rating int, tag language.Tag) string {
+	if strings.TrimSpace(text) == "" && rating > 0 {
+		if tag == language.English {
+			return fmt.Sprintf("Review (%d/5): (rating without text)", rating)
+		}
+		return fmt.Sprintf("Отзыв (%d/5): (оценка без текста)", rating)
+	}
 	body := reviewDelimiterOpen + sanitizeReviewForPrompt(text) + reviewDelimiterClose
 	if tag == language.English {
 		if rating > 0 {

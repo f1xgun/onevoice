@@ -2922,6 +2922,7 @@ components:
           type: string
           enum:
           - pending
+          - publishing
           - skipped
           - replied
           - error
@@ -3461,6 +3462,10 @@ components:
         businessCategory:
           type: string
         businessDescription:
+          type: string
+        businessPhone:
+          type: string
+        tier:
           type: string
         platform:
           type: string

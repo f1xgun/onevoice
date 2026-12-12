@@ -2,9 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -103,9 +103,8 @@ var _ ReviewService = (*reviewService)(nil)
 // dispatch-key path + tenant + soft-delete gates).
 var _ AutoPublisher = (*reviewService)(nil)
 
-// NewReviewService creates a new review service instance. nc may be nil — in
-// that mode Reply only updates Mongo and never reaches out to platform agents
-// (preserves the historical behavior for environments without NATS).
+// NewReviewService creates a new review service instance. A nil nc leaves reads available
+// but fails publication explicitly.
 // refresher may be nil — in that mode Refresh returns an error so the
 // frontend can degrade gracefully. drafter may be nil — in that mode BatchDraft
 // returns a configured error while the rest of the surface is unaffected (the
@@ -266,7 +265,8 @@ func (s *reviewService) Reply(ctx context.Context, businessID uuid.UUID, id, rep
 		return domain.ErrReviewNotFound
 	}
 
-	if (isAutoPublishSignal(ctx) && review.ReplyStatus == domain.ReviewReplyStatusSkipped) || review.ReplyStatus == domain.ReviewReplyStatusReplied || (review.ReplyText != "" && review.ReplyStatus != domain.ReviewReplyStatusError) {
+	if (isAutoPublishSignal(ctx) && review.ReplyStatus == domain.ReviewReplyStatusSkipped) || review.ReplyStatus == domain.ReviewReplyStatusReplied ||
+		(review.ReplyText != "" && review.ReplyStatus != domain.ReviewReplyStatusError && review.ReplyStatus != domain.ReviewReplyStatusPublishing) {
 		return domain.ErrReviewAlreadyAnswered
 	}
 
@@ -325,7 +325,7 @@ func (s *reviewService) RetryReply(ctx context.Context, businessID uuid.UUID, id
 		return domain.ErrReviewNotFound
 	}
 
-	if review.ReplyStatus != domain.ReviewReplyStatusError || review.ReplyText == "" {
+	if (review.ReplyStatus != domain.ReviewReplyStatusError && review.ReplyStatus != domain.ReviewReplyStatusPublishing) || review.ReplyText == "" {
 		return domain.ErrReviewReplyNotRetryable
 	}
 
@@ -336,12 +336,38 @@ func (s *reviewService) RetryReply(ctx context.Context, businessID uuid.UUID, id
 	return s.publishReply(ctx, review, review.ReplyText, false)
 }
 
+// The Mongo repository claims and completes publication using the same owner.
+// Legacy in-memory repositories support only UpdateReply.
+type replyPublicationRepository interface {
+	ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string) error
+	CompleteReply(ctx context.Context, id, opID, replyText, status, approvalID string, feedback *domain.ReviewDraftFeedback) error
+}
+
 // publishReply is the shared dispatch-and-persist tail of Reply and RetryReply:
 // send the text to the platform agent, then record the outcome — replied on
 // success, error on a failed dispatch (the text is persisted either way so a
 // failed send can be retried verbatim). Callers run their own state guards
 // before this point.
 func (s *reviewService) publishReply(ctx context.Context, review *domain.Review, replyText string, recordsDecision bool) error {
+	attempt := *review
+	if (review.ReplyStatus == domain.ReviewReplyStatusError || review.ReplyStatus == domain.ReviewReplyStatusPublishing) &&
+		review.ReplyText != "" && strings.TrimSpace(replyText) != strings.TrimSpace(review.ReplyText) {
+		// An edited response must never hit the cached receipt of the old text.
+		sum := sha256.Sum256([]byte(strings.TrimSpace(replyText)))
+		attempt.DispatchApprovalID = fmt.Sprintf("review-reply-%s-%x", review.ID, sum[:16])
+	}
+	approvalID := manualReplyApprovalID(&attempt)
+	repo, supportsClaim := s.repo.(replyPublicationRepository)
+	var opID string
+	if supportsClaim {
+		opID = uuid.NewString()
+		if err := repo.ClaimReplyForPublishing(ctx, review, opID, replyText, approvalID); err != nil {
+			return fmt.Errorf("claim reply: %w", err)
+		}
+	} else if review.ReplyStatus == domain.ReviewReplyStatusPublishing {
+		return domain.ErrReviewAlreadyAnswered
+	}
+	review = &attempt
 	if recordsDecision {
 		s.recordReviewDecision(ctx, review, replyText)
 	}
@@ -356,28 +382,23 @@ func (s *reviewService) publishReply(ctx context.Context, review *domain.Review,
 		s.auditReviewReplied(ctx, review, toolName)
 	}
 
-	editSavedRecorded := false
-	if dispatchErr == nil && toolName != "" {
-		if err := s.repo.UpdateReplyDispatched(ctx, review.ID, replyText, finalStatus, manualReplyApprovalID(review)); err != nil {
-			return fmt.Errorf("record successful review dispatch: %w", err)
-		}
-		if reviewEditSavedEligible(review, replyText, recordsDecision) {
-			s.recordReviewEditSaved(ctx, review)
-			editSavedRecorded = true
-		}
-	}
-
 	feedback := draftReplyFeedback(review.DraftReply, replyText)
 	if isAutoPublishSignal(ctx) {
 		feedback = nil
 	}
-	if err := s.repo.UpdateReply(ctx, review.ID, replyText, finalStatus, feedback); err != nil {
-		slog.Error("review reply: dispatch ok but persist failed",
-			"review_id", review.ID, "platform", review.Platform, "error", err,
-		)
+	if dispatchErr == nil && toolName == "" {
+		approvalID = ""
+	}
+	var err error
+	if supportsClaim {
+		err = repo.CompleteReply(ctx, review.ID, opID, replyText, finalStatus, approvalID, feedback)
+	} else {
+		err = s.repo.UpdateReply(ctx, review.ID, replyText, finalStatus, feedback)
+	}
+	if err != nil {
 		return fmt.Errorf("update reply: %w", err)
 	}
-	if !editSavedRecorded && reviewEditSavedEligible(review, replyText, recordsDecision) {
+	if reviewEditSavedEligible(review, replyText, recordsDecision) {
 		s.recordReviewEditSaved(ctx, review)
 	}
 
@@ -398,13 +419,13 @@ func (s *reviewService) publishReply(ctx context.Context, review *domain.Review,
 // dispatchToPlatform sends the manual reply to the platform agent over NATS.
 // It returns the dispatched tool name (empty when no real dispatch happened) and
 // nil error when the agent confirms success, an error otherwise. A nil NATS
-// connection (Mongo-only mode) returns ("", nil) — same legacy behavior.
+// connection cannot confirm a send and is treated as an error.
 // Unsupported platforms also return ("", nil) so business operators can still
 // "mark as replied" for surfaces that don't have an agent yet. The returned tool
 // name lets the caller audit only mutations that actually landed on a platform.
 func (s *reviewService) dispatchToPlatform(ctx context.Context, review *domain.Review, replyText string) (string, error) {
 	if s.nc == nil {
-		return "", nil
+		return "", fmt.Errorf("platform dispatch unavailable: NATS is not configured")
 	}
 
 	toolName, args, err := buildPlatformReply(review, replyText)

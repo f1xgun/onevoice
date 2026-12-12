@@ -40,10 +40,11 @@ const (
 
 // Review.ReplyStatus values used by the syncer and the manual-reply handler.
 const (
-	ReviewReplyStatusPending = "pending"
-	ReviewReplyStatusSkipped = "skipped"
-	ReviewReplyStatusReplied = "replied"
-	ReviewReplyStatusError   = "error"
+	ReviewReplyStatusPending    = "pending"
+	ReviewReplyStatusPublishing = "publishing"
+	ReviewReplyStatusSkipped    = "skipped"
+	ReviewReplyStatusReplied    = "replied"
+	ReviewReplyStatusError      = "error"
 )
 
 // ReviewNeedsReviewMaxRating is the inclusive upper rating bound at which a
@@ -227,13 +228,12 @@ type Review struct {
 	ReplyText    string                 `json:"replyText,omitempty" bson:"reply_text,omitempty"`
 	ReplyStatus  string                 `json:"replyStatus" bson:"reply_status"`
 	PlatformMeta map[string]interface{} `json:"platformMeta,omitempty" bson:"platform_meta,omitempty"`
-	// DispatchApprovalID is the HITL dedupe key ("<batch_id>-<call_id>") of the
-	// approved chat dispatch that first replied to this review. Stamped when the
-	// LLM-dispatched reply reconciles, so an operator's later manual retry
-	// re-sends the SAME key and the agent returns the cached result instead of
-	// posting a second public reply. Empty for legacy rows and for replies never
-	// dispatched through the chat path (those fall back to the stable per-review
-	// retry key).
+
+	ReplyClaimedAt    time.Time `json:"-" bson:"reply_claimed_at,omitempty"`
+	ReplyPublishOwner string    `json:"-" bson:"reply_publish_owner,omitempty"`
+	// DispatchApprovalID identifies the attempted payload for deduplication.
+	// Manual and automatic sends persist it when they claim the review.
+	// Approved chat replies carry the key stamped by the chat turn.
 	DispatchApprovalID string    `json:"dispatchApprovalId,omitempty" bson:"dispatch_approval_id,omitempty"`
 	CreatedAt          time.Time `json:"createdAt" bson:"created_at"`
 
@@ -252,10 +252,12 @@ type Review struct {
 	//   "generating" — in-flight (next sync may retry on stale generating)
 	//   "ready"      — DraftReply is populated and safe to surface
 	//   "failed"     — generation errored; DraftError carries the reason
-	DraftReply       string    `json:"draftReply,omitempty" bson:"draft_reply,omitempty"`
-	DraftStatus      string    `json:"draftStatus,omitempty" bson:"draft_status,omitempty"`
-	DraftGeneratedAt time.Time `json:"draftGeneratedAt,omitempty" bson:"draft_generated_at,omitempty"`
-	DraftError       string    `json:"draftError,omitempty" bson:"draft_error,omitempty"`
+	DraftReply          string    `json:"draftReply,omitempty" bson:"draft_reply,omitempty"`
+	DraftStatus         string    `json:"draftStatus,omitempty" bson:"draft_status,omitempty"`
+	DraftStartedAt      time.Time `json:"-" bson:"draft_started_at,omitempty"`
+	DraftPermanentError bool      `json:"-" bson:"draft_permanent_error,omitempty"`
+	DraftGeneratedAt    time.Time `json:"draftGeneratedAt,omitempty" bson:"draft_generated_at,omitempty"`
+	DraftError          string    `json:"draftError,omitempty" bson:"draft_error,omitempty"`
 
 	// NeedsReview marks a drafted reply that must be approved individually and
 	// is excluded from any one-tap bulk publish. It is set true when a draft is

@@ -374,6 +374,8 @@ func (h *ReviewHandler) RetryReviewReply(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusNotFound, "review not found")
 		case errors.Is(err, domain.ErrBusinessNotFound):
 			writeJSONError(w, http.StatusNotFound, "business not found")
+		case errors.Is(err, domain.ErrReviewAlreadyAnswered):
+			writeJSONCodeError(w, http.StatusConflict, "already_answered")
 		case errors.Is(err, domain.ErrReviewReplyNotRetryable):
 			writeJSONCodeError(w, http.StatusConflict, "reply_not_retryable")
 		default:

@@ -93,8 +93,13 @@ func TestDecisionQueueSourceFailureDoesNotBecomeEmptySuccess(t *testing.T) {
 }
 func TestReviewSkipPersistsAndAllowsLaterManualReply(t *testing.T) {
 	business := uuid.New()
-	repo := &stubReviewRepo{review: &domain.Review{ID: "r1", BusinessID: business.String(), ReplyStatus: domain.ReviewReplyStatusPending}}
-	svc := NewReviewService(repo, nil, nil, nil, nil, nil)
+	repo := &stubReviewRepo{review: &domain.Review{
+		ID:          "r1",
+		BusinessID:  business.String(),
+		Platform:    "unsupported",
+		ReplyStatus: domain.ReviewReplyStatusPending,
+	}}
+	svc := &reviewService{repo: repo, nc: &capturingRequester{}, dispatchTimeout: time.Second}
 	require.NoError(t, svc.Skip(context.Background(), business, "r1"))
 	require.Equal(t, "skipped", repo.review.ReplyStatus)
 	require.ErrorIs(t, svc.Reply(withAutoPublishSignal(context.Background()), business, "r1", "auto"), domain.ErrReviewAlreadyAnswered)

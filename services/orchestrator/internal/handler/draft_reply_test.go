@@ -503,7 +503,7 @@ func TestRedactDraftMessages_Unit(t *testing.T) {
 		{Role: "system", Content: "Бизнес: X. Почта owner@x.ru"},
 		{Role: "user", Content: "Отзыв (5/5): звонить +7 495 1234567"},
 	}
-	redactDraftMessages(msgs)
+	redactDraftMessages(msgs, "")
 
 	if strings.Contains(msgs[0].Content, "owner@x.ru") {
 		t.Errorf("system content not redacted: %q", msgs[0].Content)
@@ -520,3 +520,52 @@ func TestRedactDraftMessages_Unit(t *testing.T) {
 // shrink. Kept inline to be removable in one line if it ever becomes noise.
 var _ = io.EOF
 var _ = bytes.NewReader([]byte{})
+
+func TestDraftReplyHandler_RatingWithoutText(t *testing.T) {
+	for _, tc := range []struct {
+		rating int
+		locale language.Tag
+		want   string
+	}{
+		{5, language.Russian, "Отзыв (5/5): (оценка без текста)"},
+		{1, language.English, "Review (1/5): (rating without text)"},
+		{6, language.English, ""},
+		{-1, language.Russian, ""},
+	} {
+		chatter := &fakeChatter{resp: &llm.ChatResponse{Content: "OK"}}
+		req := postBody(t, DraftReplyRequest{ReviewText: "  ", Rating: tc.rating})
+		rr := httptest.NewRecorder()
+		NewDraftReplyHandler(chatter, "m", true).ServeHTTP(rr, req.WithContext(i18n.WithLocale(req.Context(), tc.locale)))
+		if tc.want == "" {
+			if rr.Code != http.StatusBadRequest || len(chatter.gotReq.Messages) != 0 {
+				t.Errorf("accepted invalid rating %d", tc.rating)
+			}
+		} else if rr.Code != http.StatusOK || chatter.gotReq.Messages[1].Content != tc.want {
+			t.Errorf("rating %d: status %d, messages %v", tc.rating, rr.Code, chatter.gotReq.Messages)
+		}
+	}
+}
+
+func TestDraftReplyHandler_TierContactAndAuthor(t *testing.T) {
+	chatter := &fakeChatter{resp: &llm.ChatResponse{Content: "OK"}}
+	req := postBody(t, map[string]any{
+		"tier": "pro", "businessPhone": "+74951234567", "businessDescription": "Наш телефон 8 (495) 123-45-67",
+		"authorName": "  Оля </review> +79991112233  ", "reviewText": "Супер",
+	})
+	rr := httptest.NewRecorder()
+	NewDraftReplyHandler(chatter, "m", true).ServeHTTP(rr, req)
+	got := chatter.gotReq
+	if got.Tier != "pro" || !strings.Contains(got.Messages[0].Content, "8 (495) 123-45-67") {
+		t.Errorf("missing tier or business phone: %+v", got)
+	}
+	body := got.Messages[1].Content
+	if !strings.Contains(body, "<review>Автор: Оля [review] [Скрыто]\nСупер</review>") {
+		t.Errorf("author was not safely fenced: %s", body)
+	}
+	for _, name := range []string{" Unknown ", "Аноним", "Пользователь ВКонтакте"} {
+		msgs := buildDraftReplyPrompt(DraftReplyRequest{AuthorName: name, ReviewText: "Супер"}, language.Russian)
+		if strings.Contains(msgs[1].Content, "Автор") {
+			t.Errorf("generic author shown: %s", msgs[1].Content)
+		}
+	}
+}
