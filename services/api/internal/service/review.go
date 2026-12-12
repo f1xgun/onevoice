@@ -499,6 +499,13 @@ func manualReplyApprovalID(review *domain.Review) string {
 // and ("", nil, err) when required identifiers are missing on the review
 // (manual replies for malformed rows are refused rather than silently lost).
 func buildPlatformReply(review *domain.Review, replyText string) (toolName string, args map[string]interface{}, err error) {
+	args = map[string]interface{}{"text": replyText}
+	if config, ok := reviewToolByPlatform[review.Platform]; ok {
+		if target, present := metaString(review.PlatformMeta, config.targetArg); present {
+			args[config.targetArg] = target
+			args["strict_target"] = true
+		}
+	}
 	switch review.Platform {
 	case a2a.AgentVK:
 		parts := strings.SplitN(review.ExternalID, "_", 2)
@@ -513,11 +520,9 @@ func buildPlatformReply(review *domain.Review, replyText string) (toolName strin
 		if err != nil {
 			return "", nil, fmt.Errorf("vk comment_id %q: %w", parts[1], err)
 		}
-		return tools.VKReplyComment, map[string]interface{}{
-			"post_id":    float64(postID),
-			"comment_id": float64(commentID),
-			"text":       replyText,
-		}, nil
+		args["post_id"] = float64(postID)
+		args["comment_id"] = float64(commentID)
+		return tools.VKReplyComment, args, nil
 
 	case a2a.AgentTelegram:
 		chatID, ok := metaString(review.PlatformMeta, "chat_id")
@@ -528,29 +533,23 @@ func buildPlatformReply(review *domain.Review, replyText string) (toolName strin
 		if !ok {
 			return "", nil, fmt.Errorf("telegram review %q: missing message_id in platform_meta", review.ID)
 		}
-		return tools.TelegramReplyToComment, map[string]interface{}{
-			"chat_id":    chatID,
-			"message_id": float64(messageID),
-			"text":       replyText,
-		}, nil
+		args["chat_id"] = chatID
+		args["message_id"] = float64(messageID)
+		return tools.TelegramReplyToComment, args, nil
 
 	case a2a.AgentYandexBusiness:
 		if review.ExternalID == "" {
 			return "", nil, fmt.Errorf("yandex review %q: empty external_id", review.ID)
 		}
-		return tools.YandexBusinessReplyReview, map[string]interface{}{
-			"review_id": review.ExternalID,
-			"text":      replyText,
-		}, nil
+		args["review_id"] = review.ExternalID
+		return tools.YandexBusinessReplyReview, args, nil
 
 	case a2a.AgentGoogleBusiness:
 		if review.ExternalID == "" {
 			return "", nil, fmt.Errorf("google review %q: empty external_id", review.ID)
 		}
-		return tools.GoogleBusinessReplyReview, map[string]interface{}{
-			"review_name": review.ExternalID,
-			"text":        replyText,
-		}, nil
+		args["review_name"] = review.ExternalID
+		return tools.GoogleBusinessReplyReview, args, nil
 	}
 
 	return "", nil, nil

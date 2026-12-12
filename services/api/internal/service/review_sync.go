@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	natslib "github.com/nats-io/nats.go"
@@ -27,10 +28,7 @@ const reviewSyncBatchSize = 50
 // single sync fetch.
 const reviewSyncDispatchTimeout = 60 * time.Second
 
-// reviewSyncConcurrency bounds how many (business, platform) pairs SyncAll syncs
-// at once. Kept small so a fleet-wide tick spreads load across the platform
-// agents (the Yandex RPA agent especially) rather than dispatching every pair
-// simultaneously.
+// reviewSyncConcurrency bounds concurrent integration fetches across a pass.
 const reviewSyncConcurrency = 4
 
 // ingestedTextMaxRunes bounds the review/reply text stored from a sync fetch.
@@ -40,15 +38,11 @@ const reviewSyncConcurrency = 4
 // surface alongside the drafter's per-example clamp.
 const ingestedTextMaxRunes = 8000
 
-// reviewToolByPlatform maps a platform ID to the tool name that returns
-// review/comment-like entries. Not every platform follows the __get_reviews
-// suffix — VK uses __get_comments because wall.getComments is the native VK
-// API method name and the tool was originally registered for on-demand LLM
-// access.
-var reviewToolByPlatform = map[string]string{
-	a2a.AgentTelegram:       tools.TelegramGetReviews,
-	a2a.AgentYandexBusiness: tools.YandexBusinessGetReviews,
-	a2a.AgentVK:             tools.VKGetComments,
+// The target argument also identifies the source integration in PlatformMeta.
+var reviewToolByPlatform = map[string]struct{ tool, targetArg string }{
+	a2a.AgentTelegram:       {tools.TelegramGetReviews, "channel_id"},
+	a2a.AgentYandexBusiness: {tools.YandexBusinessGetReviews, "external_id"},
+	a2a.AgentVK:             {tools.VKGetComments, "group_id"},
 }
 
 // reviewSupportedPlatforms lists the platforms the syncer should poll.
@@ -125,93 +119,80 @@ func (s *ReviewSyncer) runOnce(ctx context.Context) {
 }
 
 // SyncAll fetches reviews for every active integration on supported platforms.
-// One NATS request is sent per unique (businessID, platform) pair to avoid
-// redundant calls when a business has multiple integrations for the same platform.
 func (s *ReviewSyncer) SyncAll(ctx context.Context) error {
 	integrations, err := s.integRepo.ListAllActiveByPlatforms(ctx, reviewSupportedPlatforms)
 	if err != nil {
 		return fmt.Errorf("list integrations: %w", err)
 	}
-
-	type key struct {
-		businessID uuid.UUID
-		platform   string
-	}
-	seen := make(map[key]bool, len(integrations))
-	pairs := make([]key, 0, len(integrations))
-	for _, integ := range integrations {
-		k := key{businessID: integ.BusinessID, platform: integ.Platform}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		pairs = append(pairs, k)
-	}
-
-	// Sync the unique pairs concurrently, bounded so a fleet-wide tick never
-	// fans out an unbounded burst of NATS dispatches at the platform agents.
-	sem := make(chan struct{}, reviewSyncConcurrency)
-	var wg sync.WaitGroup
-	for _, p := range pairs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(k key) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := s.syncOne(ctx, k.businessID, k.platform); err != nil {
-				slog.Error("review sync: error syncing integration",
-					"business_id", k.businessID,
-					"platform", k.platform,
-					"error", err,
-				)
-			}
-		}(p)
-	}
-	wg.Wait()
+	s.syncIntegrations(ctx, integrations)
 	return nil
 }
 
-// SyncForBusiness fetches reviews for every supported platform that this
-// business has at least one active integration for, in parallel. The manual-
-// refresh endpoint calls it so the operator can pull fresh data without
-// waiting for the next ticker tick.
+// SyncForBusiness refreshes all supported integrations on a manual request.
 func (s *ReviewSyncer) SyncForBusiness(ctx context.Context, businessID uuid.UUID) error {
 	integrations, err := s.integRepo.ListByBusinessID(ctx, businessID)
 	if err != nil {
 		return fmt.Errorf("list integrations: %w", err)
 	}
-	platforms := make(map[string]bool, len(integrations))
-	for _, integ := range integrations {
-		if integ.Status != domain.IntegrationStatusActive {
-			continue
-		}
-		if _, ok := reviewToolByPlatform[integ.Platform]; ok {
-			platforms[integ.Platform] = true
-		}
-	}
 	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
-
-	var wg sync.WaitGroup
-	for platform := range platforms {
-		wg.Add(1)
-		go func(p string) {
-			defer wg.Done()
-			if err := s.syncOne(syncCtx, businessID, p); err != nil {
-				slog.Error("review refresh: platform sync failed",
-					"business_id", businessID, "platform", p, "error", err,
-				)
-			}
-		}(platform)
-	}
-	wg.Wait()
+	s.syncIntegrations(syncCtx, integrations)
 	return nil
 }
 
-// syncOne fetches reviews for a single (businessID, platform) pair via NATS
-// and upserts them into MongoDB.
-func (s *ReviewSyncer) syncOne(ctx context.Context, businessID uuid.UUID, platform string) error {
-	toolName, ok := reviewToolByPlatform[platform]
+func (s *ReviewSyncer) syncIntegrations(ctx context.Context, integrations []domain.Integration) {
+	type pair struct {
+		businessID uuid.UUID
+		platform   string
+	}
+	groups := make(map[pair]map[string]struct{})
+	for _, integ := range integrations {
+		if _, supported := reviewToolByPlatform[integ.Platform]; !supported || integ.Status != domain.IntegrationStatusActive {
+			continue
+		}
+		key := pair{integ.BusinessID, integ.Platform}
+		if groups[key] == nil {
+			groups[key] = make(map[string]struct{})
+		}
+		groups[key][integ.ExternalID] = struct{}{}
+	}
+
+	sem := make(chan struct{}, reviewSyncConcurrency)
+	var wg sync.WaitGroup
+	for key, targets := range groups {
+		// The last branch to finish drafts for the whole pair, even if that
+		// branch failed and another branch was the one that upserted.
+		var remaining atomic.Int64
+		var succeeded atomic.Bool
+		remaining.Store(int64(len(targets)))
+		for externalID := range targets {
+			sem <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				if err := s.syncOne(ctx, key.businessID, key.platform, externalID); err != nil {
+					slog.ErrorContext(ctx, "review sync: error syncing integration",
+						"business_id", key.businessID, "platform", key.platform, "external_id", externalID, "error", err)
+				} else {
+					succeeded.Store(true)
+				}
+				if remaining.Add(-1) != 0 || !succeeded.Load() || s.drafter == nil {
+					return
+				}
+				draftCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				defer cancel()
+				if err := s.drafter.GenerateForBusiness(draftCtx, key.businessID, key.platform); err != nil {
+					slog.WarnContext(ctx, "review sync: draft pass failed",
+						"business_id", key.businessID, "platform", key.platform, "error", err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+}
+
+// syncOne fetches and upserts reviews for a single integration.
+func (s *ReviewSyncer) syncOne(ctx context.Context, businessID uuid.UUID, platform, externalID string) error {
+	config, ok := reviewToolByPlatform[platform]
 	if !ok {
 		return fmt.Errorf("no review tool registered for platform %q", platform)
 	}
@@ -221,50 +202,42 @@ func (s *ReviewSyncer) syncOne(ctx context.Context, businessID uuid.UUID, platfo
 		// Re-read the full retained window, including any previous failed Mongo batch.
 		limit = domain.TelegramReviewLimitMax
 	}
-	resp, err := dispatchTool(ctx, s.nc, platform, toolName,
-		map[string]interface{}{"limit": float64(limit)}, businessID.String(), reviewSyncDispatchTimeout)
+	args := map[string]interface{}{"limit": float64(limit)}
+	if externalID != "" {
+		// A disconnected branch must not silently fetch a different branch's reviews.
+		args[config.targetArg] = externalID
+		args["strict_target"] = true
+	}
+	resp, err := dispatchTool(ctx, s.nc, platform, config.tool, args, businessID.String(), reviewSyncDispatchTimeout)
 	if err != nil {
 		return err
 	}
 
-	reviewsRaw, ok := resp.Result["reviews"]
-	if !ok {
-		reviewsRaw, ok = resp.Result["comments"]
+	reviewsRaw, hasReviews := resp.Result["reviews"]
+	if !hasReviews {
+		reviewsRaw, hasReviews = resp.Result["comments"]
 	}
-	if !ok {
-		return nil
+	if !hasReviews {
+		return fmt.Errorf("missing review list from %s", config.tool)
 	}
-	reviewsList, ok := reviewsRaw.([]interface{})
-	if !ok {
-		return nil
+	var reviewsList []interface{}
+	if reviewsRaw != nil {
+		var ok bool
+		reviewsList, ok = reviewsRaw.([]interface{})
+		if !ok {
+			return fmt.Errorf("invalid review list from %s", config.tool)
+		}
 	}
 
-	reviews := dedupeReviewsByExternalID(reviewsList, businessID.String(), platform)
+	reviews := dedupeReviewsByExternalID(reviewsList, businessID.String(), platform, externalID)
 
 	upsertCtx, upsertCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer upsertCancel()
 
 	if err := s.reviewRepo.BulkUpsert(upsertCtx, reviews); err != nil {
-		slog.Error("review sync: bulk upsert failed",
-			"business_id", businessID,
-			"platform", platform,
-			"count", len(reviews),
-			"error", err,
-		)
-		return fmt.Errorf("bulk upsert reviews: %w", err)
+		return fmt.Errorf("bulk upsert %d reviews: %w", len(reviews), err)
 	}
 
-	if s.drafter != nil {
-		draftCtx, draftCancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer draftCancel()
-		if err := s.drafter.GenerateForBusiness(draftCtx, businessID, platform); err != nil {
-			slog.Warn("review sync: draft pass failed",
-				"business_id", businessID,
-				"platform", platform,
-				"error", err,
-			)
-		}
-	}
 	return nil
 }
 
@@ -276,7 +249,7 @@ func (s *ReviewSyncer) syncOne(ctx context.Context, businessID uuid.UUID, platfo
 // index 0 on each 'load more' pass, so the same external_id is emitted more than
 // once in one batch; without this collapse an unordered BulkWrite would insert
 // the same review twice on any non-unique-index path.
-func dedupeReviewsByExternalID(reviewsList []interface{}, businessID, platform string) []*domain.Review {
+func dedupeReviewsByExternalID(reviewsList []interface{}, businessID, platform, integrationExternalID string) []*domain.Review {
 	seen := make(map[string]int, len(reviewsList))
 	out := make([]*domain.Review, 0, len(reviewsList))
 	for _, r := range reviewsList {
@@ -284,7 +257,7 @@ func dedupeReviewsByExternalID(reviewsList []interface{}, businessID, platform s
 		if !ok {
 			continue
 		}
-		review := reviewFromMap(m, businessID, platform)
+		review := reviewFromMap(m, businessID, platform, integrationExternalID)
 		if review.ExternalID == "" {
 			continue
 		}
@@ -303,7 +276,7 @@ func dedupeReviewsByExternalID(reviewsList []interface{}, businessID, platform s
 //   - native review shape (Telegram, Yandex.Business): id, author, rating,
 //     text, reply, created_at.
 //   - VK comment shape: id (int), from_id, text, date (unix), post_id.
-func reviewFromMap(m map[string]interface{}, businessID, platform string) *domain.Review {
+func reviewFromMap(m map[string]interface{}, businessID, platform, integrationExternalID string) *domain.Review {
 	externalID := externalIDFromMap(m, platform)
 	text, _ := m["text"].(string)
 	reply, _ := m["reply"].(string)
@@ -362,6 +335,12 @@ func reviewFromMap(m map[string]interface{}, businessID, platform string) *domai
 			review.PlatformMeta[apiplatform.YandexReviewPublishedAtKey] = published.Format(time.RFC3339)
 			review.CreatedAt = published
 		}
+	}
+	if config, ok := reviewToolByPlatform[platform]; ok && integrationExternalID != "" {
+		if review.PlatformMeta == nil {
+			review.PlatformMeta = make(map[string]interface{})
+		}
+		review.PlatformMeta[config.targetArg] = integrationExternalID
 	}
 	return review
 }

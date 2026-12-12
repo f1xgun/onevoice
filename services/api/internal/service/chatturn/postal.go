@@ -272,36 +272,31 @@ func (t *Turn) onToolResult(
 }
 
 func (t *Turn) chatVerificationIntent(ctx context.Context, businessID, toolName string, args map[string]interface{}) (expected map[string]string, target, status string) {
-	stringArg := func(key string) (string, bool) { value, ok := args[key].(string); return value, ok }
+	platform, taskType, _ := strings.Cut(toolName, "__")
 	switch toolName {
 	case tools.VKUpdateGroupInfo:
-		target, ok := stringArg("group_id")
-		if !ok {
+		expected, target, status = platformsync.VerificationIntent(platform, taskType, args)
+		if status == domain.VerificationUnsupported || target == "" {
+			groupID, _ := args["group_id"].(string)
+			return nil, groupID, domain.VerificationUnverifiable
+		}
+		return expected, target, status
+	case tools.YandexBusinessUpdateHours:
+		target = t.yandexTarget(ctx, businessID, args)
+		if target == "" {
 			return nil, "", domain.VerificationUnverifiable
 		}
-		expected := map[string]string{}
-		for key, field := range map[string]string{"title": platformsync.FieldTitle, "description": platformsync.FieldDescription, "website": platformsync.FieldWebsite} {
-			if value, found := stringArg(key); found {
-				expected[field] = value
-			}
-		}
-		if phone, found := stringArg("phone"); found && phone != "" {
-			expected[platformsync.FieldPhone] = phone
-		}
-		if len(expected) > 0 {
-			return expected, target, domain.VerificationPending
-		}
-		return nil, target, domain.VerificationUnverifiable
-	case tools.YandexBusinessUpdateHours:
-		return map[string]string{platformsync.FieldSchedule: valueOrEmpty(args, "hours")}, t.yandexTarget(ctx, businessID), domain.VerificationPending
+		return platformsync.VerificationIntent(platform, taskType, map[string]interface{}{
+			"permalink": target, "hours": args["hours"],
+		})
 	case tools.YandexBusinessUpdateInfo:
-		expected := map[string]string{}
+		expected = map[string]string{}
 		for _, field := range []string{platformsync.FieldPhone, platformsync.FieldDescription} {
-			if value, ok := stringArg(field); ok {
+			if value, ok := args[field].(string); ok {
 				expected[field] = value
 			}
 		}
-		target := t.yandexTarget(ctx, businessID)
+		target = t.yandexTarget(ctx, businessID, args)
 		if target != "" && len(expected) > 0 {
 			return expected, target, domain.VerificationPending
 		}
@@ -311,23 +306,34 @@ func (t *Turn) chatVerificationIntent(ctx context.Context, businessID, toolName 
 	}
 }
 
-func valueOrEmpty(args map[string]interface{}, key string) string {
-	value, _ := args[key].(string)
-	return value
-}
-func (t *Turn) yandexTarget(ctx context.Context, businessID string) string {
+func (t *Turn) yandexTarget(ctx context.Context, businessID string, args map[string]interface{}) string {
 	id, err := uuid.Parse(businessID)
-	if err != nil {
+	if err != nil || t.deps.Integrations == nil {
 		return ""
 	}
 	integrations, err := t.deps.Integrations.ListByBusinessID(ctx, id)
 	if err != nil {
 		return ""
 	}
+	// Match the Yandex agent's precedence when both hints are present.
+	requested, _ := args["external_id"].(string)
+	if requested == "" {
+		requested, _ = args["permalink"].(string)
+	}
+	var sole string
+	active := 0
 	for _, integration := range integrations {
-		if integration.Platform == a2a.AgentYandexBusiness && integration.Status == domain.IntegrationStatusActive {
-			return integration.ExternalID
+		if integration.Platform != a2a.AgentYandexBusiness || integration.Status != domain.IntegrationStatusActive {
+			continue
 		}
+		if requested != "" && integration.ExternalID == requested {
+			return requested
+		}
+		active++
+		sole = integration.ExternalID
+	}
+	if requested == "" && active == 1 {
+		return sole
 	}
 	return ""
 }

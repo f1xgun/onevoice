@@ -159,16 +159,23 @@ func resolveGroupTarget(supplied, resolved string) string {
 	return ensureNegativeGroupID(resolved)
 }
 
-func (h *Handler) getClient(ctx context.Context, req a2a.ToolRequest) (VKClient, string, error) {
+func (h *Handler) groupToken(ctx context.Context, req a2a.ToolRequest) (info TokenInfo, groupID string, err error) {
 	suppliedGroupID, _ := req.Args["group_id"].(string)
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, suppliedGroupID, req.Tool)
+	info, err = agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, suppliedGroupID, req.Tool)
+	if err != nil {
+		return TokenInfo{}, "", err
+	}
+	if strict, _ := req.Args[strictTargetArg].(bool); strict && ensureNegativeGroupID(suppliedGroupID) != ensureNegativeGroupID(info.ExternalID) {
+		return TokenInfo{}, "", a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("vk: original connected community is unavailable")))
+	}
+	return info, resolveGroupTarget(suppliedGroupID, info.ExternalID), nil
+}
+
+func (h *Handler) getClient(ctx context.Context, req a2a.ToolRequest) (VKClient, string, error) {
+	info, groupID, err := h.groupToken(ctx, req)
 	if err != nil {
 		return nil, "", err
 	}
-	if strict, _ := req.Args[strictTargetArg].(bool); strict && ensureNegativeGroupID(suppliedGroupID) != ensureNegativeGroupID(info.ExternalID) {
-		return nil, "", a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("vk: original connected community is unavailable")))
-	}
-	groupID := resolveGroupTarget(suppliedGroupID, info.ExternalID)
 	return h.clientFactory(info.AccessToken), groupID, nil
 }
 
@@ -176,12 +183,10 @@ func (h *Handler) getClient(ctx context.Context, req a2a.ToolRequest) (VKClient,
 // Priority: user token > service key (open walls) > community token (limited reads).
 // Community wall must be open/limited for service key reads to work.
 func (h *Handler) getReadClient(ctx context.Context, req a2a.ToolRequest) (VKClient, string, error) {
-	suppliedGroupID, _ := req.Args["group_id"].(string)
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, suppliedGroupID, req.Tool)
+	info, groupID, err := h.groupToken(ctx, req)
 	if err != nil {
 		return nil, "", err
 	}
-	groupID := resolveGroupTarget(suppliedGroupID, info.ExternalID)
 	if info.UserToken != "" {
 		return h.clientFactory(info.UserToken), groupID, nil
 	}

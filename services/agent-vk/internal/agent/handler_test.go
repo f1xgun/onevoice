@@ -1578,3 +1578,16 @@ func TestHandler_DeleteComment_StringID_Succeeds(t *testing.T) {
 	assert.Equal(t, 77, gotCommentID)
 	assert.Equal(t, "deleted", resp.Result["status"])
 }
+
+func TestReviewToolsRejectReplacementCommunity(t *testing.T) {
+	factory := func(string) agent.VKClient { t.Fatal("unexpected VK client for replacement community"); return nil }
+	h := agent.NewHandler(&mockTokenFetcher{extID: "123"}, factory, "", nil)
+	for _, tool := range []string{tools.VKGetComments, tools.VKReplyComment} {
+		t.Run(tool, func(t *testing.T) {
+			_, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tool, BusinessID: "biz", Args: map[string]any{
+				"group_id": "999", "strict_target": true, "post_id": float64(11), "comment_id": float64(42), "text": "reply",
+			}})
+			require.Equal(t, "channel_not_found", a2a.CodeOf(err))
+		})
+	}
+}
