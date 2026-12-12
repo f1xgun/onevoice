@@ -2,21 +2,26 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
 type BusinessSyncer interface {
 	SyncBusiness(business *domain.Business)
 }
 
-// SyncRunner owns a bounded queue and fixed startup workers for business sync.
+// SyncRunner uses the durable outbox when configured, otherwise its bounded local queue.
 type SyncRunner struct {
-	syncer *Syncer
-	jobs   chan syncJob
-	ctx    context.Context
+	syncer     *Syncer
+	jobs       chan syncJob
+	ctx        context.Context
+	store      ExternalOperationStore
+	businesses BusinessLoader
+	wake       chan struct{}
 }
 
 func NewSyncRunner(syncer *Syncer, queueSize int) *SyncRunner {
@@ -31,16 +36,25 @@ func (r *SyncRunner) Start(ctx context.Context, workers int, wg *sync.WaitGroup)
 	if workers <= 0 {
 		workers = 2
 	}
+	if r.store != nil {
+		r.startDurable(ctx, workers, wg)
+		return
+	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() { defer wg.Done(); r.worker(ctx) }()
 	}
 }
 
-// SyncBusiness snapshots the value before enqueueing so callers cannot mutate
-// it after the request returns.
+// SyncBusiness queues the ID for a live reload or a snapshot for local workers.
 func (r *SyncRunner) SyncBusiness(business *domain.Business) {
 	if business == nil || r.ctx == nil {
+		return
+	}
+	if r.store != nil {
+		if err := r.enqueue(business.ID, repository.OpKindSyncBusiness, nil); err != nil {
+			slog.Error("enqueue business sync", "business_id", business.ID, "error", err)
+		}
 		return
 	}
 	job := *business
@@ -83,6 +97,13 @@ func (r *SyncRunner) SyncSchedule(business *domain.Business) error {
 	if business == nil || r.ctx == nil || r.ctx.Err() != nil {
 		return domain.ErrServiceUnavailable
 	}
+	if r.store != nil {
+		if err := r.enqueue(business.ID, repository.OpKindSyncSchedule, nil); err != nil {
+			slog.Error("enqueue schedule sync", "business_id", business.ID, "error", err)
+			return domain.ErrServiceUnavailable
+		}
+		return nil
+	}
 	select {
 	case <-r.ctx.Done():
 		return domain.ErrServiceUnavailable
@@ -100,6 +121,16 @@ func (r *SyncRunner) SyncSpecialDates(business *domain.Business, change domain.S
 	// Copy slices so edits after enqueue cannot change deletion ownership.
 	change.Previous = append([]domain.SpecialDateHours{}, change.Previous...)
 	change.Current = append([]domain.SpecialDateHours{}, change.Current...)
+	if r.store != nil {
+		payload, err := json.Marshal(change)
+		if err == nil {
+			err = r.enqueue(business.ID, repository.OpKindSyncSpecialDates, payload)
+		}
+		if err != nil {
+			slog.Error("enqueue special dates sync", "business_id", business.ID, "error", err)
+		}
+		return
+	}
 	select {
 	case <-r.ctx.Done():
 		slog.Warn("platform sync queue stopped", "business_id", business.ID)

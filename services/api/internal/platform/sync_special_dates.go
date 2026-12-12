@@ -17,23 +17,20 @@ type specialDatesSyncer interface {
 // not dispatch profile fields or weekly hours and retains the owned-date
 // change in the recorded task for reproducible retries.
 func (s *Syncer) SyncSpecialDatesContext(ctx context.Context, b *domain.Business, change domain.SpecialDateHoursChange) {
-	integrations, err := s.integrations.ListByBusinessID(ctx, b.ID)
-	if err != nil {
-		slog.ErrorContext(ctx, "list integrations for special dates", "error", err)
-		return
+	if err := s.ExecuteSpecialDatesSync(ctx, b, change); err != nil {
+		slog.ErrorContext(ctx, "special dates sync failed", "business_id", b.ID, "error", err)
 	}
+}
+
+func (s *Syncer) ExecuteSpecialDatesSync(ctx context.Context, b *domain.Business, change domain.SpecialDateHoursChange) error {
 	raw, err := json.Marshal(change)
 	if err != nil {
-		slog.ErrorContext(ctx, "encode special dates", "error", err)
-		return
+		return fmt.Errorf("encode special dates: %w", err)
 	}
-	for _, integ := range integrations {
-		if integ.Status != domain.IntegrationStatusActive {
-			continue
-		}
-		impl, ok := s.perPlatform[integ.Platform].(specialDatesSyncer)
+	return s.forActiveIntegrations(ctx, b.ID, func(integ domain.Integration, platform any) {
+		impl, ok := platform.(specialDatesSyncer)
 		if !ok {
-			continue
+			return
 		}
 		s.runWithTask(ctx, b, integ, capabilityDispatch{
 			taskType:       "sync_special_dates",
@@ -46,7 +43,7 @@ func (s *Syncer) SyncSpecialDatesContext(ctx context.Context, b *domain.Business
 				return impl.SyncSpecialDates(ctx, b, integ, change)
 			},
 		})
-	}
+	})
 }
 
 func (y *YandexSyncer) SyncSpecialDates(ctx context.Context, b *domain.Business, integ domain.Integration, change domain.SpecialDateHoursChange) error {

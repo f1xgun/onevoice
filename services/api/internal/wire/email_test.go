@@ -150,6 +150,8 @@ func (s errSender) Send(_ context.Context, _ email.Message) (string, error) { re
 // expectPendingCount queues the per-tick CountPending sample drainOutboxOnce
 // emits before draining.
 func expectPendingCount(mock pgxmock.PgxPoolIface, n int) {
+	mock.ExpectExec(`UPDATE email_outbox SET status = 'pending', claimed_at = NULL WHERE status = 'processing' AND claimed_at < \$1`).
+		WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 0))
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM email_outbox WHERE status = 'pending'`).
 		WillReturnRows(mock.NewRows([]string{"count"}).AddRow(n))
 }
@@ -160,6 +162,24 @@ func drainRow(mock pgxmock.PgxPoolIface, id uuid.UUID, attempts int) {
 		WithArgs(outboxBatchLimit).
 		WillReturnRows(mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at"}).
 			AddRow(id, "u@example.com", "subj", "body", "", attempts, time.Now().UTC()))
+}
+
+func TestDrainOutboxOnceContinuesAfterRecoveryError(t *testing.T) {
+	mock, err := pgxmock.NewPool()
+	require.NoError(t, err)
+	t.Cleanup(mock.Close)
+	mock.ExpectExec(`UPDATE email_outbox SET status = 'pending', claimed_at = NULL`).
+		WithArgs(pgxmock.AnyArg()).WillReturnError(fmt.Errorf("recovery unavailable"))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM email_outbox`).
+		WillReturnRows(mock.NewRows([]string{"count"}).AddRow(1))
+	id := uuid.New()
+	drainRow(mock, id, 0)
+	mock.ExpectExec(`UPDATE email_outbox SET status = 'sent'`).
+		WithArgs(id).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+	var log bytes.Buffer
+	drainOutboxOnce(t.Context(), bufLogger(&log), repository.NewEmailOutboxRepository(mock), stubSender{}, 5)
+	require.Contains(t, log.String(), "recovery unavailable")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestDrainOutboxOnce_Metrics(t *testing.T) {
@@ -235,7 +255,7 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 
 		expectPendingCount(mock, 1)
 		drainRow(mock, id, 4)
-		mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+attempts = \$2`).
+		mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+claimed_at = NULL,\s+attempts = \$2`).
 			WithArgs(id, 5, fmt.Sprintf("%v", email.ErrTransient)).
 			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
@@ -248,17 +268,8 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 	})
 }
 
-// TestDrainOutboxOnce_StrandedSentBacksOffAndScrubs is the fail-on-revert guard
-// for the unbounded-duplicate-email fix: when Send succeeds but the 'sent'
-// persist (MarkSent) fails, the worker must issue a second write that bumps
-// next_attempt_at and scrubs the body, so the next tick does NOT immediately
-// re-Send the same still-valid recovery token. Without that write the row stays
-// 'pending' with next_attempt_at <= NOW and its plaintext token intact, and the
-// recipient gets a fresh real email every poll tick forever.
-//
-// Fail-on-revert: drop the RescheduleStrandedSent call in drainOutboxOnce and
-// only the MarkSent Exec runs — the expected bump+scrub UPDATE never fires, so
-// ExpectationsWereMet fails.
+// If delivery succeeds but MarkSent fails, a second write must back off
+// and scrub the body before stale recovery can expose the token again.
 func TestDrainOutboxOnce_StrandedSentBacksOffAndScrubs(t *testing.T) {
 	mock, err := pgxmock.NewPool()
 	require.NoError(t, err)
@@ -270,7 +281,7 @@ func TestDrainOutboxOnce_StrandedSentBacksOffAndScrubs(t *testing.T) {
 	drainRow(mock, id, 0)
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'sent'`).
 		WithArgs(id).WillReturnError(fmt.Errorf("persist latency: connection reset"))
-	mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2,\s+last_error = 'stranded after successful delivery',\s+next_attempt_at = NOW\(\) \+ \(\$3::interval\),\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status = 'pending'`).
+	mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2,\s+status = 'pending',\s+claimed_at = NULL,\s+last_error = 'stranded after successful delivery',\s+next_attempt_at = NOW\(\) \+ \(\$3::interval\),\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
 		WithArgs(id, 1, "120 seconds").
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
@@ -390,8 +401,8 @@ func (s cancelOnSendSender) Send(_ context.Context, _ email.Message) (string, er
 
 // TestDrainOutboxOnce_MarkSentSurvivesCanceledParent proves the dup-email
 // guard: a SIGTERM that cancels the worker ctx right after a successful Send
-// must NOT abort the 'sent' persist, or the row stays 'pending' and the next
-// tick re-Sends it (Unisender has no idempotency key → duplicate mail).
+// must NOT abort the 'sent' persist, or stale recovery can re-send the mail
+// (Unisender has no idempotency key).
 //
 // The fake sender cancels the parent ctx the moment delivery succeeds, exactly
 // the SIGTERM-after-Send window cmd/main.go exposes. The success-path UPDATE
