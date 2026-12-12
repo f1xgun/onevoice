@@ -222,8 +222,7 @@ func (w *Worker) clearNudge(ctx context.Context, integ domain.Integration, fresh
 // ownerChatsByBusiness builds a businessID → owner private-chat lookup from the
 // active Telegram integrations in the fleet. The nudge must reach the owner's
 // private chat (telegram_user_id), never the public channel external_id, so a
-// Yandex break resolves the recipient through the same bound-owner metadata the
-// weekly owner-brief uses. First bound chat per business wins.
+// Yandex break resolves the recipient through verified owner metadata. First bound chat per business wins.
 func ownerChatsByBusiness(integrations []domain.Integration) map[uuid.UUID]string {
 	out := make(map[uuid.UUID]string)
 	for i := range integrations {

@@ -434,33 +434,6 @@ func TestYandexFetch_ViaNATSStub(t *testing.T) {
 	}
 }
 
-func TestPrivateDriftRecipientRequiresPositiveNumericUserID(t *testing.T) {
-	businessID := uuid.New()
-	for _, tc := range []struct {
-		value string
-		ok    bool
-	}{
-		{"123456", true},
-		{" 123456 ", true},
-		{"-100123456", false},
-		{"@channel", false},
-		{"0", false},
-		{"", false},
-	} {
-		svc := &ReconciliationService{integRepo: &fakeReconcileIntegRepo{byPlatform: []domain.Integration{{
-			Status:   domain.IntegrationStatusActive,
-			Metadata: map[string]interface{}{"telegram_user_id": tc.value},
-		}}}}
-		_, ok, err := svc.privateDriftRecipient(context.Background(), businessID)
-		if err != nil {
-			t.Fatalf("privateDriftRecipient(%q): %v", tc.value, err)
-		}
-		if ok != tc.ok {
-			t.Errorf("privateDriftRecipient(%q) ok=%v, want %v", tc.value, ok, tc.ok)
-		}
-	}
-}
-
 func TestDriftDMDisabledDespiteLegacyEnabledAndRecipientFailure(t *testing.T) {
 	episode := domain.DriftAlertEpisode{
 		SyncStateID: uuid.New(), EpisodeID: uuid.New(), BusinessID: uuid.New(),
@@ -546,16 +519,6 @@ func TestReconcileCanceledContextStopsDueAdmission(t *testing.T) {
 	}
 	if reads := businesses.reads.Load(); reads != 0 {
 		t.Fatalf("admitted %d due checks after cancellation", reads)
-	}
-}
-
-func TestLocalizedDriftFieldsUsesClosedLabels(t *testing.T) {
-	fields := []string{platform.FieldTitle, platform.FieldDescription, platform.FieldWebsite, platform.FieldSchedule, "unknown"}
-	if got := localizedDriftFields(fields, "ru"); got != "название, описание, сайт, часы работы" {
-		t.Fatalf("Russian labels = %q", got)
-	}
-	if got := localizedDriftFields(fields, "en"); got != "name, description, website, business hours" {
-		t.Fatalf("English labels = %q", got)
 	}
 }
 

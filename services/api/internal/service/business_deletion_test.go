@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -60,9 +61,7 @@ func (f *fakeDeletionOutbox) CancelPendingBusinessT7ByRecipient(_ context.Contex
 // drift between the interface and the adapter fails the build, not at runtime.
 var _ BusinessDeletionRepo = (*repository.BusinessDeletionExtAdapter)(nil)
 
-// fakeBusinessDeletionRepo is an in-memory BusinessDeletionRepo double. It
-// avoids the pool by exercising only requireOwner + the non-tx CancelDeletion
-// path; the tx paths are covered by integration tests.
+// fakeBusinessDeletionRepo is an in-memory BusinessDeletionRepo double.
 type fakeBusinessDeletionRepo struct {
 	business        *domain.Business
 	canceled        bool
@@ -70,6 +69,7 @@ type fakeBusinessDeletionRepo struct {
 	getErr          error
 	requestCalled   bool
 	enumerateResult []uuid.UUID
+	blocked         uuid.UUID
 }
 
 func (f *fakeBusinessDeletionRepo) GetByIDIncludingDeleted(_ context.Context, _ uuid.UUID) (*domain.Business, error) {
@@ -99,7 +99,10 @@ func (f *fakeBusinessDeletionRepo) EnumeratePendingDeletionsInTx(_ context.Conte
 	return f.enumerateResult, nil
 }
 
-func (f *fakeBusinessDeletionRepo) HardDeleteInTx(_ context.Context, _ pgx.Tx, _ uuid.UUID) error {
+func (f *fakeBusinessDeletionRepo) HardDeleteInTx(_ context.Context, _ pgx.Tx, id uuid.UUID) error {
+	if id == f.blocked {
+		return errors.New("foreign key")
+	}
 	return nil
 }
 
@@ -308,7 +311,7 @@ func TestPurgeObjects_DeletesBusinessPrefix(t *testing.T) {
 	s := &BusinessDeletionService{objectStore: purger}
 
 	businessID := uuid.New()
-	s.purgeObjects(context.Background(), businessID)
+	require.NoError(t, s.purgeObjects(context.Background(), businessID))
 
 	require.Equal(t, []string{"businesses/" + businessID.String() + "/"}, purger.prefixes)
 }
@@ -317,57 +320,41 @@ func TestPurgeObjects_DeletesBusinessPrefix(t *testing.T) {
 // no object store is wired.
 func TestPurgeObjects_NoStoreIsNoOp(t *testing.T) {
 	s := &BusinessDeletionService{}
-	s.purgeObjects(context.Background(), uuid.New())
+	require.NoError(t, s.purgeObjects(context.Background(), uuid.New()))
 }
 
 // spyPendingPurger records every businessID passed to DeleteByBusinessID so a
-// test can assert the sweeper's post-commit cleanup purged the org's HITL
+// test can assert the sweeper's cleanup purged the org's HITL
 // pending tool-call batches.
 type spyPendingPurger struct {
 	deletedBusinessIDs []string
+	err                error
 }
 
 func (s *spyPendingPurger) DeleteByBusinessID(_ context.Context, businessID string) (int64, error) {
 	s.deletedBusinessIDs = append(s.deletedBusinessIDs, businessID)
+	return 1, s.err
+}
+
+type cleanupSpy struct {
+	domain.ConversationRepository
+	calls []string
+	fail  map[string]bool
+}
+
+func (s *cleanupSpy) MongoConversationsCleanup(ctx context.Context, id string) (int64, error) {
+	s.calls = append(s.calls, id)
+	if _, ok := ctx.Deadline(); !ok {
+		return 0, errors.New("missing cleanup deadline")
+	}
+	if s.fail[id] {
+		return 0, errors.New("mongo unreachable")
+	}
 	return 1, nil
 }
 
-// noopConvCleanup satisfies the ConversationRepository slice purgeDatastores
-// consumes (MongoBusinessCleanup) so the pending-purge wiring can be exercised
-// without a Mongo-backed conversation repository. All methods are no-ops; only
-// MongoBusinessCleanup is reached by purgeDatastores.
-type noopConvCleanup struct{}
-
-func (noopConvCleanup) Create(_ context.Context, _ *domain.Conversation) error { return nil }
-func (noopConvCleanup) GetByID(_ context.Context, _ string) (*domain.Conversation, error) {
-	return nil, nil
-}
-func (noopConvCleanup) ListByUserID(_ context.Context, _, _ string, _, _ int) ([]domain.Conversation, error) {
-	return nil, nil
-}
-func (noopConvCleanup) Update(_ context.Context, _ *domain.Conversation) error { return nil }
-func (noopConvCleanup) Delete(_ context.Context, _ string) error               { return nil }
-func (noopConvCleanup) UpdateProjectAssignment(_ context.Context, _ string, _ *string) error {
-	return nil
-}
-func (noopConvCleanup) UpdateTitleIfPending(_ context.Context, _, _ string) error { return nil }
-func (noopConvCleanup) TransitionToAutoPending(_ context.Context, _ string) error { return nil }
-func (noopConvCleanup) Pin(_ context.Context, _, _, _ string) error               { return nil }
-func (noopConvCleanup) Unpin(_ context.Context, _, _, _ string) error             { return nil }
-func (noopConvCleanup) BumpLastMessageAt(_ context.Context, _ string, _ time.Time) error {
-	return nil
-}
-func (noopConvCleanup) SearchTitles(_ context.Context, _, _, _ string, _ *string, _ int) ([]domain.ConversationTitleHit, []string, error) {
-	return nil, nil, nil
-}
-func (noopConvCleanup) ScopedConversationIDs(_ context.Context, _, _ string, _ *string) ([]string, error) {
-	return nil, nil
-}
-func (noopConvCleanup) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
-	return 0, nil
-}
-func (noopConvCleanup) MongoBusinessCleanup(_ context.Context, _, _ string) (int64, error) {
-	return 0, nil
+func (s *cleanupSpy) MongoBusinessCleanup(ctx context.Context, id, _ string) (int64, error) {
+	return s.MongoConversationsCleanup(ctx, id)
 }
 
 // TestPurgePendingToolCalls_DeletesBusinessBatches is the fail-on-revert guard
@@ -375,17 +362,19 @@ func (noopConvCleanup) MongoBusinessCleanup(_ context.Context, _, _ string) (int
 // must purge its HITL pending tool-call batches, which carry business_id +
 // user_id + a ModelMessages conversation-history PII snapshot and have no live
 // read path once the business is gone. Reverting the purgePendingToolCalls call
-// in the sweeper's post-commit cleanup leaves DeleteByBusinessID uncalled and
+// in the sweeper's cleanup leaves DeleteByBusinessID uncalled and
 // fails this test.
 func TestPurgePendingToolCalls_DeletesBusinessBatches(t *testing.T) {
 	pending := &spyPendingPurger{}
 	s := &BusinessDeletionService{
-		conversations: noopConvCleanup{},
+		conversations: &cleanupSpy{},
 		pending:       pending,
 	}
 
 	businessID := uuid.New()
-	s.purgeDatastores(context.Background(), []purgedBusiness{{businessID: businessID, name: "Acme"}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, s.purgeDatastores(ctx, businessID, "Acme"))
 
 	require.Equal(t, []string{businessID.String()}, pending.deletedBusinessIDs,
 		"business hard-delete must purge the org's pending tool-call batches")
@@ -395,7 +384,7 @@ func TestPurgePendingToolCalls_DeletesBusinessBatches(t *testing.T) {
 // panic) when no pending repo is wired.
 func TestPurgePendingToolCalls_NoRepoIsNoOp(t *testing.T) {
 	s := &BusinessDeletionService{}
-	s.purgePendingToolCalls(context.Background(), uuid.New())
+	require.NoError(t, s.purgePendingToolCalls(context.Background(), uuid.New()))
 }
 
 // TestBusinessWithGraceDays_ReturnsCopy mirrors the account-deletion test:
@@ -407,4 +396,57 @@ func TestBusinessWithGraceDays_ReturnsCopy(t *testing.T) {
 	require.Equal(t, 23, s.t7OffsetDays, "original mutated")
 	require.Equal(t, 1, cp.graceDays)
 	require.Equal(t, 0, cp.t7OffsetDays)
+}
+
+func TestBusinessSweeperIsolatesDeleteAndCleanupFailures(t *testing.T) {
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+	tx := &deletionTestTx{}
+	mongo := &cleanupSpy{fail: map[string]bool{}}
+	for _, i := range []int{1, 3, 4, 5} {
+		mongo.fail[ids[i].String()] = true
+	}
+	store := &fakeObjectPurger{}
+	s := &BusinessDeletionService{
+		pool:          &deletionTestPool{tx: tx},
+		businesses:    &fakeBusinessDeletionRepo{business: &domain.Business{}, enumerateResult: ids, blocked: ids[0]},
+		conversations: mongo, pending: &spyPendingPurger{}, objectStore: store,
+	}
+	count, err := s.HardDeleteSweeper(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.True(t, tx.committed)
+	require.Len(t, tx.children, 6, "stop after three consecutive cleanup failures")
+	for i, sp := range tx.children {
+		require.Equal(t, 1, sp.audits)
+		require.Equal(t, i == 2, sp.committed)
+		require.Equal(t, i != 2, sp.rolledBack)
+	}
+	require.Equal(t, []string{ids[1].String(), ids[2].String(), ids[3].String(), ids[4].String(), ids[5].String()}, mongo.calls)
+	require.Equal(t, []string{"businesses/" + ids[2].String() + "/"}, store.prefixes)
+}
+
+func TestBusinessSweeperRollsBackOnStorageFailure(t *testing.T) {
+	failure := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name                  string
+		pendingErr, objectErr error
+	}{
+		{"pending batches", failure, nil},
+		{"object storage", nil, failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &deletionTestTx{}
+			s := &BusinessDeletionService{
+				pool:          &deletionTestPool{tx: tx},
+				businesses:    &fakeBusinessDeletionRepo{business: &domain.Business{}, enumerateResult: []uuid.UUID{uuid.New()}},
+				conversations: &cleanupSpy{}, pending: &spyPendingPurger{err: tc.pendingErr},
+				objectStore: &fakeObjectPurger{err: tc.objectErr},
+			}
+			count, err := s.HardDeleteSweeper(context.Background())
+			require.NoError(t, err)
+			require.Zero(t, count)
+			require.True(t, tx.children[0].rolledBack)
+			require.False(t, tx.children[0].committed)
+		})
+	}
 }

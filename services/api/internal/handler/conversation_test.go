@@ -139,7 +139,7 @@ func (m *MockConversationRepository) ScopedConversationIDs(_ context.Context, _,
 
 // MongoConversationsCleanup stub —. Handler tests don't
 // exercise the hard-delete sweeper path so the no-op is sufficient.
-func (m *MockConversationRepository) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (m *MockConversationRepository) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 

@@ -73,11 +73,6 @@ type Repos struct {
 	// product_feedback repository — system of record for in-app feedback.
 	ProductFeedback *repository.ProductFeedbackRepository
 
-	// channel_demand_signals repository — durable store behind the
-	// not-yet-supported-channel fake-door. Concrete pointer like TelemetryEvent:
-	// only ChannelRequestService depends on it.
-	ChannelDemandSignal *repository.ChannelDemandSignalRepository
-
 	// Landing — public marketing-landing capture (waitlist_signups +
 	// channel_votes). Concrete pointer: only LandingService depends on it.
 	Landing *repository.LandingRepository
@@ -101,9 +96,6 @@ type Repos struct {
 	// is consumed only by the background grant worker.
 	CreditGrant *repository.CreditGrantExtAdapter
 
-	// PresenceHealthSnapshot persists the weekly presence-health snapshot behind
-	// the read-only trend endpoint and the weekly snapshot worker.
-	PresenceHealthSnapshot domain.PresenceHealthSnapshotRepository
 	WeeklyValueRecap       domain.WeeklyValueRecapRepository
 	WeeklyValueRecapSource domain.WeeklyValueRecapSource
 }
@@ -138,14 +130,12 @@ func Repositories(h *DBHandles) *Repos {
 		UserConsents:           repository.NewUserConsentsRepository(h.PG),
 		TelemetryEvent:         repository.NewTelemetryEventRepository(h.PG),
 		ProductFeedback:        repository.NewProductFeedbackRepository(h.PG),
-		ChannelDemandSignal:    repository.NewChannelDemandSignalRepository(h.PG),
 		Landing:                repository.NewLandingRepository(h.PG),
 		MembershipLoader:       repository.NewMembershipLoader(h.PG),
 		Billing:                repository.NewBillingRepository(h.PG),
 		Subscription:           repository.NewSubscriptionRepository(h.PG),
 		PlanDefinition:         repository.NewPlanDefinitionRepository(h.PG),
 		CreditGrant:            repository.NewCreditGrantExtAdapter(h.PG),
-		PresenceHealthSnapshot: repository.NewPresenceHealthSnapshotRepository(h.PG),
 		WeeklyValueRecap:       repository.NewWeeklyValueRecapRepository(h.PG),
 		WeeklyValueRecapSource: repository.NewWeeklyValueRecapSource(h.Mongo),
 	}

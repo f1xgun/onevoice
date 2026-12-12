@@ -1,8 +1,6 @@
-// Package connhealth models per-integration connection liveness — a distinct
-// concept from the composite presence-health score (service/presencehealth).
+// Package connhealth models per-integration connection liveness.
 // Connection health answers "can OneVoice still act on this channel right now?"
-// (bot still admin, VK token still has wall scope, Yandex session still alive),
-// whereas presence health is a 0-100 rollup of rating/SLA/coverage/sync.
+// (bot still admin, VK token still has wall scope, Yandex session still alive).
 //
 // The health state is stored inside Integration.Metadata under a namespaced
 // sub-object ("connection_health") so it never collides with channel_title /

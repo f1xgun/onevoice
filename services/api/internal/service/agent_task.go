@@ -14,6 +14,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/platform"
 )
 
 // retryDispatchTimeout caps the per-platform NATS request budget for a task
@@ -276,7 +277,7 @@ func freezeRetryIntent(task *domain.AgentTask) {
 	if len(task.VerificationExpected) > 0 {
 		return
 	}
-	expected, target, status := verificationIntent(task.Platform, task.Type, task.Input)
+	expected, target, status := platform.VerificationIntent(task.Platform, task.Type, normalizeBSONContainer(task.Input))
 	if len(expected) > 0 && target != "" && status != domain.VerificationUnsupported {
 		task.VerificationExpected, task.VerificationTarget = expected, target
 	}

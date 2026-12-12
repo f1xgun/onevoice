@@ -167,10 +167,6 @@ func Handlers(cfg *config.Config, svcs *Services, repos *Repos, h *DBHandles) (*
 	if err != nil {
 		return nil, fmt.Errorf("wire: create review handler: %w", err)
 	}
-	presenceHealthHandler, err := handler.NewPresenceHealthHandler(svcs.PresenceHealth, repos.PresenceHealthSnapshot)
-	if err != nil {
-		return nil, fmt.Errorf("wire: create presence health handler: %w", err)
-	}
 	weeklyValueRecapHandler := handler.NewWeeklyValueRecapHandler(svcs.WeeklyValueRecap)
 	postHandler, err := handler.NewPostHandler(svcs.Post)
 	if err != nil {
@@ -354,7 +350,6 @@ func Handlers(cfg *config.Config, svcs *Services, repos *Repos, h *DBHandles) (*
 		InternalYandexShared: internalYandexSharedHandler,
 		ChatProxy:            chatProxyHandler,
 		Review:               reviewHandler,
-		PresenceHealth:       presenceHealthHandler,
 		WeeklyValueRecap:     weeklyValueRecapHandler,
 		Post:                 postHandler,
 		ContentTemplate:      contentTemplateHandler,
@@ -375,7 +370,6 @@ func Handlers(cfg *config.Config, svcs *Services, repos *Repos, h *DBHandles) (*
 		Consents:             consentsHandler,
 		Telemetry:            handler.NewTelemetryHandler(svcs.Telemetry),
 		Feedback:             handler.NewFeedbackHandler(svcs.Feedback),
-		ChannelRequest:       handler.NewChannelRequestHandler(svcs.ChannelRequest),
 		Landing:              handler.NewLandingHandler(svcs.Landing),
 	}, nil
 }

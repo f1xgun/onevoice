@@ -857,3 +857,31 @@ func TestUnpin(t *testing.T) {
 		assert.ErrorIs(t, err, domain.ErrConversationNotFound)
 	})
 }
+
+func TestMongoConversationsCleanup_ErasesOwnerEmail(t *testing.T) {
+	db := setupMongoTestDB(t)
+	repo := NewConversationRepository(db)
+	ctx := context.Background()
+	coll := db.Collection("conversations")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.M{"_id": "legacy", "user_id": "owner", "user_email_at_delete": "owner@example.test"},
+		bson.M{"_id": "new", "user_id": "owner"},
+		bson.M{"_id": "other", "user_id": "other"},
+	})
+	require.NoError(t, err)
+	count, err := repo.MongoConversationsCleanup(ctx, "owner")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count)
+	for _, id := range []string{"legacy", "new"} {
+		var doc bson.M
+		require.NoError(t, coll.FindOne(ctx, bson.M{"_id": id}).Decode(&doc))
+		require.Contains(t, doc, "user_id")
+		require.Nil(t, doc["user_id"])
+		require.NotContains(t, doc, "user_email_at_delete")
+		require.Equal(t, true, doc["deleted_owner"])
+		require.Contains(t, doc, "updated_at")
+	}
+	count, err = repo.MongoConversationsCleanup(ctx, "owner")
+	require.NoError(t, err)
+	require.Zero(t, count)
+}

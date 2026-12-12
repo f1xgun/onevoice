@@ -3,9 +3,7 @@
 // StartConnectionHealth runs the proactive connection-health worker: a
 // background loop that re-probes each active Yandex session, records the
 // fail-soft health verdict on the integration, and DMs the bound owner once on
-// a fresh break. It mirrors StartOwnerBrief's lifecycle (enrolled on the
-// shutdown WaitGroup, gated by an enabled flag + poll interval, observed via the
-// sweeper_* metrics) and runs an immediate first pass on start so a deploy
+// a fresh break. It runs an immediate first pass on start so a deploy
 // detects existing breaks promptly — the transition-only nudge gate + nudged_at
 // throttle make the extra pass a cheap no-op for anything already handled.
 package wire
@@ -23,7 +21,7 @@ import (
 // the worker is nil OR enabled is false (CONNECTION_HEALTH_ENABLED=false), so a
 // deploy can opt out. The goroutine is enrolled on wg (wg.Add before the spawn,
 // wg.Done on return) so shutdown joins an in-flight pass before the database
-// pools close, exactly like StartOwnerBrief. The loop stops when the parent ctx
+// pools close. The loop stops when the parent ctx
 // cancels or Services.Close is called.
 func (s *Services) StartConnectionHealth(ctx context.Context, wg *sync.WaitGroup, log *slog.Logger, enabled bool, pollInterval time.Duration) {
 	if s == nil || s.ConnectionHealth == nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/audit"
@@ -28,6 +29,7 @@ type fakeConsentRepo struct {
 	listByUserErr   error
 	upsertErr       error
 	markWithdrawErr error
+	withdrawTx      pgx.Tx
 }
 
 type withdrawCall struct {
@@ -46,9 +48,10 @@ func (f *fakeConsentRepo) ListByUser(_ context.Context, _ uuid.UUID) ([]reposito
 	return f.listByUserRows, f.listByUserErr
 }
 
-func (f *fakeConsentRepo) MarkWithdrawn(_ context.Context, _ pgx.Tx, userID uuid.UUID, purpose string) error {
+func (f *fakeConsentRepo) MarkWithdrawn(_ context.Context, tx pgx.Tx, userID uuid.UUID, purpose string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.withdrawTx = tx
 	f.withdrawnCalls = append(f.withdrawnCalls, withdrawCall{UserID: userID, Purpose: purpose})
 	return f.markWithdrawErr
 }
@@ -56,14 +59,16 @@ func (f *fakeConsentRepo) MarkWithdrawn(_ context.Context, _ pgx.Tx, userID uuid
 // fakeAccountDeletion captures the RequestDeletion call for assertion.
 type fakeAccountDeletion struct {
 	mu             sync.Mutex
+	tx             pgx.Tx
 	calledReason   string
 	calledPassword string
 	err            error
 }
 
-func (f *fakeAccountDeletion) RequestDeletion(_ context.Context, _ uuid.UUID, password, _, _, reason string) error {
+func (f *fakeAccountDeletion) RequestDeletionInTx(_ context.Context, tx pgx.Tx, _ uuid.UUID, password, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.tx = tx
 	f.calledReason = reason
 	f.calledPassword = password
 	return f.err
@@ -206,13 +211,13 @@ func TestReConsent_ErrConsentMissingOnUnknownSlug(t *testing.T) {
 }
 
 // TestWithdrawPDN_DelegatesToDeletionWithReason asserts that
-// WithdrawPDN calls AccountDeletionService.RequestDeletion with
+// WithdrawPDN calls AccountDeletionService.RequestDeletionInTx with
 // reason="consent_withdrawn" and empty password (literal). When
 // RequestDeletion errors, the error surfaces unchanged (no MarkWithdrawn).
 func TestWithdrawPDN_DelegatesToDeletionWithReason(t *testing.T) {
 	repo := &fakeConsentRepo{}
 	del := &fakeAccountDeletion{err: domain.ErrDeletionAlreadyPending}
-	svc := NewConsentService(nil, repo, del, nopAuditLogger{}, currentVersionV1)
+	svc := NewConsentService(&deletionTestPool{tx: &deletionTestTx{}}, repo, del, nopAuditLogger{}, currentVersionV1)
 	err := svc.WithdrawPDN(context.Background(), uuid.New(), "1.2.3.4", "UA")
 	require.ErrorIs(t, err, domain.ErrDeletionAlreadyPending)
 	require.Equal(t, "consent_withdrawn", del.calledReason)
@@ -226,7 +231,97 @@ func TestWithdrawPDN_ErrSentinelSurfaces(t *testing.T) {
 	sentinel := errors.New("synthetic deletion failure")
 	repo := &fakeConsentRepo{}
 	del := &fakeAccountDeletion{err: sentinel}
-	svc := NewConsentService(nil, repo, del, nopAuditLogger{}, currentVersionV1)
+	svc := NewConsentService(&deletionTestPool{tx: &deletionTestTx{}}, repo, del, nopAuditLogger{}, currentVersionV1)
 	err := svc.WithdrawPDN(context.Background(), uuid.New(), "ip", "ua")
 	require.ErrorIs(t, err, sentinel)
+}
+
+type deletionTestPool struct {
+	ownerQuerier
+	tx *deletionTestTx
+}
+
+func (p *deletionTestPool) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return p.tx, nil
+}
+
+type deletionTestTx struct {
+	pgx.Tx
+	children              []*deletionTestTx
+	committed, rolledBack bool
+	auditErr              error
+	audits                int
+}
+
+func (tx *deletionTestTx) Begin(context.Context) (pgx.Tx, error) {
+	sp := &deletionTestTx{}
+	tx.children = append(tx.children, sp)
+	return sp, nil
+}
+
+func (tx *deletionTestTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	tx.audits++
+	return pgconn.CommandTag{}, tx.auditErr
+}
+
+func (tx *deletionTestTx) Commit(context.Context) error {
+	tx.committed = true
+	return nil
+}
+
+func (tx *deletionTestTx) Rollback(context.Context) error {
+	if tx.committed || tx.rolledBack {
+		return pgx.ErrTxClosed
+	}
+	tx.rolledBack = true
+	return nil
+}
+
+type deletionAuditSpy struct {
+	nopAuditLogger
+	tx          *deletionTestTx
+	entries     []audit.Entry
+	afterCommit bool
+}
+
+func (s *deletionAuditSpy) Log(_ context.Context, e audit.Entry) {
+	s.entries = append(s.entries, e)
+	s.afterCommit = s.tx.committed
+}
+
+func TestWithdrawPDN_AtomicDeletion(t *testing.T) {
+	failure := errors.New("write failed")
+	for _, tc := range []struct {
+		name              string
+		markErr, auditErr error
+	}{
+		{"mark fails", failure, nil},
+		{"audit fails", nil, failure},
+		{"success", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &deletionTestTx{auditErr: tc.auditErr}
+			log := &deletionAuditSpy{tx: tx}
+			del := &fakeAccountDeletion{}
+			repo := &fakeConsentRepo{markWithdrawErr: tc.markErr}
+			svc := NewConsentService(&deletionTestPool{tx: tx}, repo, del, log, currentVersionV1)
+			id := uuid.New()
+			err := svc.WithdrawPDN(context.Background(), id, "127.0.0.1", "test")
+			require.Same(t, tx, del.tx)
+			require.Same(t, tx, repo.withdrawTx)
+			require.Equal(t, []withdrawCall{{UserID: id, Purpose: "pdn"}}, repo.withdrawnCalls)
+			require.Equal(t, tc.markErr == nil, tx.audits == 1)
+			if tc.markErr != nil || tc.auditErr != nil {
+				require.ErrorIs(t, err, failure)
+				require.False(t, tx.committed)
+				require.True(t, tx.rolledBack)
+				require.Empty(t, log.entries)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, log.afterCommit)
+			require.Len(t, log.entries, 1)
+			require.Equal(t, audit.ActionDeletionRequested, log.entries[0].Action)
+		})
+	}
 }

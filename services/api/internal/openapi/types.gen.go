@@ -88,15 +88,6 @@ const (
 	AuditEventActionCategoryRpa         AuditEventActionCategory = "rpa"
 )
 
-// Defines values for ChannelRequestChannel.
-const (
-	ChannelRequestChannelAvito       ChannelRequestChannel = "avito"
-	ChannelRequestChannelN2gis       ChannelRequestChannel = "2gis"
-	ChannelRequestChannelOther       ChannelRequestChannel = "other"
-	ChannelRequestChannelOzon        ChannelRequestChannel = "ozon"
-	ChannelRequestChannelWildberries ChannelRequestChannel = "wildberries"
-)
-
 // Defines values for ChatHistoryEntryRole.
 const (
 	ChatHistoryEntryRoleAssistant ChatHistoryEntryRole = "assistant"
@@ -150,15 +141,6 @@ const (
 	ConversationTitleStatusAuto        ConversationTitleStatus = "auto"
 	ConversationTitleStatusAutoPending ConversationTitleStatus = "auto_pending"
 	ConversationTitleStatusManual      ConversationTitleStatus = "manual"
-)
-
-// Defines values for CreateChannelRequestRequestChannel.
-const (
-	CreateChannelRequestRequestChannelAvito       CreateChannelRequestRequestChannel = "avito"
-	CreateChannelRequestRequestChannelN2gis       CreateChannelRequestRequestChannel = "2gis"
-	CreateChannelRequestRequestChannelOther       CreateChannelRequestRequestChannel = "other"
-	CreateChannelRequestRequestChannelOzon        CreateChannelRequestRequestChannel = "ozon"
-	CreateChannelRequestRequestChannelWildberries CreateChannelRequestRequestChannel = "wildberries"
 )
 
 // Defines values for DriftAlertSettingsLocale.
@@ -267,14 +249,6 @@ const (
 	PlatformStatusActive             PlatformStatus = "active"
 	PlatformStatusComingSoon         PlatformStatus = "coming_soon"
 	PlatformStatusOauthNotConfigured PlatformStatus = "oauth_not_configured"
-)
-
-// Defines values for PresenceRecommendationArea.
-const (
-	Coverage PresenceRecommendationArea = "coverage"
-	Rating   PresenceRecommendationArea = "rating"
-	Sla      PresenceRecommendationArea = "sla"
-	Sync     PresenceRecommendationArea = "sync"
 )
 
 // Defines values for ProjectApprovalOverrides.
@@ -674,25 +648,6 @@ type ChangePasswordRequest struct {
 	NewPassword     string `json:"newPassword" validate:"required,min=8"`
 }
 
-// ChannelDemandCount defines model for ChannelDemandCount.
-type ChannelDemandCount struct {
-	// Channel A not-yet-supported channel a business is expressing demand for.
-	// Backs a fake-door affordance so pull is measured before the channel
-	// is built.
-	Channel ChannelRequestChannel `json:"channel"`
-	Count   int                   `json:"count" validate:"required"`
-}
-
-// ChannelDemandSummary defines model for ChannelDemandSummary.
-type ChannelDemandSummary struct {
-	Channels []ChannelDemandCount `json:"channels" validate:"required"`
-}
-
-// ChannelRequestChannel A not-yet-supported channel a business is expressing demand for.
-// Backs a fake-door affordance so pull is measured before the channel
-// is built.
-type ChannelRequestChannel string
-
 // ChatHistoryEntry defines model for ChatHistoryEntry.
 type ChatHistoryEntry struct {
 	Content string               `json:"content" validate:"required"`
@@ -882,16 +837,6 @@ type CreateBusinessRequest struct {
 	Website     *string `json:"website" validate:"omitempty,max=255"`
 }
 
-// CreateChannelRequestRequest defines model for CreateChannelRequestRequest.
-type CreateChannelRequestRequest struct {
-	// Channel A not-yet-supported channel a business is expressing demand for.
-	Channel CreateChannelRequestRequestChannel `json:"channel" validate:"required,oneof=avito wildberries ozon 2gis other"`
-	Note    *string                            `json:"note,omitempty" validate:"omitempty,max=280"`
-}
-
-// CreateChannelRequestRequestChannel A not-yet-supported channel a business is expressing demand for.
-type CreateChannelRequestRequestChannel string
-
 // CreateContentTemplateFromSourceRequest defines model for CreateContentTemplateFromSourceRequest.
 type CreateContentTemplateFromSourceRequest struct {
 	Name string `json:"name" validate:"required,min=1,max=80"`
@@ -933,15 +878,6 @@ type DailySpendResponse struct {
 // DeleteAccountRequest defines model for DeleteAccountRequest.
 type DeleteAccountRequest struct {
 	Password string `json:"password" validate:"required,min=1"`
-}
-
-// DescriptionTemplateResponse defines model for DescriptionTemplateResponse.
-type DescriptionTemplateResponse struct {
-	// DescriptionTemplate Stored template override; empty string when unset.
-	DescriptionTemplate string `json:"descriptionTemplate" validate:"required"`
-
-	// Placeholders Allowed placeholder names the template may reference.
-	Placeholders []string `json:"placeholders" validate:"required"`
 }
 
 // DraftReplyExample defines model for DraftReplyExample.
@@ -1138,7 +1074,7 @@ type IntegrationDrift struct {
 	StoredValues *map[string]string `json:"storedValues,omitempty"`
 }
 
-// IntegrationHealth Per-integration connection-liveness verdict computed synchronously by the verify endpoint. Distinct from the composite presence-health score.
+// IntegrationHealth Per-integration connection-liveness verdict computed synchronously by the verify endpoint.
 type IntegrationHealth struct {
 	CheckedAt  time.Time `json:"checkedAt" validate:"required"`
 	ExternalId string    `json:"externalId" validate:"required"`
@@ -1304,23 +1240,6 @@ type MyPermissionsResponse struct {
 	Permissions []string `json:"permissions" validate:"required"`
 }
 
-// OwnerBriefResponse defines model for OwnerBriefResponse.
-type OwnerBriefResponse struct {
-	// Enabled Whether the proactive weekly owner-brief DM is enabled. Default-on:
-	// true when the business never set a preference.
-	Enabled bool `json:"enabled" validate:"required"`
-
-	// Hour Hour-of-day (0-23) the brief fires at.
-	Hour int `json:"hour" validate:"required,min=0,max=23"`
-
-	// LastSent ISO year-week ("<year>-W<week>") of the last successful send; absent
-	// when a brief has never been sent.
-	LastSent *string `json:"lastSent,omitempty"`
-
-	// Weekday Weekday the brief fires on (0=Sunday .. 6=Saturday).
-	Weekday int `json:"weekday" validate:"required,min=0,max=6"`
-}
-
 // PasswordResetErrorResponse Discriminated error envelope emitted by writePasswordResetError.
 // `code` is one of `reset_token_invalid` / `reset_token_expired` /
 // `password_too_weak`; `message` is a server-localized RU string the
@@ -1436,72 +1355,6 @@ type PostPlatformResult struct {
 	Url        string  `json:"url" validate:"required"`
 }
 
-// PresenceHealthResponse Read-only composite presence-health score. Aggregate-only: no author, review text, or reply text is carried — numbers only. composite and trendDelta are null when there is not yet enough data.
-type PresenceHealthResponse struct {
-	// Composite The weighted 0-100 composite. Null in the empty state (no reviews).
-	Composite *int `json:"composite"`
-
-	// ComputedAt When the score was computed.
-	ComputedAt time.Time `json:"computedAt" validate:"required"`
-
-	// SubScores The four normalized 0-100 presence-health dimensions. rating, sla, and coverage are null in the empty state (no reviews); sync is null when the business has no connected-channel sync signal (the sync dimension is dropped and the other weights renormalize).
-	SubScores PresenceSubScores `json:"subScores"`
-
-	// TopRecommendation The single next-action nudge. Null in the empty state.
-	TopRecommendation *PresenceRecommendation `json:"topRecommendation"`
-
-	// TrendDelta composite minus the most-recent prior-week snapshot's composite. Null when no prior-week snapshot exists.
-	TrendDelta *int `json:"trendDelta"`
-
-	// Weights The weight set the composite was computed under. When the sync dimension is dropped the other three renormalize over 0.90, so these fractions reflect the mix actually used rather than the nominal weights.
-	Weights PresenceWeights `json:"weights"`
-}
-
-// PresenceRecommendation The single next-action nudge — the weakest present sub-score area, a localized message key the client resolves, and the composite points recovering that area to 100 would add.
-type PresenceRecommendation struct {
-	// Area The composite dimension this recommendation targets.
-	Area PresenceRecommendationArea `json:"area" validate:"required,oneof=rating sla coverage sync"`
-
-	// Message i18n message key the client resolves to a localized fix suggestion.
-	Message string `json:"message" validate:"required"`
-
-	// PotentialGain Composite points recovering this area to 100 would add (round(weight_of_area * (100 - subScore))).
-	PotentialGain int `json:"potentialGain" validate:"required"`
-}
-
-// PresenceRecommendationArea The composite dimension this recommendation targets.
-type PresenceRecommendationArea string
-
-// PresenceSubScores The four normalized 0-100 presence-health dimensions. rating, sla, and coverage are null in the empty state (no reviews); sync is null when the business has no connected-channel sync signal (the sync dimension is dropped and the other weights renormalize).
-type PresenceSubScores struct {
-	// CoverageScore Answered share (replied / total) as 0-100. Null when no reviews.
-	CoverageScore *int `json:"coverageScore"`
-
-	// RatingScore Average star rating normalized to 0-100. Null when no rated reviews.
-	RatingScore *int `json:"ratingScore"`
-
-	// SlaScore Percent answered within target normalized to 0-100. Null when no measurable responses.
-	SlaScore *int `json:"slaScore"`
-
-	// SyncScore Connected-channel sync health as 0-100. Null when no sync signal exists.
-	SyncScore *int `json:"syncScore"`
-}
-
-// PresenceWeights The weight set the composite was computed under. When the sync dimension is dropped the other three renormalize over 0.90, so these fractions reflect the mix actually used rather than the nominal weights.
-type PresenceWeights struct {
-	// Coverage Weight applied to coverageScore.
-	Coverage float32 `json:"coverage" validate:"required"`
-
-	// Rating Weight applied to ratingScore.
-	Rating float32 `json:"rating" validate:"required"`
-
-	// Sla Weight applied to slaScore.
-	Sla float32 `json:"sla" validate:"required"`
-
-	// Sync Weight applied to syncScore (0 when the sync dimension was dropped).
-	Sync float32 `json:"sync" validate:"required"`
-}
-
 // Project defines model for Project.
 type Project struct {
 	AllowedTools      []string                             `json:"allowedTools" validate:"required"`
@@ -1553,8 +1406,7 @@ type ProjectRequestWhitelistMode string
 
 // PublicChannelVoteRequest Public fake-door vote for a not-yet-supported channel, cast from the
 // marketing landing by an unauthenticated visitor. Measures anonymous
-// top-of-funnel demand; distinct from the business-scoped
-// CreateChannelRequestRequest.
+// top-of-funnel demand.
 type PublicChannelVoteRequest struct {
 	Channel PublicChannelVoteRequestChannel `json:"channel" validate:"required,oneof=whatsapp avito 2gis other"`
 	Note    *string                         `json:"note,omitempty" validate:"omitempty,max=280"`
@@ -2100,15 +1952,6 @@ type UpdateConversationRequest struct {
 	Title string `json:"title" validate:"required,max=200"`
 }
 
-// UpdateDescriptionTemplateRequest defines model for UpdateDescriptionTemplateRequest.
-type UpdateDescriptionTemplateRequest struct {
-	// DescriptionTemplate Free-text template with single-brace placeholders drawn from the
-	// allowed set (name, category, address, phone, website, hours,
-	// description). A non-empty value fully replaces the platform
-	// description; an empty string clears the override.
-	DescriptionTemplate *string `json:"descriptionTemplate,omitempty" validate:"omitempty,max=1024"`
-}
-
 // UpdateDriftAlertSettingsRequest defines model for UpdateDriftAlertSettingsRequest.
 type UpdateDriftAlertSettingsRequest struct {
 	Enabled *bool                                 `json:"enabled,omitempty"`
@@ -2131,19 +1974,6 @@ type UpdateMemberRoleResponse struct {
 	RoleId        openapi_types.UUID  `json:"role_id" validate:"required,uuid"`
 	Status        string              `json:"status" validate:"required"`
 	UserId        openapi_types.UUID  `json:"user_id" validate:"required,uuid"`
-}
-
-// UpdateOwnerBriefRequest defines model for UpdateOwnerBriefRequest.
-type UpdateOwnerBriefRequest struct {
-	// Enabled Enable or disable the weekly owner-brief DM. Setting false is the
-	// one-tap opt-out. Absent leaves the enabled flag unchanged.
-	Enabled *bool `json:"enabled,omitempty"`
-
-	// Hour Hour-of-day (0-23) the brief fires at.
-	Hour *int `json:"hour,omitempty" validate:"omitempty,min=0,max=23"`
-
-	// Weekday Weekday the brief fires on (0=Sunday .. 6=Saturday).
-	Weekday *int `json:"weekday,omitempty" validate:"omitempty,min=0,max=6"`
 }
 
 // UpdatePreferredLocaleRequest defines model for UpdatePreferredLocaleRequest.
@@ -2494,12 +2324,6 @@ type EditPublishedPostJSONBody struct {
 	ScheduledAt *time.Time `json:"scheduledAt,omitempty"`
 }
 
-// GetPresenceHealthParams defines parameters for GetPresenceHealth.
-type GetPresenceHealthParams struct {
-	// TargetHours Answered-within-target window in hours (default 24) the SLA sub-score is computed against. Values <= 0 fall back to the default.
-	TargetHours *int `form:"target_hours,omitempty" json:"target_hours,omitempty"`
-}
-
 // ListReviewsParams defines parameters for ListReviews.
 type ListReviewsParams struct {
 	Platform    *string                       `form:"platform,omitempty" json:"platform,omitempty"`
@@ -2629,9 +2453,6 @@ type CreateBusinessJSONRequestBody = CreateBusinessRequest
 // UpdateBusinessJSONRequestBody defines body for UpdateBusiness for application/json ContentType.
 type UpdateBusinessJSONRequestBody = UpdateBusinessRequest
 
-// CreateChannelRequestJSONRequestBody defines body for CreateChannelRequest for application/json ContentType.
-type CreateChannelRequestJSONRequestBody = CreateChannelRequestRequest
-
 // ChatTurnJSONRequestBody defines body for ChatTurn for application/json ContentType.
 type ChatTurnJSONRequestBody = ChatTurnRequest
 
@@ -2661,9 +2482,6 @@ type MoveConversationJSONRequestBody = MoveConversationRequest
 
 // HitlResolveBatchJSONRequestBody defines body for HitlResolveBatch for application/json ContentType.
 type HitlResolveBatchJSONRequestBody = HITLResolveRequest
-
-// UpdateBusinessDescriptionTemplateJSONRequestBody defines body for UpdateBusinessDescriptionTemplate for application/json ContentType.
-type UpdateBusinessDescriptionTemplateJSONRequestBody = UpdateDescriptionTemplateRequest
 
 // UpdateBusinessDriftAlertsJSONRequestBody defines body for UpdateBusinessDriftAlerts for application/json ContentType.
 type UpdateBusinessDriftAlertsJSONRequestBody = UpdateDriftAlertSettingsRequest
@@ -2712,9 +2530,6 @@ type UploadBusinessMediaMultipartRequestBody UploadBusinessMediaMultipartBody
 
 // UpdateMemberRoleJSONRequestBody defines body for UpdateMemberRole for application/json ContentType.
 type UpdateMemberRoleJSONRequestBody = UpdateMemberRoleRequest
-
-// UpdateBusinessOwnerBriefJSONRequestBody defines body for UpdateBusinessOwnerBrief for application/json ContentType.
-type UpdateBusinessOwnerBriefJSONRequestBody = UpdateOwnerBriefRequest
 
 // ScheduleTelegramPostJSONRequestBody defines body for ScheduleTelegramPost for application/json ContentType.
 type ScheduleTelegramPostJSONRequestBody ScheduleTelegramPostJSONBody

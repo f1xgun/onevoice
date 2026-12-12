@@ -63,9 +63,8 @@ check and the mutation see the same row set.
 A handler never opens a single tx that spans two repositories from
 different backing stores. Postgres-only paths use a `pgx.Tx`; Mongo-only
 paths use the atomicity primitives documented in
-`docs/pkg/hitlstore.md`; mixed paths run Postgres first (source of
-truth) and treat Mongo as best-effort fan-out — see
-`MongoConversationsCleanup`.
+`docs/pkg/hitlstore.md`. Hard-delete sweepers stage SQL deletes and
+require idempotent external cleanup before committing PostgreSQL.
 
 ### Post-commit cache invalidation
 
@@ -195,12 +194,10 @@ conversation-id allowlist (which is itself scope-derived via
 
 ## Mongo / Postgres divergence
 
-`ConversationRepository.MongoConversationsCleanup` is the post-PG-commit
-cleanup that anonymizes conversations owned by a deleted user
-(`user_id=null`, `email_at_delete=<original>`). Documents are NOT
-deleted — business-level history stays intact. Best-effort: PG is the
-source of truth; a Mongo failure is logged as a warning, never blocks
-the user-deletion flow.
+`ConversationRepository.MongoConversationsCleanup` clears the user ID and
+removes any saved owner email while preserving the conversation. A MongoDB
+failure keeps the PostgreSQL deletion pending. A later PostgreSQL rollback
+cannot undo external writes, so the sweeper can safely repeat cleanup.
 
 ## Audit invariants
 

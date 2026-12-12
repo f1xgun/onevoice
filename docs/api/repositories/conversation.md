@@ -42,7 +42,7 @@ The repo distinguishes three kinds of writes:
 
 1. **Unconditional updates** (`Update`, `Delete`, `UpdateProjectAssignment`) — set the row, return `ErrConversationNotFound` on zero matches.
 2. **Atomic conditional writes** (`UpdateTitleIfPending`, `TransitionToAutoPending`, `Pin`, `Unpin`) — the filter encodes a precondition (status, scope tuple). Zero matches is the _intended_ signal to the caller; the caller treats it as "the precondition failed" and adjusts.
-3. **Bulk hard-delete sweepers** (`MongoConversationsCleanup`) — multi-row updates that run after a Postgres tx commits and cannot themselves be transactional with Postgres.
+3. **Bulk hard-delete sweepers** (`MongoConversationsCleanup`) — idempotent updates that run before the PostgreSQL deletion commits.
 
 `Create` is the only write that touches `created_at`. `Update` deliberately omits `created_at` so callers cannot accidentally clobber the creation timestamp during a rename.
 
@@ -63,9 +63,9 @@ Both methods bump `updated_at` so the handler's grace window can detect "this ro
 
 ## Account-deletion cleanup
 
-`MongoConversationsCleanup` is the hard-delete sweeper for soft-deleted users. It runs **after** the Postgres tx commits — Mongo does not participate in the PG tx, so this is best-effort by construction. The caller logs a warning on failure but does NOT roll back the PG delete; the PG row is already gone.
+`MongoConversationsCleanup(ctx, userID)` preserves conversation history for the business. For every conversation matching `user_id`, it sets `user_id` to null, marks `deleted_owner` true, updates `updated_at` and removes `user_email_at_delete` with `$unset`. The method receives no email. A retry skips documents already detached from the user.
 
-The sweeper does NOT delete the conversation document. It sets `user_id = null`, snapshots the user's original email under `user_email_at_delete`, and stamps `deleted_owner = true`. Rationale: business-level history must survive when an individual user disappears (152-ФЗ / GDPR compromise). The document continues to be reachable via business-scoped queries; only the user-scoped queries no longer return it.
+The sweeper calls this method after the SQL delete succeeds and before it releases the user's savepoint. Failure rolls back the PostgreSQL delete and its audit row so the next sweep can retry. MongoDB writes survive a PostgreSQL rollback.
 
 ## Index strategy
 

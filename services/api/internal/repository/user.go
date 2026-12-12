@@ -471,7 +471,7 @@ func (r *userRepository) RequestDeletionInTx(ctx context.Context, tx pgx.Tx, use
 	if cmdTag.RowsAffected() == 0 {
 		var requestedAt *time.Time
 		var canceledAt *time.Time
-		err2 := r.pool.QueryRow(ctx, `SELECT deletion_requested_at, deletion_canceled_at FROM users WHERE id = $1`, userID).
+		err2 := tx.QueryRow(ctx, `SELECT deletion_requested_at, deletion_canceled_at FROM users WHERE id = $1`, userID).
 			Scan(&requestedAt, &canceledAt)
 		if err2 != nil {
 			if errors.Is(err2, pgx.ErrNoRows) {

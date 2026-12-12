@@ -35,7 +35,6 @@ import (
 	"github.com/f1xgun/onevoice/services/api/internal/service/connhealth"
 	"github.com/f1xgun/onevoice/services/api/internal/service/creditgrant"
 	"github.com/f1xgun/onevoice/services/api/internal/service/planresolver"
-	"github.com/f1xgun/onevoice/services/api/internal/service/presencehealth"
 	"github.com/f1xgun/onevoice/services/api/internal/service/productmetrics"
 	"github.com/f1xgun/onevoice/services/api/internal/storage"
 	"github.com/f1xgun/onevoice/services/api/internal/taskhub"
@@ -133,9 +132,6 @@ type Services struct {
 	// Feedback persists in-app user feedback + founder notification.
 	Feedback *service.FeedbackService
 
-	// ChannelRequest records demand for not-yet-supported channels (fake-door).
-	ChannelRequest *service.ChannelRequestService
-
 	// Landing records public marketing-landing capture: closed-beta waitlist
 	// signups and fake-door channel votes.
 	Landing *service.LandingService
@@ -151,20 +147,7 @@ type Services struct {
 	// credit block meaningful (without it every business reads a 0 balance).
 	CreditGrant *creditgrant.Service
 
-	// OwnerBrief composes and dispatches the weekly proactive owner-brief DM.
-	// Started as a background worker (StartOwnerBrief). nil when NATS is
-	// unavailable (Mongo-only mode), which leaves the worker a no-op.
-	OwnerBrief *service.OwnerBriefService
-
-	// PresenceHealth composes the read-only composite presence-health score for
-	// one business (backs the GET /businesses/{id}/presence-health handler).
-	PresenceHealth *service.PresenceHealthService
-
-	// PresenceHealthSnapshot stamps the weekly presence-health snapshot across
-	// the active-business fleet. Started as a background worker
-	// (StartPresenceHealthSnapshot).
-	PresenceHealthSnapshot *presencehealth.Service
-	WeeklyValueRecap       *service.WeeklyValueRecapService
+	WeeklyValueRecap *service.WeeklyValueRecapService
 
 	// ConnectionHealth re-probes active Yandex sessions and DMs the owner on a
 	// fresh break. Started as a background worker (StartConnectionHealth).
@@ -195,14 +178,7 @@ type Services struct {
 	// worker is not started (CREDIT_GRANT_ENABLED=false).
 	creditGrantCancel context.CancelFunc
 
-	// ownerBriefCancel stops the weekly owner-brief loop. nil when the worker is
-	// not started (OWNER_BRIEF_ENABLED=false or OwnerBrief nil).
-	ownerBriefCancel context.CancelFunc
-
-	// presenceHealthSnapshotCancel stops the weekly presence-health snapshot loop.
-	// nil when the worker is not started (PRESENCE_HEALTH_SNAPSHOT_ENABLED=false).
-	presenceHealthSnapshotCancel context.CancelFunc
-	weeklyValueRecapCancel       context.CancelFunc
+	weeklyValueRecapCancel context.CancelFunc
 
 	// connectionHealthCancel stops the connection-health loop. nil when the
 	// worker is not started (CONNECTION_HEALTH_ENABLED=false or ConnectionHealth
@@ -238,12 +214,6 @@ func (s *Services) Close() {
 	}
 	if s.creditGrantCancel != nil {
 		s.creditGrantCancel()
-	}
-	if s.ownerBriefCancel != nil {
-		s.ownerBriefCancel()
-	}
-	if s.presenceHealthSnapshotCancel != nil {
-		s.presenceHealthSnapshotCancel()
 	}
 	if s.weeklyValueRecapCancel != nil {
 		s.weeklyValueRecapCancel()
@@ -582,8 +552,6 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 	s.Reconciler.SetDriftAlerts(repos.AgentTask, cfg.DriftAlertDeliveryEnabled, cfg.PublicURL)
 	s.Reconciler.SetScheduleAudit(s.AuditLogger)
 
-	s.PresenceHealth = service.NewPresenceHealthService(repos.Review, repos.SyncState)
-	s.PresenceHealthSnapshot = presencehealth.New(repos.PresenceHealthSnapshot, s.PresenceHealth, repos.PresenceHealthSnapshot, log)
 	s.WeeklyValueRecap = service.NewWeeklyValueRecapService(repos.WeeklyValueRecap, repos.WeeklyValueRecapSource)
 
 	s.ToolsCache = service.NewToolsRegistryCache(cfg.OrchestratorURL, orchHTTP, toolsCacheTTL)
@@ -664,26 +632,7 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 	)
 
 	s.Feedback = service.NewFeedbackService(h.PG, repos.ProductFeedback, repos.EmailOutbox, repos.User, cfg.FeedbackNotifyEmail)
-	s.ChannelRequest = service.NewChannelRequestService(repos.ChannelDemandSignal)
 	s.Landing = service.NewLandingService(repos.Landing)
-
-	if h.NATS != nil && h.Mongo != nil {
-		var briefRouter service.OwnerBriefRouter
-		if llmRouter != nil {
-			briefRouter = llmRouter
-		}
-		s.OwnerBrief = service.NewOwnerBriefService(
-			repos.Integration,
-			repos.Business,
-			service.NewOwnerBriefStatsRepo(h.Mongo),
-			briefRouter,
-			cfg.OwnerBriefModel,
-			h.NATS,
-			s.Telemetry,
-			repository.NewOwnerBriefLock(h.PG),
-		)
-		log.Info("owner brief: service constructed", "model", cfg.OwnerBriefModel, "llm_composer", briefRouter != nil)
-	}
 
 	if registerSetter, ok := s.User.(interface {
 		SetRegisterCollaborators(

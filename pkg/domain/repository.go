@@ -372,12 +372,12 @@ type ConversationRepository interface {
 	BumpLastMessageAt(ctx context.Context, id string, ts time.Time) error
 	SearchTitles(ctx context.Context, businessID, userID, query string, projectID *string, limit int) ([]ConversationTitleHit, []string, error)
 	ScopedConversationIDs(ctx context.Context, businessID, userID string, projectID *string) ([]string, error)
-	// MongoConversationsCleanup is best-effort post-PG-TX — PG is source of truth.
-	MongoConversationsCleanup(ctx context.Context, userID string, originalEmail string) (int64, error)
+	// MongoConversationsCleanup detaches the owner before the PG delete commits.
+	MongoConversationsCleanup(ctx context.Context, userID string) (int64, error)
 	// MongoBusinessCleanup flags conversations/posts/agent_tasks/reviews scoped
 	// to a hard-deleted organization (and nulls business_id on
 	// conversations/posts/agent_tasks; reviews keep it to avoid colliding on
-	// their unique key). Best-effort post-PG-TX — PG is source of truth.
+	// their unique key). Failures leave the PG deletion pending for retry.
 	MongoBusinessCleanup(ctx context.Context, businessID string, originalName string) (int64, error)
 }
 
@@ -502,16 +502,6 @@ type ReviewRepository interface {
 	// AggregateDelegationMetrics returns bounded weekly counts without loading
 	// review bodies. The interval is half-open [from, to).
 	AggregateDelegationMetrics(ctx context.Context, businessID string, from, to time.Time) ([]ReviewDelegationWeek, error)
-
-	// ListForRatingStats returns every review for businessID projected to the
-	// rating-aggregate fields only (rating, reply_status, created_at,
-	// replied_at). Like ListForSLA it NEVER reads author_name, text, or
-	// reply_text, so no personal data leaves the collection on this path — the
-	// projection is PDn-safe by construction, mirroring the orchestrator's
-	// reviewstats read. It differs from ListForSLA only in also carrying rating,
-	// which the presence-health rating/coverage sub-scores need. Used by the
-	// read-only GET /businesses/{id}/presence-health aggregate endpoint.
-	ListForRatingStats(ctx context.Context, businessID string) ([]Review, error)
 
 	// ListPendingWithoutDraft excludes active claims and permanent failures.
 	ListPendingWithoutDraft(ctx context.Context, businessID, platform string, limit int) ([]Review, error)

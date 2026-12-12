@@ -31,8 +31,34 @@ func TestCompareVerificationRequiresEveryFieldAndExactValue(t *testing.T) {
 }
 
 func TestVerificationIntentKeepsUnreadableVKPhone(t *testing.T) {
-	expected, target, status := verificationIntent("vk", "sync_info", map[string]interface{}{"group_id": "42", "title": "Cafe", "phone": "+7 900"})
+	expected, target, status := platform.VerificationIntent("vk", "sync_info", map[string]interface{}{"group_id": "42", "title": "Cafe", "phone": "+7 900"})
 	assert.Equal(t, domain.VerificationPending, status)
 	assert.Equal(t, "42", target)
 	assert.Equal(t, "+7 900", expected[platform.FieldPhone])
+}
+
+func TestVerificationIntentSyncAndRetry(t *testing.T) {
+	for _, tc := range []struct {
+		platformID, taskType string
+		input                map[string]string
+		want                 map[string]string
+	}{
+		{"vk", "sync_info", map[string]string{"group_id": "42", "title": "Cafe", "description": "", "phone": "+7"}, map[string]string{"title": "Cafe", "description": "", "phone": "+7"}},
+		{"telegram", "sync_title", map[string]string{"channel_id": "42", "name": "Cafe"}, map[string]string{"title": "Cafe"}},
+		{"telegram", "sync_description", map[string]string{"channel_id": "42", "description": ""}, map[string]string{"description": ""}},
+		{"yandex_business", "sync_hours", map[string]string{"permalink": "42", "hours": "09-17"}, map[string]string{platform.FieldSchedule: "09-17"}},
+	} {
+		t.Run(tc.taskType, func(t *testing.T) {
+			retry := make(map[string]any, len(tc.input))
+			for k, v := range tc.input {
+				retry[k] = v
+			}
+			for _, input := range []any{tc.input, retry} {
+				got, target, status := platform.VerificationIntent(tc.platformID, tc.taskType, input)
+				assert.Equal(t, tc.want, got)
+				assert.Equal(t, "42", target)
+				assert.Equal(t, domain.VerificationPending, status)
+			}
+		})
+	}
 }

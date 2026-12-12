@@ -414,7 +414,7 @@ func TestRateLimiter_NilUser_SkipsPerUserBuckets(t *testing.T) {
 
 // TestRateLimiter_NilUser_UnknownTierPasses — a system caller's ungated
 // background tier is absent from the limits table; a Nil user passes rather than
-// erroring, preserving the titler / owner-brief ungated behavior.
+// erroring, preserving the titler ungated behavior.
 func TestRateLimiter_NilUser_UnknownTierPasses(t *testing.T) {
 	_, rdb := freshRedis(t)
 

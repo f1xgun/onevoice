@@ -128,7 +128,7 @@ func (s *stubConversationRepo) ScopedConversationIDs(_ context.Context, _, _ str
 
 // MongoConversationsCleanup stub — hard-delete sweeper interface.
 // Tests in this file don't exercise the cleanup path; default to (0, nil).
-func (s *stubConversationRepo) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (s *stubConversationRepo) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 

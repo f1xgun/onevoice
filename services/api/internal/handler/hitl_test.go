@@ -297,7 +297,7 @@ func (c *hitlConvRepo) ScopedConversationIDs(_ context.Context, _, _ string, _ *
 }
 
 // MongoConversationsCleanup stub —.
-func (c *hitlConvRepo) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (c *hitlConvRepo) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 

@@ -22,8 +22,6 @@ const (
 	SweeperDeletionWarning    = "deletion_warning"
 	SweeperSyncReconcile      = "sync_reconcile"
 	SweeperCreditGrant        = "credit_grant"
-	SweeperOwnerBrief         = "owner_brief"
-	SweeperPresenceHealth     = "presence_health_snapshot"
 	SweeperConnectionHealth   = "connection_health"
 	SweeperWeeklyValueRecap   = "weekly_value_recap"
 )

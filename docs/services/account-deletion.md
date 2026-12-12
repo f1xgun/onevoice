@@ -3,8 +3,8 @@
 `services/api/internal/service/account_deletion.go` implements a 30-day
 soft-delete grace period that closes the 152-ФЗ Art. 21 "right to erasure"
 requirement AND the user-recovery window in a single timer. PostgreSQL is
-the source of truth; Mongo (conversations / messages) is cleaned up
-post-commit on a best-effort basis.
+the source of truth. The sweeper requires MongoDB cleanup to succeed
+before it commits the hard delete.
 
 ## Public API
 
@@ -17,6 +17,9 @@ post-commit on a best-effort basis.
 - `func (s *AccountDeletionService) RequestDeletion(ctx, userID, password, clientIP, userAgent, reason) error` —
   Verifies the password, enumerates sole-owner businesses, and on success
   soft-deletes the user. See lifecycle below.
+- `RequestDeletionInTx(ctx, tx, userID, password, reason)` stages the same
+  changes in the caller's transaction. PDN withdrawal commits them together
+  with the consent change and its audit row.
 - `func (s *AccountDeletionService) CancelDeletion(ctx, userID, clientIP, userAgent) error` —
   Atomic restore inside the 30-day window. Best-effort cancellation of
   the pending T-7 outbox row + audit log.
@@ -69,12 +72,12 @@ Idempotency: if `DeletionRequestedAt != nil && DeletionCanceledAt == nil`,
 returns `ErrDeletionAlreadyPending` so the handler emits 423 instead of
 double-scheduling.
 
-Sole-owner enumeration runs BEFORE issuing any mutation. On non-empty
-result the friendly 409 path returns without touching the users row.
-The migration `000007` DB trigger remains as defense-in-depth, but the
-user never sees the raw trigger error (`23P01`). The blocked attempt is
-written to the audit log with a `LogSoleOwnerBlocked` event for
-telemetry-grade visibility on the T-DEL-02 mitigation.
+Inside the READ COMMITTED transaction, `RequestDeletionInTx` locks live
+businesses owned by this user in ascending business ID order. A separate
+query then sees any co-owner deletions committed during the wait. Pending
+co-owners do not count, and soft-deleted businesses are excluded. If the
+user is the last effective owner, the caller logs `LogSoleOwnerBlocked`
+after rollback. The database trigger remains in place for hard deletes.
 
 All checks passing, a single PG TX commits:
 
@@ -112,27 +115,15 @@ success.
 
 ### HardDeleteSweeper (T-DEL-01 / 04 / 05)
 
-Hourly cron entry. Per-tick algorithm:
+The sweeper claims up to 100 pending users with `FOR UPDATE SKIP LOCKED`.
+It opens a savepoint per user, checks for cancellation, inserts
+`LogUserSelfDeletedTx` and runs `HardDeleteInTx`. A trigger or foreign key
+failure rolls back just that savepoint before any MongoDB write.
 
-1. Open outer TX. Claim up to `batchSize` (100) user IDs via
-   `FOR UPDATE SKIP LOCKED` so concurrent cancel calls can race-win the
-   row.
-2. For each ID:
-   - Re-read inside the tx (defense-in-depth T-DEL-04). If a concurrent
-     cancel flipped `deletion_canceled_at` after we claimed the lock,
-     skip.
-   - INSERT audit row (`LogUserSelfDeletedTx`) BEFORE the DELETE. The
-     FK target is `SET NULL` with `user_email_at_event`, so the audit
-     row must exist before the user row goes away.
-   - DELETE the user row (`HardDeleteInTx`).
-3. Commit the outer TX.
-4. Post-TX: best-effort Mongo cleanup
-   (`MongoConversationsCleanup`). PG is source of truth; Mongo failure
-   is logged but does NOT cause the PG delete to roll back (T-DEL-05
-   disposition — PG is already committed).
-
-Per-user errors inside the loop are logged and skipped; the sweeper
-continues with the next claimed ID.
+After the SQL delete succeeds, `MongoConversationsCleanup` has ten seconds
+to detach the owner. A cleanup error rolls back the savepoint, leaving
+the user pending for retry. Three consecutive cleanup failures end the
+batch early. The outer transaction commits the successful deletions.
 
 ### WarningSweeper (T-DEL-08)
 
@@ -158,8 +149,8 @@ in 21-04 supports the nil-tx fallback via `pool.Exec`.
 - **Audit insert BEFORE delete inside HardDeleteSweeper**: the audit
   FK uses `SET NULL` with `user_email_at_event`; reversing the order
   would null out the audit row's user_id before the row is recorded.
-- **Mongo cleanup AFTER commit**: PG is source of truth (T-DEL-05).
-  Failure is logged but does NOT roll back the committed PG state.
+- **External cleanup before commit** (T-DEL-05). A PostgreSQL rollback
+  cannot undo MongoDB changes. Cleanup is idempotent on retry.
 - **`FOR UPDATE SKIP LOCKED`**: lets concurrent `CancelDeletion` calls
   race-win the row instead of blocking the sweeper.
 - **Hardcoded `systemOwnerRoleID`**: RBAC seed UUID from migration

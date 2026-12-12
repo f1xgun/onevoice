@@ -376,7 +376,7 @@ func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request)
 	// proof the caller controls that Telegram account — so it is stored under a
 	// clearly-unverified key and NEVER under "telegram_user_id". The latter is the
 	// off-app HITL authorization anchor (TelegramApprovalConsumer.tapperIsOwner)
-	// and the owner-DM target (OwnerBriefService), and is set only from the
+	// and is set only from the
 	// VERIFIED message.from.id captured by the /start owner-link handshake
 	// (TelegramOwnerLinkService.Bind). Trusting the body value here would let an
 	// admin bind an arbitrary owner id and approve off-app batches or receive

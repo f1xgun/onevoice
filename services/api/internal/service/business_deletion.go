@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/f1xgun/onevoice/pkg/audit"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -75,7 +74,7 @@ type BusinessDeletionOutbox interface {
 // flows. Mirrors AccountDeletionService — same 30-day grace, same audit + email
 // structure — but gated to members holding the system OWNER role.
 type BusinessDeletionService struct {
-	pool          *pgxpool.Pool
+	pool          PgxBeginner
 	businesses    BusinessDeletionRepo
 	members       BusinessOwnerChecker
 	users         BusinessOwnerEmailResolver
@@ -99,7 +98,7 @@ func (s *BusinessDeletionService) SetObjectStore(p ObjectPurger) {
 // NewBusinessDeletionService constructs the service; all deps are required.
 // graceDays / t7OffsetDays come from the shared deletion constants.
 func NewBusinessDeletionService(
-	pool *pgxpool.Pool,
+	pool PgxBeginner,
 	businesses BusinessDeletionRepo,
 	members BusinessOwnerChecker,
 	users BusinessOwnerEmailResolver,
@@ -302,109 +301,53 @@ func (s *BusinessDeletionService) GetScheduledDeletionAt(ctx context.Context, bu
 	return business.DeletionRequestedAt.Add(time.Duration(s.graceDays) * 24 * time.Hour), nil
 }
 
-// HardDeleteSweeper runs the per-tick batch hard-delete cycle; returns the count
-// of organizations actually deleted. Audit-before-delete in the same TX,
-// non-PG datastore cleanup post-commit.
+// HardDeleteSweeper retries pending organizations until every datastore is clean.
 func (s *BusinessDeletionService) HardDeleteSweeper(ctx context.Context) (int, error) {
-	const batchSize = 100
 	before := time.Now().Add(-time.Duration(s.graceDays) * 24 * time.Hour)
+	return sweepDeletions(ctx, s.pool, before, s.businesses.EnumeratePendingDeletionsInTx, s.deleteBusiness)
+}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+func (s *BusinessDeletionService) deleteBusiness(ctx context.Context, sp pgx.Tx, id uuid.UUID) (func(context.Context) error, error) {
+	business, err := s.businesses.GetByIDIncludingDeletedInTx(ctx, sp, id)
 	if err != nil {
-		return 0, fmt.Errorf("begin sweeper tx: %w", err)
+		return nil, fmt.Errorf("load business: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	businessIDs, err := s.businesses.EnumeratePendingDeletionsInTx(ctx, tx, before, batchSize)
-	if err != nil {
-		return 0, fmt.Errorf("enumerate pending business deletions: %w", err)
+	if business.DeletionCanceledAt != nil {
+		return nil, nil
 	}
-
-	var purged []purgedBusiness
-	for _, bid := range businessIDs {
-		business, err := s.businesses.GetByIDIncludingDeletedInTx(ctx, tx, bid)
-		if err != nil {
-			slog.WarnContext(ctx, "business hard delete sweeper: get business failed", "businessID", bid, "err", err)
-			continue
-		}
-		if business.DeletionCanceledAt != nil {
-			continue
-		}
-		originalName := business.Name
-
-		if err := audit.LogBusinessSelfDeletedTx(ctx, tx, bid, originalName); err != nil {
-			slog.ErrorContext(ctx, "business hard delete sweeper: audit insert failed", "businessID", bid, "err", err)
-			continue
-		}
-		if err := s.businesses.HardDeleteInTx(ctx, tx, bid); err != nil {
-			slog.ErrorContext(ctx, "business hard delete sweeper: business delete failed", "businessID", bid, "err", err)
-			continue
-		}
-		purged = append(purged, purgedBusiness{businessID: bid, name: originalName})
+	if err := audit.LogBusinessSelfDeletedTx(ctx, sp, id, business.Name); err != nil {
+		return nil, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit sweeper tx: %w", err)
+	if err := s.businesses.HardDeleteInTx(ctx, sp, id); err != nil {
+		return nil, fmt.Errorf("delete business: %w", err)
 	}
-
-	s.purgeDatastores(ctx, purged)
-
-	return len(purged), nil
+	return func(ctx context.Context) error {
+		return s.purgeDatastores(ctx, id, business.Name)
+	}, nil
 }
 
-// purgedBusiness identifies an organization whose PG row the sweeper already
-// hard-deleted, carrying the snapshotted name for the post-commit Mongo cleanup.
-type purgedBusiness struct {
-	businessID uuid.UUID
-	name       string
-}
-
-// purgeDatastores runs the post-commit, best-effort erasure of every non-PG
-// datastore for the organizations the sweeper hard-deleted: Mongo documents,
-// HITL pending tool-call batches, and object storage. Each step is independent
-// and non-fatal (the PG rows are already gone), so one failure logs and the
-// sweep continues. pending_tool_calls is a separate collection MongoBusinessCleanup
-// never touches, so it is purged explicitly here.
-func (s *BusinessDeletionService) purgeDatastores(ctx context.Context, purged []purgedBusiness) {
-	for _, p := range purged {
-		if _, err := s.conversations.MongoBusinessCleanup(ctx, p.businessID.String(), p.name); err != nil {
-			slog.WarnContext(ctx, "mongo business cleanup failed after hard delete (PG row already gone)",
-				"businessID", p.businessID, "err", err)
-		}
-		s.purgePendingToolCalls(ctx, p.businessID)
-		s.purgeObjects(ctx, p.businessID)
+func (s *BusinessDeletionService) purgeDatastores(ctx context.Context, id uuid.UUID, name string) error {
+	if _, err := s.conversations.MongoBusinessCleanup(ctx, id.String(), name); err != nil {
+		return fmt.Errorf("clean business documents: %w", err)
 	}
+	if err := s.purgePendingToolCalls(ctx, id); err != nil {
+		return fmt.Errorf("delete pending tool calls: %w", err)
+	}
+	return s.purgeObjects(ctx, id)
 }
 
-// purgePendingToolCalls best-effort deletes every HITL approval batch scoped to
-// a hard-deleted organization. The pending_tool_calls collection is separate
-// from the ones MongoBusinessCleanup nulls business_id on, so this runs
-// independently. Non-fatal: the PG/Mongo rows are already gone, so a cleanup
-// error is logged and the sweep continues (matching MongoBusinessCleanup /
-// purgeObjects). Deleting outright (not tombstoning) is correct — a batch
-// carries only business_id/user_id/conversation_id + a ModelMessages PII
-// snapshot with no live read path once the business is gone.
-func (s *BusinessDeletionService) purgePendingToolCalls(ctx context.Context, businessID uuid.UUID) {
+// Pending HITL batches contain separate copies of the conversation history.
+func (s *BusinessDeletionService) purgePendingToolCalls(ctx context.Context, businessID uuid.UUID) error {
 	if s.pending == nil {
-		return
+		return nil
 	}
-	if _, err := s.pending.DeleteByBusinessID(ctx, businessID.String()); err != nil {
-		slog.WarnContext(ctx, "pending tool-call cleanup failed after hard delete (PG row already gone)",
-			"businessID", businessID, "err", err)
-	}
+	_, err := s.pending.DeleteByBusinessID(ctx, businessID.String())
+	return err
 }
 
-// purgeObjects best-effort removes the businesses/{id}/ object-storage prefix
-// for a hard-deleted organization so 152-ФЗ erasure also reclaims the
-// publicly-readable logo objects. Non-fatal: the PG/Mongo rows are already
-// gone, so a storage error is logged and the sweep continues.
-func (s *BusinessDeletionService) purgeObjects(ctx context.Context, businessID uuid.UUID) {
+func (s *BusinessDeletionService) purgeObjects(ctx context.Context, businessID uuid.UUID) error {
 	if s.objectStore == nil {
-		return
+		return nil
 	}
-	prefix := fmt.Sprintf("businesses/%s/", businessID)
-	if err := s.objectStore.DeletePrefix(ctx, prefix); err != nil {
-		slog.WarnContext(ctx, "object storage cleanup failed after hard delete (PG row already gone)",
-			"businessID", businessID, "err", err)
-	}
+	return s.objectStore.DeletePrefix(ctx, fmt.Sprintf("businesses/%s/", businessID))
 }

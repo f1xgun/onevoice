@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -379,46 +378,6 @@ func (s *ReconciliationService) settleDriftDM(ctx context.Context, episode domai
 		return nil
 	}
 	return s.syncState.MarkDriftDMSettled(ctx, episode.SyncStateID, episode.EpisodeID)
-}
-
-func (s *ReconciliationService) privateDriftRecipient(ctx context.Context, businessID uuid.UUID) (chatID string, found bool, err error) {
-	integs, err := s.integRepo.ListByBusinessAndPlatform(ctx, businessID, a2a.AgentTelegram)
-	if err != nil {
-		return "", false, err
-	}
-	for _, integ := range integs {
-		if integ.Status != domain.IntegrationStatusActive {
-			continue
-		}
-		if id, ok := integ.Metadata["telegram_user_id"].(string); ok {
-			value := strings.TrimSpace(id)
-			parsed, err := strconv.ParseInt(value, 10, 64)
-			if err == nil && parsed > 0 {
-				return value, true, nil
-			}
-		}
-	}
-	return "", false, nil
-}
-
-func localizedDriftFields(fields []string, locale string) string {
-	labels := map[string][2]string{
-		platform.FieldTitle:       {"название", "name"},
-		platform.FieldDescription: {"описание", "description"},
-		platform.FieldWebsite:     {"сайт", "website"},
-		platform.FieldSchedule:    {"часы работы", "business hours"},
-	}
-	idx := 0
-	if locale == "en" {
-		idx = 1
-	}
-	out := make([]string, 0, len(fields))
-	for _, field := range fields {
-		if label, ok := labels[field]; ok {
-			out = append(out, label[idx])
-		}
-	}
-	return strings.Join(out, ", ")
 }
 
 // recordFailure applies the failure backoff + metric for a fetch that did not
