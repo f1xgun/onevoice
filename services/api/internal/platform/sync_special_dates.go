@@ -54,5 +54,5 @@ func (y *YandexSyncer) SyncSpecialDates(ctx context.Context, b *domain.Business,
 	if err != nil {
 		return fmt.Errorf("encode special dates: %w", err)
 	}
-	return y.updateHours(ctx, b, map[string]interface{}{"special_dates": string(raw)})
+	return y.updateHours(ctx, b, map[string]interface{}{"external_id": integ.ExternalID, "special_dates": string(raw)})
 }

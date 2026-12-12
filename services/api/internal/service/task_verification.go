@@ -205,6 +205,9 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 			switch {
 			case bizErr != nil || integErr != nil || integ == nil || integ.Status != domain.IntegrationStatusActive:
 				status, code = domain.VerificationError, "readback_unavailable"
+			case task.Platform == a2a.AgentYandexBusiness && (task.Type == "sync_hours" || task.Type == "update_hours"):
+				// Hours await moderation. Immediate readback cannot verify this edit.
+				status = domain.VerificationUnverifiable
 			case task.Platform == a2a.AgentYandexBusiness:
 				snapshot, readErr := v.fetchYandex(ctx, biz, task.VerificationTarget)
 				switch {
@@ -212,8 +215,6 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 					status, code = domain.VerificationError, "readback_failed"
 				case snapshot.Err != "":
 					status, code = domain.VerificationError, "platform_error"
-				case task.Type == "sync_hours" || task.Type == "update_hours":
-					status = domain.VerificationUnverifiable
 				default:
 					status, mismatches = CompareVerification(task.VerificationExpected, snapshot.Fields)
 				}

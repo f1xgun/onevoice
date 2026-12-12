@@ -640,3 +640,60 @@ func TestClosePopups_ClicksKnownDismissSelectors(t *testing.T) {
 		t.Error("expected .CrossPlatformModal-Close to be clicked")
 	}
 }
+
+func TestScrapeReviewCardsIncludesOwnerReply(t *testing.T) {
+	page := newMockPage("")
+	answered, pending := reviewCardLocator("one"), reviewCardLocator("two")
+	answered.children[".Review-OwnerComment"] = &mockLocator{textContent: " Спасибо! "}
+	page.locators[".Review"] = &mockLocator{allItems: []*mockLocator{answered, pending}}
+	got, err := scrapeReviewCards(page)
+	if err != nil || len(got) != 2 || got[0]["reply"] != "Спасибо!" || got[1]["reply"] != "" {
+		t.Fatalf("unexpected owner replies: %v, %v", got, err)
+	}
+}
+
+func TestFindReviewCardPagination(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		grow, found bool
+		clicks      int
+	}{
+		{"second click", true, true, 2},
+		{"stalled", false, false, 1},
+		{"bounded", true, false, maxReplyLoadMorePages},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := newMockPage("")
+			visibleCards := &mockLocator{allItems: []*mockLocator{reviewCardLocator("first")}}
+			page.locators["[data-review-id]"] = visibleCards
+			target := &mockLocator{waitErr: errors.New("not loaded")}
+			button := newMockLocator()
+			button.clickFn = func() {
+				if tc.grow {
+					visibleCards.allItems = append(visibleCards.allItems, newMockLocator())
+				}
+				if tc.found && button.clickCount == tc.clicks {
+					target.waitErr = nil
+				}
+			}
+			page.locators["button:has-text('Показать ещё')"] = button
+			got := findReviewCard(context.Background(), page, target)
+			if got != tc.found || button.clickCount != tc.clicks {
+				t.Fatalf("found=%v, clicks=%d", got, button.clickCount)
+			}
+		})
+	}
+}
+
+func TestConfirmReplyPostedUsesVisibleResponsesAndContext(t *testing.T) {
+	card := newMockLocator()
+	card.children[strings.Join(ownerResponseSelectors, ":visible, ")+":visible"] = &mockLocator{textContent: "Спасибо   за отзыв"}
+	if err := confirmReplyPosted(context.Background(), card, "спасибо за отзыв"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := confirmReplyPosted(ctx, card, "другой ответ"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled wait, got %v", err)
+	}
+}

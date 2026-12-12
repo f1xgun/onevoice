@@ -24,7 +24,7 @@ func (h *Handler) updateSpecialDates(ctx context.Context, req a2a.ToolRequest, r
 	if err != nil {
 		return nil, a2a.NewNonRetryableError(err)
 	}
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}

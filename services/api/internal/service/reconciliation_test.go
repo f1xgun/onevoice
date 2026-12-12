@@ -153,9 +153,15 @@ func (f fakeFetcher) FetchRemote(_ context.Context, _ *domain.Business, _ domain
 // stubYandexInfoRequester replies to every NATS request with a success
 // get_info ToolResponse carrying a rendered hours string (copy of the
 // stubReviewsRequester pattern).
-type stubYandexInfoRequester struct{ hours string }
+type stubYandexInfoRequester struct {
+	hours   string
+	request a2a.ToolRequest
+}
 
-func (s stubYandexInfoRequester) RequestMsgWithContext(_ context.Context, _ *natslib.Msg) (*natslib.Msg, error) {
+func (s *stubYandexInfoRequester) RequestMsgWithContext(_ context.Context, msg *natslib.Msg) (*natslib.Msg, error) {
+	if err := json.Unmarshal(msg.Data, &s.request); err != nil {
+		return nil, err
+	}
 	resp, _ := json.Marshal(a2a.ToolResponse{
 		Success: true,
 		Result:  map[string]interface{}{"hours": s.hours},
@@ -393,26 +399,23 @@ func TestBackoff(t *testing.T) {
 }
 
 // TestYandexFetch_ViaNATSStub proves the Yandex path dispatches get_info over
-// NATS and compares only the schedule field — a shared hour boundary is no drift.
+// NATS for the selected branch and compares equivalent weekly hours.
 func TestYandexFetch_ViaNATSStub(t *testing.T) {
 	bizID := uuid.New()
 	biz := &domain.Business{
-		ID:   bizID,
-		Name: "Shop",
-		Settings: map[string]interface{}{
-			"schedule": []map[string]interface{}{
-				{"day": "mon", "open": "09:00", "close": "21:00"},
-			},
-		},
+		ID:       bizID,
+		Name:     "Shop",
+		Settings: yandexWeekSettings(),
 	}
 	integ := &domain.Integration{BusinessID: bizID, Platform: a2a.AgentYandexBusiness, ExternalID: "perm-1", Status: domain.IntegrationStatusActive}
 
 	ss := &fakeSyncStateRepo{}
+	requester := &stubYandexInfoRequester{hours: "Пн-Вс 09:00–21:00"}
 	svc := &ReconciliationService{
 		syncState:    ss,
 		integRepo:    &fakeReconcileIntegRepo{byKey: map[string]*domain.Integration{a2a.AgentYandexBusiness + "|perm-1": integ}},
 		businessRepo: &fakeReconcileBizRepo{biz: biz},
-		nc:           stubYandexInfoRequester{hours: "Пн-Пт 09:00–21:00"},
+		nc:           requester,
 		now:          time.Now,
 	}
 
@@ -420,8 +423,11 @@ func TestYandexFetch_ViaNATSStub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcileOne error: %v", err)
 	}
+	if requester.request.Args["external_id"] != "perm-1" {
+		t.Fatal("get_info must target the reconciled branch")
+	}
 	if drifted {
-		t.Fatal("shared hour boundary must not be flagged as drift")
+		t.Fatal("equivalent weekly hours must not be flagged as drift")
 	}
 	if len(ss.checked) != 1 {
 		t.Fatalf("expected one MarkChecked, got %+v", ss.checked)
@@ -470,7 +476,7 @@ func TestDriftDMDisabledDespiteLegacyEnabledAndRecipientFailure(t *testing.T) {
 				"enabled": true, "locale": "ru",
 			}},
 		}},
-		nc: stubYandexInfoRequester{}, driftDMEnabled: true, now: func() time.Time { return time.Unix(1000, 0) },
+		nc: &stubYandexInfoRequester{}, driftDMEnabled: true, now: func() time.Time { return time.Unix(1000, 0) },
 	}
 	if err := svc.deliverOrScheduleDriftAlert(context.Background(), episode); err != nil {
 		t.Fatal(err)

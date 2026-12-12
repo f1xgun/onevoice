@@ -50,7 +50,7 @@ func NewYandexSyncer(taskPublisher TaskPublisher) *YandexSyncer {
 // only called when there is real work to do). The dispatcher also records
 // the AgentTask; SyncSchedule only performs the RPC and returns errors.
 func (y *YandexSyncer) SyncSchedule(ctx context.Context, b *domain.Business, integ domain.Integration) error {
-	return y.updateHours(ctx, b, map[string]interface{}{"hours": scheduleToYandexJSON(b.Settings)})
+	return y.updateHours(ctx, b, map[string]interface{}{"external_id": integ.ExternalID, "hours": scheduleToYandexJSON(b.Settings)})
 }
 
 func (y *YandexSyncer) updateHours(ctx context.Context, b *domain.Business, args map[string]interface{}) error {

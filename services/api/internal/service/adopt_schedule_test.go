@@ -32,7 +32,7 @@ func (r *adoptionStateRepo) AdoptSchedule(_ context.Context, _ uuid.UUID, state 
 }
 
 func TestAdoptRemoteHoursUsesHealthyOwnedSnapshotOnly(t *testing.T) {
-	for _, scenario := range []string{"valid", "stale", "failed", "disconnected", "foreign", "partial"} {
+	for _, scenario := range []string{"valid", "rendered", "garbage", "stale", "failed", "disconnected", "foreign", "partial"} {
 		t.Run(scenario, func(t *testing.T) {
 			business, actor := uuid.New(), uuid.New()
 			checked := time.Now().Add(-time.Hour)
@@ -56,6 +56,12 @@ func TestAdoptRemoteHoursUsesHealthyOwnedSnapshotOnly(t *testing.T) {
 			if scenario == "foreign" {
 				states.state.BusinessID = uuid.New()
 			}
+			if scenario == "rendered" {
+				states.state.LastRemoteSnapshot["schedule"] = "Пн-Пт 10:00-21:00"
+			}
+			if scenario == "garbage" {
+				states.state.LastRemoteSnapshot["schedule"] = "ошибка 10:00-21:00"
+			}
 			if scenario == "partial" {
 				states.state.LastRemoteSnapshot["schedule"] = `{"monday":"closed"}`
 			}
@@ -66,7 +72,7 @@ func TestAdoptRemoteHoursUsesHealthyOwnedSnapshotOnly(t *testing.T) {
 				original = original.Add(-time.Minute)
 			}
 			_, err = service.AdoptYandexHours(context.Background(), business, actor, "org", original)
-			if scenario == "valid" {
+			if scenario == "valid" || scenario == "rendered" {
 				require.NoError(t, err)
 				require.Equal(t, 1, states.calls)
 				require.Contains(t, string(states.saved), `"day":"sat"`)

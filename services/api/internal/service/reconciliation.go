@@ -439,7 +439,7 @@ func (s *ReconciliationService) recordFailure(ctx context.Context, row domain.Sy
 // agent owns the browser session), reading back only the schedule field.
 func (s *ReconciliationService) fetchRemote(ctx context.Context, b *domain.Business, integ domain.Integration) (platform.RemoteSnapshot, error) {
 	if integ.Platform == a2a.AgentYandexBusiness {
-		return s.fetchYandex(ctx, b)
+		return s.fetchYandex(ctx, b, integ.ExternalID)
 	}
 	f, ok := s.fetchers[integ.Platform]
 	if !ok {
@@ -451,12 +451,12 @@ func (s *ReconciliationService) fetchRemote(ctx context.Context, b *domain.Busin
 // fetchYandex dispatches the existing yandex_business__get_info tool over NATS
 // and maps the RPA agent's reply into a schedule-only snapshot (the only field
 // OneVoice writes to Yandex). No agent-side change is required.
-func (s *ReconciliationService) fetchYandex(ctx context.Context, b *domain.Business) (platform.RemoteSnapshot, error) {
+func (s *ReconciliationService) fetchYandex(ctx context.Context, b *domain.Business, externalID string) (platform.RemoteSnapshot, error) {
 	if s.nc == nil {
 		return platform.RemoteSnapshot{}, errors.New("reconcile: nats unavailable for yandex fetch")
 	}
 	resp, err := dispatchTool(ctx, s.nc, a2a.AgentYandexBusiness, tools.YandexBusinessGetInfo,
-		map[string]interface{}{}, b.ID.String(), reconcileFetchTimeout)
+		map[string]interface{}{"external_id": externalID}, b.ID.String(), reconcileFetchTimeout)
 	if err != nil {
 		return platform.RemoteSnapshot{}, err
 	}
