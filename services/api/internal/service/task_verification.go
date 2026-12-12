@@ -253,7 +253,7 @@ func (v *TaskVerification) fetchYandex(ctx context.Context, business *domain.Bus
 	if v.nc == nil {
 		return platform.RemoteSnapshot{}, errors.New("nats unavailable")
 	}
-	resp, err := dispatchTool(ctx, v.nc, a2a.AgentYandexBusiness, tools.YandexBusinessGetInfo, map[string]interface{}{"external_id": target}, business.ID.String(), verificationReadTimeout)
+	resp, err := dispatchTool(ctx, v.nc, a2a.AgentYandexBusiness, tools.YandexBusinessGetInfo, yandexGetInfoArgs(target), business.ID.String(), verificationReadTimeout)
 	if err != nil {
 		return platform.RemoteSnapshot{}, err
 	}

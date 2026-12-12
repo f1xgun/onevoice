@@ -197,6 +197,7 @@ func TestTaskVerificationYandexUsesFrozenTarget(t *testing.T) {
 	require.NoError(t, requester.decodeErr)
 	require.Equal(t, a2a.AgentYandexBusiness+"__get_info", requester.request.Tool)
 	assert.Equal(t, "frozen-permalink", requester.request.Args["external_id"])
+	assert.Equal(t, true, requester.request.Args["strict_target"])
 	assert.Greater(t, requester.remaining, 89*time.Second)
 	assert.LessOrEqual(t, requester.remaining, verificationReadTimeout)
 	assert.Equal(t, domain.VerificationVerified, repo.task.VerificationStatus)

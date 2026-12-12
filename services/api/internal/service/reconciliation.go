@@ -415,7 +415,7 @@ func (s *ReconciliationService) fetchYandex(ctx context.Context, b *domain.Busin
 		return platform.RemoteSnapshot{}, errors.New("reconcile: nats unavailable for yandex fetch")
 	}
 	resp, err := dispatchTool(ctx, s.nc, a2a.AgentYandexBusiness, tools.YandexBusinessGetInfo,
-		map[string]interface{}{"external_id": externalID}, b.ID.String(), reconcileFetchTimeout)
+		yandexGetInfoArgs(externalID), b.ID.String(), reconcileFetchTimeout)
 	if err != nil {
 		return platform.RemoteSnapshot{}, err
 	}

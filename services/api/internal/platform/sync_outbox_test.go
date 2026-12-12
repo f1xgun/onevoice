@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
@@ -146,7 +147,7 @@ func TestDurableSyncRunnerReloadsAndRecordsCapabilityFailure(t *testing.T) {
 }
 
 func TestDurableSyncRunnerExplicitChanges(t *testing.T) {
-	store, pub := newTestSyncStore(), &fakeTaskPublisher{}
+	store, pub := newTestSyncStore(), &fakeTaskPublisher{resp: &a2a.ToolResponse{Success: true}}
 	provider := &fakeIntegrations{list: []domain.Integration{{Platform: "yandex_business", Status: "active", ExternalID: "123"}}}
 	syncer := newYandexOnlySyncer(provider, &fakeTaskRecorder{}, pub)
 	live := &domain.Business{ID: uuid.New(), Settings: map[string]any{"schedule": []map[string]any{{"day": "mon", "open": "09:00", "close": "17:00"}}}}

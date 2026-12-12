@@ -423,7 +423,7 @@ func TestYandexFetch_ViaNATSStub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcileOne error: %v", err)
 	}
-	if requester.request.Args["external_id"] != "perm-1" {
+	if requester.request.Args["external_id"] != "perm-1" || requester.request.Args["strict_target"] != true {
 		t.Fatal("get_info must target the reconciled branch")
 	}
 	if drifted {

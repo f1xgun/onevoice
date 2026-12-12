@@ -2,12 +2,9 @@ package service
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
-	natslib "github.com/nats-io/nats.go"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 )
@@ -33,32 +30,13 @@ func dispatchToolWithApproval(ctx context.Context, nc natsRequester, platform, t
 		BusinessID: businessID,
 		ApprovalID: approvalID,
 	}
-	data, err := json.Marshal(req)
-	if err != nil {
-		return a2a.ToolResponse{}, fmt.Errorf("marshal request: %w", err)
-	}
+	return a2a.DispatchTool(ctx, nc, a2a.Subject(platform), req, timeout)
+}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	msg, err := nc.RequestMsgWithContext(reqCtx, &natslib.Msg{
-		Subject: a2a.Subject(platform),
-		Data:    data,
-	})
-	if err != nil {
-		return a2a.ToolResponse{}, fmt.Errorf("nats request to %s: %w", a2a.Subject(platform), err)
+func yandexGetInfoArgs(externalID string) map[string]interface{} {
+	args := map[string]interface{}{"external_id": externalID}
+	if externalID != "" {
+		args["strict_target"] = true
 	}
-
-	var resp a2a.ToolResponse
-	if err := json.Unmarshal(msg.Data, &resp); err != nil {
-		return a2a.ToolResponse{}, fmt.Errorf("decode agent response: %w", err)
-	}
-	if !resp.Success {
-		agentErr := fmt.Errorf("agent error: %s", resp.Error)
-		if resp.Code != "" {
-			return resp, a2a.NewCodedError(resp.Code, agentErr)
-		}
-		return resp, agentErr
-	}
-	return resp, nil
+	return args
 }
