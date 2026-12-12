@@ -95,7 +95,7 @@ func (r *postRepository) ClaimOperation(ctx context.Context, businessID, id, pre
 
 // CompleteOperation updates this post only while its durable claim still matches.
 func (r *postRepository) CompleteOperation(ctx context.Context, post *domain.Post, operationID string) error {
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": post.ID, "business_id": post.BusinessID, "operation_id": operationID}, bson.M{"$set": bson.M{"content": post.Content, "platform_results": post.PlatformResults, "status": post.Status, "published_at": post.PublishedAt}, "$unset": bson.M{"operation_id": ""}})
+	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": post.ID, "business_id": post.BusinessID, "operation_id": operationID}, bson.M{"$set": bson.M{"content": post.Content, "platform_results": post.PlatformResults, "status": post.Status, "published_at": post.PublishedAt}, "$unset": bson.M{"operation_id": "", "claimed_at": ""}})
 	if err != nil {
 		return fmt.Errorf("complete post operation: %w", err)
 	}

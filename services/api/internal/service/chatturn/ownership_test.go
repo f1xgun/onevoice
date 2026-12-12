@@ -2,6 +2,7 @@ package chatturn
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -36,9 +37,10 @@ type ownershipStubProject struct{ ProjectReader }
 // GetByID calls so the test can prove the gate consulted the repo.
 type ownershipConvRepo struct {
 	domain.ConversationRepository
-	conv     *domain.Conversation
-	notFound bool
-	calls    int
+	conv      *domain.Conversation
+	notFound  bool
+	lookupErr error
+	calls     int
 }
 
 func (r *ownershipConvRepo) GetByID(_ context.Context, _ string) (*domain.Conversation, error) {
@@ -46,7 +48,7 @@ func (r *ownershipConvRepo) GetByID(_ context.Context, _ string) (*domain.Conver
 	if r.notFound {
 		return nil, domain.ErrConversationNotFound
 	}
-	return r.conv, nil
+	return r.conv, r.lookupErr
 }
 
 func (r *ownershipConvRepo) BumpLastMessageAt(_ context.Context, _ string, _ time.Time) error {
@@ -66,6 +68,8 @@ func (r *ownershipMsgRepo) Create(_ context.Context, m *domain.Message) error {
 	r.created = append(r.created, *m)
 	return nil
 }
+
+func (r *ownershipMsgRepo) Update(context.Context, *domain.Message) error { return nil }
 
 func (r *ownershipMsgRepo) ListByConversationID(_ context.Context, _ string, _, _ int) ([]domain.Message, error) {
 	r.listCalls++
@@ -286,4 +290,92 @@ func TestRun_OwnerMatches_Proceeds(t *testing.T) {
 	assert.NotEqual(t, OutcomeConversationNotFound, outcome,
 		"the owner's own conversation must not be rejected")
 	assert.True(t, hasUserMessage(msgRepo.created), "the owner's message must be persisted")
+}
+
+func TestOwnershipLookupErrorRejectsTurn(t *testing.T) {
+	messages := &ownershipMsgRepo{}
+	turn := newOwnershipTurn(&ownershipConvRepo{lookupErr: context.DeadlineExceeded}, messages)
+	outcome, _ := turn.Run(context.Background(), httptest.NewRecorder(), turnReq(), nil)
+	require.Equal(t, OutcomeConversationNotFound, outcome)
+	require.Empty(t, messages.created)
+	require.Zero(t, messages.listCalls)
+}
+
+func TestUnavailableOrchestratorReleasesPlaceholder(t *testing.T) {
+	repo := newStatefulMsgRepo()
+	turn := newOwnershipTurn(&ownershipConvRepo{notFound: true}, repo)
+	req := turnReq()
+	req.ConversationID = "retry"
+	req.BusinessID = uuid.New()
+	outcome, err := turn.Run(context.Background(), httptest.NewRecorder(), req, nil)
+	require.Error(t, err)
+	require.Equal(t, OutcomeOrchestratorUnavailable, outcome)
+	require.Equal(t, 1, repo.updateCalls)
+	for _, m := range repo.all {
+		if m.Role == domain.MessageRoleAssistant {
+			require.Equal(t, domain.MessageStatusError, m.Status)
+			require.Equal(t, "ORCHESTRATOR_UNAVAILABLE", m.ErrorCode)
+		}
+	}
+	orch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"done\"}\n\n"))
+	}))
+	defer orch.Close()
+	turn.deps.Orch = orchestratorclient.New(orch.URL, orch.Client())
+	outcome, err = turn.Run(context.Background(), httptest.NewRecorder(), req, nil)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeDone, outcome)
+}
+
+type resumeBusinessPolicy struct {
+	biz *domain.Business
+	err error
+}
+
+func (p resumeBusinessPolicy) GetByID(context.Context, uuid.UUID) (*domain.Business, error) {
+	return p.biz, p.err
+}
+
+type resumeProjectPolicy struct {
+	project *domain.Project
+	err     error
+}
+
+func (p resumeProjectPolicy) GetByID(context.Context, uuid.UUID, uuid.UUID) (*domain.Project, error) {
+	return p.project, p.err
+}
+
+func TestRejoinRefreshesPolicyAndTier(t *testing.T) {
+	biz := &domain.Business{ID: uuid.New(), Settings: map[string]any{"tool_approvals": map[string]any{"post": "forbidden"}}}
+	project := &domain.Project{ID: uuid.New(), BusinessID: biz.ID, ApprovalOverrides: map[string]domain.ToolFloor{"reply": domain.ToolFloorManual}}
+	turn := newOwnershipTurn(&ownershipConvRepo{}, newStatefulMsgRepo())
+	turn.deps.Business = resumeBusinessPolicy{biz: biz}
+	turn.deps.Projects = resumeProjectPolicy{project: project}
+	turn.SetPlanResolver(mapPlanResolver{byID: map[uuid.UUID]string{biz.ID: "pro"}})
+	body, err := turn.resumeBody(context.Background(), biz.ID.String(), project.ID.String())
+	require.NoError(t, err)
+	require.JSONEq(t, `{"tier":"pro","business_approvals":{"post":"forbidden"},"project_approval_overrides":{"reply":"manual"},"active_integrations":[],"whitelist_mode":"","allowed_tools":null}`, string(body))
+	turn.deps.Projects = resumeProjectPolicy{err: context.DeadlineExceeded}
+	_, err = turn.resumeBody(context.Background(), biz.ID.String(), project.ID.String())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	turn.deps.Business = resumeBusinessPolicy{err: context.DeadlineExceeded}
+	_, err = turn.resumeBody(context.Background(), biz.ID.String(), "")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+type reemitFields struct{}
+
+func (reemitFields) EditableFieldsForContext(_ context.Context, name string) []string {
+	if name == "post" {
+		return []string{"text"}
+	}
+	return nil
+}
+func TestReemitApprovalPreservesFloorAndEditableFields(t *testing.T) {
+	turn := &Turn{deps: Deps{ToolsCache: reemitFields{}}}
+	rec := httptest.NewRecorder()
+	turn.reemitApprovalEvent(context.Background(), rec, &domain.PendingToolCallBatch{Calls: []domain.PendingCall{{ToolName: "post", FloorAtPause: domain.ToolFloorAuto}, {ToolName: "legacy"}}})
+	require.Contains(t, rec.Body.String(), `"editable_fields":["text"],"floor":"auto"`)
+	require.Contains(t, rec.Body.String(), `"editable_fields":[],"floor":"manual"`)
 }

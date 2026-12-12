@@ -351,3 +351,27 @@ func TestEnsureAgentTaskIndexes_Idempotent(t *testing.T) {
 	assert.True(t, names["agent_tasks_business_created_desc"],
 		"named index agent_tasks_business_created_desc must exist")
 }
+
+func TestAgentTaskClaimForRetryHasOneWinner(t *testing.T) {
+	repo := NewAgentTaskRepository(setupMongoTestDB(t))
+	ctx := t.Context()
+	task := &domain.AgentTask{BusinessID: "biz", Status: domain.AgentTaskStatusError}
+	require.NoError(t, repo.Create(ctx, task))
+	require.ErrorIs(t, repo.ClaimForRetry(ctx, "other", task.ID), domain.ErrAgentTaskNotFailed)
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- repo.ClaimForRetry(ctx, task.BusinessID, task.ID) }()
+	}
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	require.NoError(t, first)
+	require.ErrorIs(t, second, domain.ErrAgentTaskNotFailed)
+	stored, err := repo.GetByID(ctx, task.BusinessID, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.AgentTaskStatusRunning, stored.Status)
+	require.NoError(t, repo.Update(ctx, task))
+	require.NoError(t, repo.Dismiss(ctx, task.BusinessID, task.ID))
+	require.ErrorIs(t, repo.ClaimForRetry(ctx, task.BusinessID, task.ID), domain.ErrAgentTaskNotFailed)
+}

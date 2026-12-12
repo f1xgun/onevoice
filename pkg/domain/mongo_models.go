@@ -286,6 +286,7 @@ type ReviewDraftFeedback struct {
 }
 
 type Post struct {
+	ClaimedAt       *time.Time                `json:"-" bson:"claimed_at,omitempty"`
 	OperationID     string                    `json:"-" bson:"operation_id,omitempty"`
 	ID              string                    `json:"id" bson:"_id,omitempty"`
 	BusinessID      string                    `json:"businessId" bson:"business_id"`

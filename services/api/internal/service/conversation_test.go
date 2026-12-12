@@ -294,19 +294,13 @@ func (s *stubPendingToolCallRepo) GetByBatchID(_ context.Context, id string) (*d
 	}
 	return s.GetBatches[id], nil
 }
-func (s *stubPendingToolCallRepo) AtomicTransitionToResolving(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
+func (s *stubPendingToolCallRepo) AtomicResolve(_ context.Context, _ string, _ []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
 func (s *stubPendingToolCallRepo) AtomicTransitionResolvingToResuming(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
-func (s *stubPendingToolCallRepo) ResetResolvingToPending(_ context.Context, _ string) error {
-	return nil
-}
 func (s *stubPendingToolCallRepo) AtomicTransitionResumingToResolving(_ context.Context, _ string) error {
-	return nil
-}
-func (s *stubPendingToolCallRepo) RecordDecisions(_ context.Context, _ string, _ []domain.PendingCall) error {
 	return nil
 }
 func (s *stubPendingToolCallRepo) MarkDispatched(_ context.Context, _, _ string) error { return nil }

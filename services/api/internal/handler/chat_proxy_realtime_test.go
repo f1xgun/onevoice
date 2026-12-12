@@ -80,6 +80,10 @@ func (r *spyAgentTaskRepo) ListByBusinessID(_ context.Context, _ string, _ domai
 	return nil, 0, nil
 }
 
+func (r *spyAgentTaskRepo) ClaimForRetry(context.Context, string, string) error {
+	return domain.ErrAgentTaskNotFailed
+}
+
 func (r *spyAgentTaskRepo) Dismiss(context.Context, string, string) error { return nil }
 
 func (r *spyAgentTaskRepo) ResolveOriginConversationIDs(context.Context, string, string, []domain.AgentTask) (map[string]string, error) {

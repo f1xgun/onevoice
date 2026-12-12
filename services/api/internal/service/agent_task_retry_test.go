@@ -31,6 +31,7 @@ type stubAgentTaskRepo struct {
 	updates    []domain.AgentTask
 	dismissed  bool
 	dismissErr error
+	claimErr   error
 	restartErr error
 }
 
@@ -40,6 +41,17 @@ func (s *stubAgentTaskRepo) GetByID(_ context.Context, businessID, taskID string
 	}
 	out := *s.task
 	return &out, nil
+}
+
+func (s *stubAgentTaskRepo) ClaimForRetry(_ context.Context, businessID, taskID string) error {
+	if s.claimErr != nil {
+		return s.claimErr
+	}
+	if s.task.BusinessID != businessID || s.task.ID != taskID || s.task.Status != domain.AgentTaskStatusError || s.task.DismissedAt != nil {
+		return domain.ErrAgentTaskNotFailed
+	}
+	s.task.Status = domain.AgentTaskStatusRunning
+	return nil
 }
 
 func (s *stubAgentTaskRepo) Update(_ context.Context, task *domain.AgentTask) error {
@@ -136,10 +148,15 @@ func TestStoredTaskBSONRoundTripSupportsRebuildAndFreezeIntent(t *testing.T) {
 
 	repo := &stubAgentTaskRepo{task: &stored}
 	svc := &agentTaskService{repo: repo}
-	require.NoError(t, svc.freezeRetryIntent(context.Background(), &stored))
+	freezeRetryIntent(&stored)
+	require.Empty(t, repo.updates)
+	_, err = svc.persistRetryOutcome(context.Background(), &stored, nil, nil)
+	require.NoError(t, err)
 	require.Equal(t, map[string]string{"title": "Frozen title"}, stored.VerificationExpected)
 	require.Equal(t, "42", stored.VerificationTarget)
 	require.Len(t, repo.updates, 1)
+	require.Equal(t, stored.VerificationExpected, repo.updates[0].VerificationExpected)
+	require.Equal(t, stored.VerificationTarget, repo.updates[0].VerificationTarget)
 }
 
 // dedupeRequester is a NATS stand-in that runs the REAL HITL dedupe gate
@@ -449,4 +466,25 @@ func (c *codedFailRequester) RequestMsgWithContext(_ context.Context, msg *natsl
 	_ = json.Unmarshal(msg.Data, &req)
 	resp, _ := json.Marshal(a2a.ToolResponse{TaskID: req.TaskID, Success: false, Error: "not found", Code: c.code})
 	return &natslib.Msg{Data: resp}, nil
+}
+
+func TestRetryValidatesBeforeClaimAndNeverDispatchesLostClaim(t *testing.T) {
+	id := uuid.New()
+	repo := &stubAgentTaskRepo{task: failedTask(id, "transient")}
+	svc := &agentTaskService{repo: repo}
+	_, err := svc.Retry(t.Context(), id, repo.task.ID)
+	require.Error(t, err)
+	require.Equal(t, domain.AgentTaskStatusError, repo.task.Status)
+	requester := &mutationRequester{}
+	svc.nc = requester
+	repo.task.Input = "invalid tool arguments"
+	_, err = svc.Retry(t.Context(), id, repo.task.ID)
+	require.Error(t, err)
+	require.Equal(t, domain.AgentTaskStatusError, repo.task.Status)
+	repo.task = failedTask(id, "transient")
+	repo.claimErr = domain.ErrAgentTaskNotFailed
+	_, err = svc.Retry(t.Context(), id, repo.task.ID)
+	require.ErrorIs(t, err, domain.ErrAgentTaskNotFailed)
+	require.Zero(t, requester.calls)
+	require.Empty(t, repo.updates)
 }

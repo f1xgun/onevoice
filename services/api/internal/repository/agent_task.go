@@ -184,6 +184,24 @@ func (r *agentTaskRepository) GetByID(ctx context.Context, businessID, taskID st
 	return &task, nil
 }
 
+// ClaimForRetry allows only one caller to dispatch an undismissed failure.
+func (r *agentTaskRepository) ClaimForRetry(ctx context.Context, businessID, taskID string) error {
+	filter := bson.M{
+		"_id":          taskID,
+		"business_id":  businessID,
+		"status":       domain.AgentTaskStatusError,
+		"dismissed_at": bson.M{"$in": bson.A{nil, ""}},
+	}
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"status": domain.AgentTaskStatusRunning}})
+	if err != nil {
+		return fmt.Errorf("claim task retry: %w", err)
+	}
+	if result.MatchedCount == 0 {
+		return domain.ErrAgentTaskNotFailed
+	}
+	return nil
+}
+
 func (r *agentTaskRepository) Dismiss(ctx context.Context, businessID, taskID string) error {
 	result, err := r.collection.UpdateOne(
 		ctx,

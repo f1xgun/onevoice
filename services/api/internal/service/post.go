@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/storage"
 )
 
 // PostService defines the interface for post operations
@@ -22,20 +23,23 @@ type PostService interface {
 }
 
 type postService struct {
-	repo          domain.PostRepository
-	dispatch      natsRequester
-	integrations  domain.IntegrationRepository
-	pending       domain.PendingToolCallRepository
-	conversations domain.ConversationRepository
+	business          BusinessService
+	attachmentStorage storage.Uploader
+	repo              domain.PostRepository
+	dispatch          natsRequester
+	integrations      domain.IntegrationRepository
+	pending           domain.PendingToolCallRepository
+	conversations     domain.ConversationRepository
 }
 
 // Compile-time check that postService implements PostService
 var _ PostService = (*postService)(nil)
 
 // NewPostService creates a new post service instance
-func NewPostService(repo domain.PostRepository, _ BusinessService) PostService {
+func NewPostService(repo domain.PostRepository, business BusinessService) PostService {
 	return &postService{
-		repo: repo,
+		repo:     repo,
+		business: business,
 	}
 }
 

@@ -901,7 +901,7 @@ func TestChatProxy_Resume_AppendsToExistingMessage(t *testing.T) {
 	pendingRepo := &MockPendingToolCallRepository{
 		GetByBatchIDFunc: func(_ context.Context, id string) (*domain.PendingToolCallBatch, error) {
 			assert.Equal(t, "batch-1", id)
-			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, Status: "resolving"}, nil
+			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, BusinessID: businessID.String(), UserID: userID.String(), Status: "resolving"}, nil
 		},
 	}
 
@@ -1054,7 +1054,7 @@ func TestChatProxy_Resume_ErrorEvent_TransitionsOffPendingApproval(t *testing.T)
 	}
 	pendingRepo := &MockPendingToolCallRepository{
 		GetByBatchIDFunc: func(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
-			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, Status: "resolving"}, nil
+			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, BusinessID: businessID.String(), UserID: userID.String(), Status: "resolving"}, nil
 		},
 	}
 	convRepo := &MockConversationRepository{
@@ -1137,7 +1137,7 @@ func TestChatProxy_Resume_StreamEndedWithoutDone_TransitionsOffPendingApproval(t
 	}
 	pendingRepo := &MockPendingToolCallRepository{
 		GetByBatchIDFunc: func(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
-			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, Status: "resolving"}, nil
+			return &domain.PendingToolCallBatch{ID: "batch-1", ConversationID: convID, BusinessID: businessID.String(), UserID: userID.String(), Status: "resolving"}, nil
 		},
 	}
 	convRepo := &MockConversationRepository{
@@ -1218,12 +1218,12 @@ func TestChatProxy_ImplicitResume_InProgressMessage_Rejoins(t *testing.T) {
 	pendingRepo := &MockPendingToolCallRepository{
 		ListPendingByConversationFunc: func(_ context.Context, _ string) ([]*domain.PendingToolCallBatch, error) {
 			return []*domain.PendingToolCallBatch{
-				{ID: "batch-resolving", ConversationID: convID, Status: "resolving"},
+				{ID: "batch-resolving", ConversationID: convID, BusinessID: businessID.String(), UserID: userID.String(), Status: "resolving"},
 			}, nil
 		},
 		GetByBatchIDFunc: func(_ context.Context, id string) (*domain.PendingToolCallBatch, error) {
 			assert.Equal(t, "batch-resolving", id)
-			return &domain.PendingToolCallBatch{ID: "batch-resolving", ConversationID: convID, Status: "resolving"}, nil
+			return &domain.PendingToolCallBatch{ID: "batch-resolving", ConversationID: convID, BusinessID: businessID.String(), UserID: userID.String(), Status: "resolving"}, nil
 		},
 	}
 	convRepo := &MockConversationRepository{
@@ -1504,7 +1504,7 @@ func TestChatProxy_ProjectEnrichment_StaleProjectID(t *testing.T) {
 
 // TestChatProxy_ForwardsPhase16Fields — the proxy MUST forward five keys
 // to the orchestrator on every fresh-turn request — user_id (JWT subject),
-// message_id (the just-saved userMsg.ID), tier, business_approvals (from
+// message_id (the reserved assistant ID), tier, business_approvals (from
 // Business.ToolApprovals()), project_approval_overrides (from
 // project.ApprovalOverrides). Without these, the orchestrator persists
 // PendingToolCallBatch with empty IDs and approval-card hydration is impossible.
@@ -1540,11 +1540,11 @@ func TestChatProxy_ForwardsPhase16Fields(t *testing.T) {
 		mockInteg := new(MockIntegrationService)
 		mockInteg.On("ListByBusinessID", mock.Anything, businessID).Return([]domain.Integration{}, nil)
 
-		var capturedUserMsgID string
+		var capturedAssistantID string
 		msgRepo := &MockMessageRepository{
 			CreateFunc: func(_ context.Context, m *domain.Message) error {
-				if m.Role == "user" {
-					capturedUserMsgID = m.ID
+				if m.Role == domain.MessageRoleAssistant && m.Status == domain.MessageStatusInProgress {
+					capturedAssistantID = m.ID
 				}
 				return nil
 			},
@@ -1598,7 +1598,7 @@ func TestChatProxy_ForwardsPhase16Fields(t *testing.T) {
 		mid, ok := captured["message_id"].(string)
 		require.True(t, ok, "message_id must be a string, got %T", captured["message_id"])
 		assert.NotEmpty(t, mid, "message_id must be non-empty")
-		assert.Equal(t, capturedUserMsgID, mid, "message_id must equal the just-saved userMsg.ID")
+		assert.Equal(t, capturedAssistantID, mid, "message_id must identify the reserved assistant message")
 
 		_, ok = captured["tier"].(string)
 		assert.True(t, ok, "tier must be a string, got %T", captured["tier"])

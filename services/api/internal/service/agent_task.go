@@ -21,6 +21,7 @@ import (
 // RPA agent (Yandex.Business is the slow path) to chase a CAPTCHA / 2FA
 // challenge before the request is abandoned.
 const retryDispatchTimeout = 90 * time.Second
+const retryPersistTimeout = 5 * time.Second
 
 // taskStatusError is the AgentTask status written for a failed tool dispatch —
 // the same literal the chat-turn postal fanout stamps. Only tasks in this
@@ -171,10 +172,6 @@ func (s *agentTaskService) Retry(ctx context.Context, businessID uuid.UUID, task
 	if _, ok := retryableErrorCodes[task.ErrorCode]; !ok {
 		return nil, newRetryRejection(task.ErrorCode)
 	}
-	if err := s.freezeRetryIntent(ctx, task); err != nil {
-		return nil, err
-	}
-
 	if s.nc == nil {
 		return nil, fmt.Errorf("task retry is not configured")
 	}
@@ -184,10 +181,18 @@ func (s *agentTaskService) Retry(ctx context.Context, businessID uuid.UUID, task
 		return nil, err
 	}
 
+	if err := s.repo.ClaimForRetry(ctx, businessID.String(), taskID); err != nil {
+		return nil, fmt.Errorf("claim agent task for retry: %w", err)
+	}
+	freezeRetryIntent(task)
+
 	resp, dispatchErr := dispatchToolWithApproval(ctx, s.nc, task.Platform, toolName, args,
 		task.BusinessID, retryApprovalID(task), s.dispatchTimeout)
 
-	fresh, persistErr := s.persistRetryOutcome(ctx, task, resp.Result, dispatchErr)
+	// Client cancellation must not strand the claim after dispatch.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retryPersistTimeout)
+	defer cancel()
+	fresh, persistErr := s.persistRetryOutcome(saveCtx, task, resp.Result, dispatchErr)
 	if persistErr == nil && dispatchErr == nil {
 		s.scheduleVerification(ctx, fresh)
 	}
@@ -265,21 +270,16 @@ func (s *agentTaskService) scheduleVerification(ctx context.Context, task *domai
 	}
 }
 
-func (s *agentTaskService) freezeRetryIntent(ctx context.Context, task *domain.AgentTask) error {
+// Freeze the intent in memory and persist it with the outcome. Writing the
+// pre-claim snapshot here would reset a running task to error.
+func freezeRetryIntent(task *domain.AgentTask) {
 	if len(task.VerificationExpected) > 0 {
-		return nil
+		return
 	}
 	expected, target, status := verificationIntent(task.Platform, task.Type, task.Input)
-	if len(expected) == 0 || target == "" || status == domain.VerificationUnsupported {
-		return nil
+	if len(expected) > 0 && target != "" && status != domain.VerificationUnsupported {
+		task.VerificationExpected, task.VerificationTarget = expected, target
 	}
-	task.VerificationExpected, task.VerificationTarget = expected, target
-	// The original failed write remains unverified until a successful retry.
-	task.VerificationStatus = ""
-	if err := s.repo.Update(ctx, task); err != nil {
-		return fmt.Errorf("freeze retry verification intent: %w", err)
-	}
-	return nil
 }
 
 // gateBusiness re-loads the target business through the soft-delete-aware
@@ -391,16 +391,18 @@ func normalizeBSONContainer(value interface{}) interface{} {
 
 // persistRetryOutcome writes the re-dispatch result back onto the task so the
 // tasks list reflects the retry: success flips it to "done" with the fresh
-// output and clears the prior error; a failure keeps it in "error" with the new
+// output and clears the prior error; a failure returns it to "error" with the new
 // message + classifier. CompletedAt is re-stamped either way. The refreshed task
 // is reloaded and returned so the handler renders the updated row.
 func (s *agentTaskService) persistRetryOutcome(ctx context.Context, task *domain.AgentTask, resp interface{}, dispatchErr error) (*domain.AgentTask, error) {
 	now := time.Now()
 	update := &domain.AgentTask{
-		ID:          task.ID,
-		BusinessID:  task.BusinessID,
-		Status:      domain.AgentTaskStatusDone,
-		CompletedAt: &now,
+		ID:                   task.ID,
+		BusinessID:           task.BusinessID,
+		Status:               domain.AgentTaskStatusDone,
+		CompletedAt:          &now,
+		VerificationExpected: task.VerificationExpected,
+		VerificationTarget:   task.VerificationTarget,
 	}
 	if dispatchErr != nil {
 		update.Status = taskStatusError

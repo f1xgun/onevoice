@@ -48,7 +48,7 @@ func TestBuildOrchestratorRequest_TierFromResolver(t *testing.T) {
 	turn := &Turn{}
 	turn.SetPlanResolver(resolver)
 
-	body := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(proBiz))
+	body := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(proBiz), "assistant")
 
 	require.Equal(t, "pro", body["tier"], "tier must be the resolver's tier for a Pro business")
 	require.NotEqual(t, "", body["tier"], "tier must NOT be the legacy hardcoded empty string")
@@ -67,8 +67,8 @@ func TestBuildOrchestratorRequest_FreeAndProDiffer(t *testing.T) {
 	turn := &Turn{}
 	turn.SetPlanResolver(resolver)
 
-	proBody := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(proBiz))
-	freeBody := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(freeBiz))
+	proBody := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(proBiz), "assistant")
+	freeBody := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(freeBiz), "assistant")
 
 	require.Equal(t, "pro", proBody["tier"])
 	require.Equal(t, "free", freeBody["tier"])
@@ -81,7 +81,7 @@ func TestBuildOrchestratorRequest_NilResolverPreservesLegacyEmptyTier(t *testing
 	biz := &domain.Business{ID: uuid.New(), Name: "Acme"}
 
 	turn := &Turn{}
-	body := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(biz))
+	body := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(biz), "assistant")
 
 	require.Equal(t, "", body["tier"], "a nil resolver must forward the legacy empty tier")
 }
@@ -90,12 +90,12 @@ func TestBuildOrchestratorRequest_PlatformScopePresence(t *testing.T) {
 	biz := &domain.Business{ID: uuid.New(), Name: "Acme"}
 	turn := &Turn{}
 
-	legacy := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(biz))
+	legacy := turn.buildOrchestratorRequest(context.Background(), turnReq(), enrichedFor(biz), "assistant")
 	require.NotContains(t, legacy, "selected_platforms")
 
 	scopedReq := turnReq()
 	scopedReq.PlatformScopeSet = true
 	scopedReq.SelectedPlatforms = []string{"telegram"}
-	scoped := turn.buildOrchestratorRequest(context.Background(), scopedReq, enrichedFor(biz))
+	scoped := turn.buildOrchestratorRequest(context.Background(), scopedReq, enrichedFor(biz), "assistant")
 	require.Equal(t, []string{"telegram"}, scoped["selected_platforms"])
 }

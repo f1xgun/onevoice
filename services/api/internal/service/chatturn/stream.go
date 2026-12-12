@@ -156,7 +156,7 @@ func (t *Turn) dispatchEvent(taskOpsCtx context.Context, businessID string, stat
 // making per-business tiering correct once Track-B creates subscriptions. A nil
 // PlanResolver (struct-literal test path) forwards the byte-identical legacy
 // empty tier.
-func (t *Turn) buildOrchestratorRequest(ctx context.Context, req TurnRequest, enriched *enrichmentResult) map[string]interface{} {
+func (t *Turn) buildOrchestratorRequest(ctx context.Context, req TurnRequest, enriched *enrichmentResult, assistantID string) map[string]interface{} {
 	business := enriched.business
 	tier := ""
 	if t.deps.PlanResolver != nil {
@@ -182,7 +182,7 @@ func (t *Turn) buildOrchestratorRequest(ctx context.Context, req TurnRequest, en
 		"project_whitelist_mode":     enriched.project.whitelistMode,
 		"project_allowed_tools":      enriched.project.allowedTools,
 		"user_id":                    req.UserID.String(),
-		"message_id":                 enriched.userMessage.ID,
+		"message_id":                 assistantID,
 		"tier":                       tier,
 		"business_approvals":         enriched.businessApprovals,
 		"project_approval_overrides": enriched.projectOverrides,

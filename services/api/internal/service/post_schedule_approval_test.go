@@ -2,6 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -9,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/pkg/orchestratorclient"
 	"github.com/f1xgun/onevoice/pkg/tools"
+	"github.com/f1xgun/onevoice/services/api/internal/service/chatturn"
 )
 
 type scheduleApprovalRepo struct {
@@ -131,4 +137,93 @@ func TestApprovedExplicitNowEditAndElapsedReplay(t *testing.T) {
 	require.ErrorIs(t, err, domain.ErrPostConflict)
 	require.Zero(t, posts.creates)
 	require.Zero(t, requester.calls)
+}
+
+type scheduleMessages struct {
+	domain.MessageRepository
+	assistant *domain.Message
+}
+
+func (m *scheduleMessages) Create(_ context.Context, msg *domain.Message) error {
+	if msg.Role == domain.MessageRoleAssistant {
+		m.assistant = msg
+	}
+	return nil
+}
+func (m *scheduleMessages) Update(ctx context.Context, msg *domain.Message) error {
+	return m.Create(ctx, msg)
+}
+func (m *scheduleMessages) ListByConversationID(context.Context, string, int, int) ([]domain.Message, error) {
+	return nil, nil
+}
+func (m *scheduleMessages) FindByConversationActive(context.Context, string) (*domain.Message, error) {
+	return m.assistant, nil
+}
+func (r scheduleConversationRepo) BumpLastMessageAt(context.Context, string, time.Time) error {
+	return nil
+}
+func (r scheduleApprovalRepo) AtomicTransitionResolvingToResuming(context.Context, string) (*domain.PendingToolCallBatch, error) {
+	if r.batch.Status != "resolving" {
+		return nil, domain.ErrBatchNotResolving
+	}
+	r.batch.Status = "resuming"
+	return r.batch, nil
+}
+
+type scheduleChatIntegrations struct{ chatturn.IntegrationLister }
+
+func (scheduleChatIntegrations) ListByBusinessID(context.Context, uuid.UUID) ([]domain.Integration, error) {
+	return nil, nil
+}
+
+func TestApprovedScheduleAcrossChatPauseAndResume(t *testing.T) {
+	ctx := context.Background()
+	biz, user := uuid.New(), uuid.New()
+	conv := scheduleConversationRepo{conversation: &domain.Conversation{ID: "conv", BusinessID: biz.String(), UserID: user.String()}}
+	args := map[string]any{"channel_id": "-100123", "text": "draft", "scheduled_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+	batch := &domain.PendingToolCallBatch{ID: uuid.NewString(), BusinessID: biz.String(), UserID: user.String(), ConversationID: "conv", Status: "pending", Calls: []domain.PendingCall{{CallID: "call", ToolName: tools.TelegramSendChannelPost, Arguments: args}}}
+	pending := scheduleApprovalRepo{batch: batch}
+	posts := &approvedSchedulePostRepo{}
+	messages := &scheduleMessages{}
+	scheduler := WithPostApproval(WithPostScheduling(WithPostDispatcher(NewPostService(posts, nil), &mutationRequester{}), scheduleIntegrations{business: biz}), pending, conv)
+	// The orchestrator snapshots the request message_id and schedules during resume.
+	orch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.URL.Query().Get("batch_id") == "" {
+			var req struct {
+				MessageID string `json:"message_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			batch.MessageID = req.MessageID
+			raw, _ := json.Marshal(args)
+			_, _ = fmt.Fprintf(w, `data: {"type":"tool_approval_required","batch_id":%q,"calls":[{"call_id":"call","tool_name":%q,"args":%s}]}`+"\n\n", batch.ID, tools.TelegramSendChannelPost, raw)
+			return
+		}
+		result, err := scheduler.ScheduleApproved(r.Context(), ApprovedPostSchedule{BusinessID: biz.String(), ConversationID: "conv", ApprovalID: batch.ID + "-call", Tool: tools.TelegramSendChannelPost, Args: args})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `data: {"type":"tool_call","tool_call_id":"call","tool_name":%q}`+"\n\n", tools.TelegramSendChannelPost)
+		_, _ = fmt.Fprintf(w, `data: {"type":"tool_result","tool_call_id":"call","result":{"api_owned_schedule":true,"post_record_id":%q,"external_id":"-100123"}}`+"\n\ndata: {\"type\":\"done\"}\n\n", result.Post.ID)
+	}))
+	defer orch.Close()
+	turn := chatturn.New(chatturn.Deps{Business: &healthyBusinessService{}, Integrations: scheduleChatIntegrations{}, Projects: &ProjectService{}, Conversations: conv, Messages: messages, Pending: pending, Posts: posts, Orch: orchestratorclient.New(orch.URL, orch.Client())})
+	outcome, err := turn.Run(ctx, httptest.NewRecorder(), chatturn.TurnRequest{ConversationID: "conv", UserID: user, BusinessID: biz, Message: "schedule"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, chatturn.OutcomePauseHITL, outcome)
+	activeID := messages.assistant.ID
+	require.NotEmpty(t, activeID)
+	batch.Calls[0].Verdict = actionApprove
+	batch.Status = "resolving"
+	outcome, err = turn.ResumeApproved(ctx, httptest.NewRecorder(), "conv", batch.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, chatturn.OutcomeRejoinedResume, outcome)
+	require.Len(t, messages.assistant.ToolResults, 1)
+	require.Equal(t, 1, posts.creates)
+	require.Equal(t, "scheduled", posts.post.Status)
+	require.Equal(t, activeID, posts.post.BroadcastGroupID)
 }

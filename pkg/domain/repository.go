@@ -548,6 +548,7 @@ type ReviewDelegationWeek struct {
 
 // PostRepository persists platform posts.
 type PostRepository interface {
+	RecoverStaleProcessing(ctx context.Context, cutoff time.Time) (int64, error)
 	ClaimDue(ctx context.Context, now time.Time) (*Post, error)
 	UpdateScheduled(ctx context.Context, businessID, id string, at *time.Time, content *string, status string) (bool, error)
 	ReconcileMutation(ctx context.Context, businessID, platform, externalID, postID, status string, content *string) error
@@ -560,6 +561,7 @@ type PostRepository interface {
 
 // AgentTaskRepository persists agent task state.
 type AgentTaskRepository interface {
+	ClaimForRetry(ctx context.Context, businessID, taskID string) error
 	Create(ctx context.Context, task *AgentTask) error
 	Update(ctx context.Context, task *AgentTask) error
 	GetByID(ctx context.Context, businessID, taskID string) (*AgentTask, error)
@@ -593,6 +595,7 @@ type PendingToolCallBatch struct {
 	IterationIdx      int           `bson:"iteration_idx"`
 	CreatedAt         time.Time     `bson:"created_at"`
 	UpdatedAt         time.Time     `bson:"updated_at"`
+	ResolvedAt        time.Time     `bson:"resolved_at,omitempty"`
 	// omitempty keeps a zero ExpiresAt out of the marshaled doc so preparing
 	// rows carry no expires_at and stay invisible to the TTL sweep until the
 	// promotion UpdateOne sets it explicitly via $set.
@@ -629,17 +632,13 @@ type PendingToolCallRepository interface {
 	Persist(ctx context.Context, b *PendingToolCallBatch) error
 	GetByBatchID(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
 	ListPendingByConversation(ctx context.Context, conversationID string) ([]*PendingToolCallBatch, error)
-	// AtomicTransitionToResolving uses findOneAndUpdate{_id, status:"pending"} for exactly-one-wins.
-	AtomicTransitionToResolving(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
+	// AtomicResolve records all verdicts and claims a pending batch in one write.
+	AtomicResolve(ctx context.Context, batchID string, calls []PendingCall) (*PendingToolCallBatch, error)
 	// AtomicTransitionResolvingToResuming uses findOneAndUpdate{_id, status:"resolving"}
 	// to serialize the post-approval resume continuation: at most one /resume
 	// claims the batch and runs the billed LLM step. Concurrent callers see
 	// ErrBatchNotResolving. Returns ErrBatchNotFound when the _id is missing.
 	AtomicTransitionResolvingToResuming(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
-	// ResetResolvingToPending compensates a RecordDecisions failure that lands
-	// after a successful transition: it flips status resolving→pending only while
-	// no verdicts were recorded, so a retried resolve can win the transition again.
-	ResetResolvingToPending(ctx context.Context, batchID string) error
 	// AtomicTransitionResumingToResolving compensates a resume that claimed the
 	// batch (resolving→resuming) but failed to open the orchestrator stream, so
 	// the approved tool never dispatched: it flips status resuming→resolving so a
@@ -647,15 +646,11 @@ type PendingToolCallRepository interface {
 	// approved tool. It is a no-op once the resume progressed past "resuming".
 	// Returns ErrBatchNotFound when the _id is missing.
 	AtomicTransitionResumingToResolving(ctx context.Context, batchID string) error
-	RecordDecisions(ctx context.Context, batchID string, calls []PendingCall) error
 	MarkDispatched(ctx context.Context, batchID, callID string) error
 	MarkResolved(ctx context.Context, batchID string) error
 	MarkExpired(ctx context.Context, batchID string) error
 	ReconcileOrphanPreparing(ctx context.Context, olderThan time.Duration) (int64, error)
-	// ReconcileOrphanResolving heals batches stranded in status="resolving" with
-	// no recorded verdicts after a crash between a RecordDecisions failure and
-	// the compensating reset. olderThan gates it off a legitimately in-flight
-	// resolve, which holds "resolving" only momentarily.
+	// ReconcileOrphanResolving repairs legacy verdict-less claims and interrupted resumes.
 	ReconcileOrphanResolving(ctx context.Context, olderThan time.Duration) (int64, error)
 	// DeleteByConversationIDs hard-deletes every batch whose conversation_id is in
 	// ids and returns the number removed. Used by the project/conversation

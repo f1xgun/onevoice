@@ -33,7 +33,7 @@ func TestAttachmentsPersistSeparatelyAndRemainInFollowUpContext(t *testing.T) {
 	require.Len(t, messages.created, 1)
 	require.Equal(t, req.Message, messages.created[0].Content)
 	require.Equal(t, req.Attachments, messages.created[0].Attachments)
-	body := turn.buildOrchestratorRequest(context.Background(), req, enriched)
+	body := turn.buildOrchestratorRequest(context.Background(), req, enriched, "assistant")
 	require.Contains(t, body["message"], "https://onevoice.example/media/")
 	require.NotContains(t, body["message"], attachment.Name)
 	messages.history = append(messages.history, messages.created...)

@@ -54,17 +54,9 @@ func (t *Turn) enrich(ctx context.Context, req TurnRequest) (*enrichmentResult, 
 		return nil, err
 	}
 
-	integrations, err := t.deps.Integrations.ListByBusinessID(ctx, business.ID)
+	active, err := ActivePlatforms(ctx, t.deps.Integrations, business.ID)
 	if err != nil {
-		return nil, fmt.Errorf("chatturn: list integrations: %w", err)
-	}
-	active := make([]string, 0)
-	seen := make(map[string]bool)
-	for _, integ := range integrations {
-		if integ.Status == domain.IntegrationStatusActive && !seen[integ.Platform] {
-			active = append(active, integ.Platform)
-			seen[integ.Platform] = true
-		}
+		return nil, err
 	}
 	if req.PlatformScopeSet {
 		active = tools.IntersectSelectedPlatforms(active, req.SelectedPlatforms)
@@ -169,4 +161,23 @@ func (t *Turn) loadHistory(ctx context.Context, conversationID string) []map[str
 		}
 	}
 	return history
+}
+
+// ActivePlatforms lists the distinct active integrations for chat and resume.
+func ActivePlatforms(ctx context.Context, reader interface {
+	ListByBusinessID(context.Context, uuid.UUID) ([]domain.Integration, error)
+}, businessID uuid.UUID) ([]string, error) {
+	integrations, err := reader.ListByBusinessID(ctx, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("chatturn: list integrations: %w", err)
+	}
+	active := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, integ := range integrations {
+		if integ.Status == domain.IntegrationStatusActive && !seen[integ.Platform] {
+			active = append(active, integ.Platform)
+			seen[integ.Platform] = true
+		}
+	}
+	return active, nil
 }

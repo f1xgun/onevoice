@@ -6,13 +6,16 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/crypto"
+	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/services/api/internal/config"
+	"github.com/f1xgun/onevoice/services/api/internal/service/chatturn"
 )
 
 // TestDatabases_PgxpoolFailsLoud_OnBadDSN exercises the ParseConfig branch of
@@ -152,4 +155,39 @@ func TestResolveKMSVersionMap_DerivedMapUnblocksEncrypt(t *testing.T) {
 	require.NoError(t, encErr)
 	require.Equal(t, defaultKMSKeyVersion, keyVersion)
 	require.NotEmpty(t, fingerprint)
+}
+
+type orphanProbe struct {
+	domain.PendingToolCallRepository
+	windows chan time.Duration
+}
+
+func (*orphanProbe) ReconcileOrphanPreparing(context.Context, time.Duration) (int64, error) {
+	return 0, nil
+}
+
+func (r *orphanProbe) ReconcileOrphanResolving(_ context.Context, window time.Duration) (int64, error) {
+	r.windows <- window
+	return 0, nil
+}
+
+func TestOrphanRecoveryProtectsLiveResumesAndStopsOnShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		repo := &orphanProbe{windows: make(chan time.Duration)}
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			RunOrphanReconcile(ctx, repo)
+		}()
+		startup := <-repo.windows
+		require.Zero(t, time.Since(start))
+		require.Greater(t, startup, chatturn.StreamBudget)
+		require.Equal(t, startup, <-repo.windows)
+		require.Equal(t, 2*time.Minute, time.Since(start))
+		cancel()
+		<-done
+	})
 }

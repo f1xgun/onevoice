@@ -484,6 +484,7 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		return nil, fmt.Errorf("wire: init object storage: %w", err)
 	}
 	s.ObjectStorage = objectStorage
+	s.Post = service.WithPostAttachmentStorage(s.Post, s.ObjectStorage)
 	log.Info("connected to object storage", "endpoint", cfg.S3Endpoint, "bucket", cfg.S3Bucket)
 
 	reviewDrafter := service.NewReviewDrafter(
