@@ -216,8 +216,13 @@ func (s *ReviewSyncer) syncOne(ctx context.Context, businessID uuid.UUID, platfo
 		return fmt.Errorf("no review tool registered for platform %q", platform)
 	}
 
+	limit := reviewSyncBatchSize
+	if platform == a2a.AgentTelegram {
+		// Re-read the full retained window, including any previous failed Mongo batch.
+		limit = domain.TelegramReviewLimitMax
+	}
 	resp, err := dispatchTool(ctx, s.nc, platform, toolName,
-		map[string]interface{}{"limit": float64(reviewSyncBatchSize)}, businessID.String(), reviewSyncDispatchTimeout)
+		map[string]interface{}{"limit": float64(limit)}, businessID.String(), reviewSyncDispatchTimeout)
 	if err != nil {
 		return err
 	}

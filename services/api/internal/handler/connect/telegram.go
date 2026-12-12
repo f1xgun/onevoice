@@ -35,6 +35,8 @@ import (
 // "channel" | "supergroup" | "group" | "private" and disambiguates the
 // post-rights semantics (can_post_messages is meaningful for channels only).
 type telegramChatInfo struct {
+	ID           int64
+	Username     string
 	Title        string
 	Type         string
 	LinkedChatID int64
@@ -47,6 +49,8 @@ type telegramChatInfo struct {
 type telegramGetChatResponse struct {
 	OK     bool `json:"ok"`
 	Result struct {
+		ID           int64  `json:"id"`
+		Username     string `json:"username"`
 		Title        string `json:"title"`
 		Type         string `json:"type"`
 		LinkedChatID int64  `json:"linked_chat_id"`
@@ -238,6 +242,8 @@ func (h *ConnectHandler) telegramGetChat(ctx context.Context, botToken, chatID s
 	}
 
 	return telegramChatInfo{
+		ID:           chatResp.Result.ID,
+		Username:     telegramUsername(chatResp.Result.Username),
 		Title:        chatResp.Result.Title,
 		Type:         chatResp.Result.Type,
 		LinkedChatID: chatResp.Result.LinkedChatID,
@@ -284,6 +290,10 @@ func writeTelegramAPIError(w http.ResponseWriter, r *http.Request, err error, fa
 	}
 }
 
+func telegramUsername(value string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(value), "@"))
+}
+
 // ConnectTelegram stores a Telegram channel integration using the system bot token (PermIntegrationsConnect required).
 func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request) {
 	bc, ok := authz.BusinessContextFromCtx(r.Context())
@@ -304,6 +314,7 @@ func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	req.ChannelId = strings.TrimSpace(req.ChannelId)
 	if req.ChannelId == "" {
 		writeJSONError(w, http.StatusBadRequest, "channel_id is required")
 		return
@@ -324,7 +335,22 @@ func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	health := h.EvaluateTelegramHealth(r.Context(), h.cfg.TelegramBotToken, req.ChannelId)
+	if channelInfo.Type == "private" {
+		writeTelegramConnectError(w, r, http.StatusBadRequest, "api_rejected", "connect.telegram.channel_unavailable")
+		return
+	}
+	externalID := req.ChannelId
+	username := channelInfo.Username
+	if strings.HasPrefix(externalID, "@") {
+		externalID = strings.ToLower(externalID)
+		if username == "" {
+			username = telegramUsername(externalID)
+		}
+	}
+	if channelInfo.ID != 0 {
+		externalID = strconv.FormatInt(channelInfo.ID, 10)
+	}
+	health := h.EvaluateTelegramHealth(r.Context(), h.cfg.TelegramBotToken, externalID)
 	switch {
 	case health.Status == connhealth.StatusBroken && health.ReasonCode == connhealth.ReasonTelegramNotAdmin:
 		writeTelegramConnectError(w, r, http.StatusConflict, "not_admin", "connect.telegram.not_admin")
@@ -339,6 +365,9 @@ func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request)
 	metadata := map[string]interface{}{
 		"channel_title":       channelInfo.Title,
 		"linked_group_status": linkedStatus,
+	}
+	if username != "" {
+		metadata["channel_username"] = username
 	}
 	if channelInfo.LinkedChatID != 0 {
 		metadata["linked_chat_id"] = channelInfo.LinkedChatID
@@ -361,7 +390,7 @@ func (h *ConnectHandler) ConnectTelegram(w http.ResponseWriter, r *http.Request)
 		BusinessID:   bc.BusinessID,
 		ActorID:      bc.UserID,
 		Platform:     a2a.AgentTelegram,
-		ExternalID:   req.ChannelId,
+		ExternalID:   externalID,
 		AccessToken:  h.cfg.TelegramBotToken,
 		Metadata:     metadata,
 		ActorIP:      middleware.ClientIP(r),
@@ -457,6 +486,7 @@ func (h *ConnectHandler) RefreshTelegramLinkedGroup(w http.ResponseWriter, r *ht
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	req.ChannelId = strings.TrimSpace(req.ChannelId)
 	if req.ChannelId == "" {
 		writeJSONError(w, http.StatusBadRequest, "channel_id is required")
 		return
@@ -469,10 +499,19 @@ func (h *ConnectHandler) RefreshTelegramLinkedGroup(w http.ResponseWriter, r *ht
 		return
 	}
 	var target *domain.Integration
+	requested := telegramUsername(req.ChannelId)
 	for i := range integrations {
-		if integrations[i].ExternalID == req.ChannelId {
-			target = &integrations[i]
+		integ := &integrations[i]
+		if integ.ExternalID == req.ChannelId {
+			target = integ
 			break
+		}
+		username, _ := integ.Metadata["channel_username"].(string)
+		if username == "" && strings.HasPrefix(integ.ExternalID, "@") {
+			username = integ.ExternalID
+		}
+		if requested != "" && telegramUsername(username) == requested {
+			target = integ
 		}
 	}
 	if target == nil {
@@ -480,7 +519,7 @@ func (h *ConnectHandler) RefreshTelegramLinkedGroup(w http.ResponseWriter, r *ht
 		return
 	}
 
-	channelInfo, err := h.telegramGetChat(r.Context(), h.cfg.TelegramBotToken, req.ChannelId)
+	channelInfo, err := h.telegramGetChat(r.Context(), h.cfg.TelegramBotToken, target.ExternalID)
 	if err != nil {
 		var apiErr *telegramAPIError
 		if errors.As(err, &apiErr) {
@@ -495,6 +534,21 @@ func (h *ConnectHandler) RefreshTelegramLinkedGroup(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if channelInfo.Type == "private" {
+		writeTelegramConnectError(w, r, http.StatusBadRequest, "api_rejected", "connect.telegram.channel_unavailable")
+		return
+	}
+	if canonical := strconv.FormatInt(channelInfo.ID, 10); channelInfo.ID != 0 && canonical != target.ExternalID {
+		if err := h.integrationService.UpdateExternalID(r.Context(), target.ID, canonical); err != nil {
+			if errors.Is(err, domain.ErrIntegrationClaimedByOtherTenant) || errors.Is(err, domain.ErrIntegrationExists) {
+				writeJSONErrorKey(w, r, http.StatusConflict, "connect.telegram.already_connected")
+				return
+			}
+			slog.Error("failed to update Telegram channel ID", "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to persist refresh")
+			return
+		}
+	}
 	linkedStatus := h.probeTelegramLinkedGroup(r.Context(), h.cfg.TelegramBotToken, channelInfo.LinkedChatID)
 
 	metadata := map[string]interface{}{}
@@ -502,6 +556,11 @@ func (h *ConnectHandler) RefreshTelegramLinkedGroup(w http.ResponseWriter, r *ht
 		metadata[k] = v
 	}
 	metadata["channel_title"] = channelInfo.Title
+	if channelInfo.Username != "" {
+		metadata["channel_username"] = channelInfo.Username
+	} else if strings.HasPrefix(target.ExternalID, "@") {
+		metadata["channel_username"] = telegramUsername(target.ExternalID)
+	}
 	metadata["linked_group_status"] = linkedStatus
 	if channelInfo.LinkedChatID != 0 {
 		metadata["linked_chat_id"] = channelInfo.LinkedChatID

@@ -2547,3 +2547,29 @@ func TestGetDecryptedToken_RejectsInactiveExactMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestTelegramCanonicalClaimGuards(t *testing.T) {
+	ctx := context.Background()
+	owner, other, id := uuid.New(), uuid.New(), uuid.New()
+	for _, held := range []string{"-100123", "@mychannel"} {
+		t.Run(held, func(t *testing.T) {
+			repo := &mockIntegrationRepository{
+				getByIDFunc: func(context.Context, uuid.UUID) (*domain.Integration, error) {
+					return &domain.Integration{ID: id, BusinessID: other, Platform: a2a.AgentTelegram, ExternalID: "@MyChannel"}, nil
+				},
+				getActiveByPlatformExternalFunc: func(_ context.Context, platform, ext string) (*domain.Integration, error) {
+					if platform == a2a.AgentTelegram && ext == held {
+						return &domain.Integration{ID: uuid.New(), BusinessID: owner, ExternalID: held}, nil
+					}
+					return nil, domain.ErrIntegrationNotFound
+				},
+				updateExternalIDFunc: func(context.Context, uuid.UUID, string) error { t.Fatal("conflicting refresh"); return nil },
+				createFunc:           func(context.Context, *domain.Integration) error { t.Fatal("conflicting claim"); return nil },
+			}
+			svc := NewIntegrationService(repo, testEnvelope(t, testEncryptor(t)), nil, nil, audit.Nop())
+			_, err := svc.Connect(ctx, ConnectParams{BusinessID: other, Platform: a2a.AgentTelegram, ExternalID: "-100123", Metadata: map[string]any{"channel_username": "mychannel"}})
+			require.ErrorIs(t, err, domain.ErrIntegrationClaimedByOtherTenant)
+			require.ErrorIs(t, svc.UpdateExternalID(ctx, id, "-100123"), domain.ErrIntegrationClaimedByOtherTenant)
+		})
+	}
+}

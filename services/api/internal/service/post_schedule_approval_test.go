@@ -51,8 +51,8 @@ func (r *approvedSchedulePostRepo) Create(ctx context.Context, p *domain.Post) e
 }
 func TestApprovedScheduleProofAndReplay(t *testing.T) {
 	business, user, batchID := uuid.New(), uuid.New(), uuid.NewString()
-	args := map[string]interface{}{"channel_id": "@own", "text": "draft", "scheduled_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
-	batch := &domain.PendingToolCallBatch{ID: batchID, BusinessID: business.String(), UserID: user.String(), ConversationID: "conversation", MessageID: "message", Status: "resuming", Calls: []domain.PendingCall{{CallID: "call", ToolName: tools.TelegramSendChannelPost, Verdict: actionEdit, Arguments: map[string]interface{}{"channel_id": "@own", "text": "old"}, EditedArgs: map[string]interface{}{"text": "draft", "scheduled_at": args["scheduled_at"]}}}}
+	args := map[string]interface{}{"channel_id": "-100123", "text": "draft", "scheduled_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+	batch := &domain.PendingToolCallBatch{ID: batchID, BusinessID: business.String(), UserID: user.String(), ConversationID: "conversation", MessageID: "message", Status: "resuming", Calls: []domain.PendingCall{{CallID: "call", ToolName: tools.TelegramSendChannelPost, Verdict: actionEdit, Arguments: map[string]interface{}{"channel_id": "-100123", "text": "old"}, EditedArgs: map[string]interface{}{"text": "draft", "scheduled_at": args["scheduled_at"]}}}}
 	posts := &approvedSchedulePostRepo{}
 	requester := &mutationRequester{}
 	svc := WithPostScheduling(WithPostDispatcher(NewPostService(posts, nil), requester), scheduleIntegrations{business: business})
@@ -61,6 +61,7 @@ func TestApprovedScheduleProofAndReplay(t *testing.T) {
 	first, err := svc.ScheduleApproved(context.Background(), request)
 	require.NoError(t, err)
 	require.Equal(t, "message", first.Post.BroadcastGroupID)
+	require.Equal(t, "-100123", first.Post.PlatformResults["telegram"].ExternalID)
 	replay, err := svc.ScheduleApproved(context.Background(), request)
 	require.NoError(t, err)
 	require.Equal(t, first.Post.ID, replay.Post.ID)

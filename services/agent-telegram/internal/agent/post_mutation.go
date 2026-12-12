@@ -25,12 +25,12 @@ func (h *Handler) mutateChannelPost(ctx context.Context, req a2a.ToolRequest) (*
 	if req.Tool == tools.TelegramEditChannelPost && (!textOK || (!caption && strings.TrimSpace(text) == "")) {
 		return nil, a2a.NewNonRetryableError(fmt.Errorf("telegram: text is required (may be empty for a media caption)"))
 	}
-	sender, resolved, err := h.getSender(ctx, req, target)
+	sender, info, err := h.getSender(ctx, req, target)
 	if err != nil {
 		return nil, err
 	}
 	// Never fall back for mutations: the same message ID may exist in another channel.
-	if target != resolved {
+	if target != info.ExternalID {
 		return nil, a2a.NewNonRetryableError(fmt.Errorf("telegram: channel_id does not match the connected channel"))
 	}
 	sent := telegram.SentMessage{MessageID: id}
@@ -50,7 +50,7 @@ func (h *Handler) mutateChannelPost(ctx context.Context, req a2a.ToolRequest) (*
 		}
 		return nil, fmt.Errorf("telegram: mutate post: %w", classified)
 	}
-	result := sentPostResult(sent, target)
+	result := sentPostResult(sent, target, info.Metadata)
 	result["status"] = status
 	return a2a.OK(req, result), nil
 }

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	natslib "github.com/nats-io/nats.go"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/agentbase"
+	"github.com/f1xgun/onevoice/pkg/hitldedupe"
 	"github.com/f1xgun/onevoice/pkg/tokenclient"
 	agentpkg "github.com/f1xgun/onevoice/services/agent-telegram/internal/agent"
 	"github.com/f1xgun/onevoice/services/agent-telegram/internal/telegram"
@@ -34,13 +36,21 @@ func run() error {
 		return fmt.Errorf("tokenclient init: %w", err)
 	}
 	tokens := agentbase.NewTokenResolver(tc)
-	dedupe := agentbase.NewDedupeClient(agentbase.GetEnv("REDIS_URL", "redis://redis:6379"))
+	rdb := agentbase.NewRedisClient(agentbase.GetEnv("REDIS_URL", "redis://redis:6379"))
+	var dedupe *hitldedupe.DedupeClient
+	if rdb != nil {
+		defer func() { _ = rdb.Close() }()
+		dedupe = hitldedupe.New(rdb)
+	} else {
+		slog.Warn("telegram agent: using volatile comment inbox, HITL dedupe disabled")
+	}
+	inbox := telegram.NewCommentInbox(rdb)
 	dispatcher := agentbase.NewDispatcher(dedupe, agentbase.FuncClassifier(agentpkg.ClassifyTelegramError))
 
 	approvalSecret := os.Getenv("TELEGRAM_APPROVAL_HMAC_SECRET")
 	handler := agentpkg.NewHandler(tokens, func(botToken string) (agentpkg.Sender, error) {
 		return telegram.New(botToken)
-	}, dispatcher, agentpkg.WithApprovalHMACSecret(approvalSecret))
+	}, dispatcher, agentpkg.WithApprovalHMACSecret(approvalSecret), agentpkg.WithCommentInbox(inbox))
 
 	return agentbase.Run(agentbase.RunConfig{
 		AgentID:    a2a.AgentTelegram,
@@ -53,10 +63,8 @@ func run() error {
 			if err != nil {
 				return nil, fmt.Errorf("revoke subscriber: %w", err)
 			}
-			stopPoller := startCallbackPoller(nc)
-			stopStartPoller := startOwnerLinkPoller(nc)
+			stopPoller := startUpdatePoller(nc, inbox)
 			return func() {
-				stopStartPoller()
 				stopPoller()
 				_ = revokeSub.Close()
 			}, nil
@@ -64,23 +72,16 @@ func run() error {
 	})
 }
 
-// startCallbackPoller launches the inbound approval-callback poller in a
-// background goroutine and returns a stop func. The poller uses the single
-// OneVoice SYSTEM bot (TELEGRAM_BOT_TOKEN) — the same bot that administers every
-// tenant's channel and thus receives the callback_query for every tenant's
-// approval buttons. It acks each callback (stops the button spinner) and
-// publishes it on a2a.TelegramApprovalCallbackSubject for the api consumer to
-// validate + resolve. When TELEGRAM_BOT_TOKEN is unset the poller is disabled
-// with a warning (no inbound plane), so absence never opens an unvalidated path.
-func startCallbackPoller(nc *natslib.Conn) func() {
+// The shared system bot must have exactly one getUpdates consumer.
+func startUpdatePoller(nc *natslib.Conn, inbox telegram.CommentInbox) func() {
 	botToken := os.Getenv("TELEGRAM_BOT_TOKEN")
 	if botToken == "" {
-		slog.Warn("telegram agent: TELEGRAM_BOT_TOKEN unset — approval-callback poller disabled")
+		slog.Warn("telegram agent: TELEGRAM_BOT_TOKEN unset — update poller disabled")
 		return func() {}
 	}
 	bot, err := telegram.New(botToken)
 	if err != nil {
-		slog.Error("telegram agent: failed to init system bot for approval-callback poller — plane disabled", "error", err)
+		slog.Error("telegram agent: failed to init system bot for update poller — plane disabled", "error", err)
 		return func() {}
 	}
 
@@ -88,85 +89,40 @@ func startCallbackPoller(nc *natslib.Conn) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pollErr := bot.PollCallbacks(ctx, func(cq telegram.CallbackEvent) {
-			publishApprovalCallback(bot, nc, cq)
+		pollErr := bot.PollUpdates(ctx, inbox, func(cq telegram.CallbackEvent) error {
+			return publishApprovalCallback(bot, nc, cq)
+		}, func(ev telegram.StartEvent) error {
+			return publishOwnerLink(nc, ev)
 		})
 		if pollErr != nil && ctx.Err() == nil {
-			slog.Error("telegram agent: approval-callback poller exited", "error", pollErr)
+			slog.Error("telegram agent: update poller exited", "error", pollErr)
 		}
 	}()
-	slog.Info("telegram agent: approval-callback poller started")
+	slog.Info("telegram agent: update poller started")
 	return func() {
 		cancel()
 		<-done
 	}
 }
 
-// startOwnerLinkPoller launches the /start deep-link handshake poller in a
-// background goroutine and returns a stop func. It uses the same OneVoice SYSTEM
-// bot as the callback poller and long-polls the message plane for
-// "/start <token>" DMs, publishing each authentic (token, from.id, username) on
-// a2a.TelegramOwnerLinkSubject for the api consumer to validate + bind. When
-// TELEGRAM_BOT_TOKEN is unset the poller is disabled with a warning. Binding is
-// gated api-side: the consumer refuses to subscribe unless TELEGRAM_BOT_USERNAME
-// is set, so a publish here is inert until the handshake is configured.
-func startOwnerLinkPoller(nc *natslib.Conn) func() {
-	botToken := os.Getenv("TELEGRAM_BOT_TOKEN")
-	if botToken == "" {
-		slog.Warn("telegram agent: TELEGRAM_BOT_TOKEN unset — owner-link /start poller disabled")
-		return func() {}
-	}
-	bot, err := telegram.New(botToken)
-	if err != nil {
-		slog.Error("telegram agent: failed to init system bot for owner-link /start poller — plane disabled", "error", err)
-		return func() {}
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		pollErr := bot.PollStart(ctx, func(ev telegram.StartEvent) {
-			publishOwnerLink(nc, ev)
-		})
-		if pollErr != nil && ctx.Err() == nil {
-			slog.Error("telegram agent: owner-link /start poller exited", "error", pollErr)
-		}
-	}()
-	slog.Info("telegram agent: owner-link /start poller started")
-	return func() {
-		cancel()
-		<-done
-	}
-}
-
-// publishOwnerLink publishes a captured "/start <token>" handshake for the api
-// consumer. from.id is Telegram-guaranteed authentic; the api consumer binds it
-// only after the token validates (single-use, unexpired, business-bound). A
-// publish failure is logged, not retried — the token is single-use and the owner
-// can tap the still-valid link again within its TTL.
-func publishOwnerLink(nc *natslib.Conn, ev telegram.StartEvent) {
+func publishOwnerLink(nc *natslib.Conn, ev telegram.StartEvent) error {
 	payload, err := json.Marshal(a2a.TelegramOwnerLink{
 		Token:    ev.Token,
 		FromID:   ev.FromID,
 		Username: ev.Username,
 	})
 	if err != nil {
-		slog.Error("telegram agent: failed to marshal owner-link handshake", "error", err)
-		return
+		return err
 	}
-	if err := nc.Publish(a2a.TelegramOwnerLinkSubject, payload); err != nil {
-		slog.Warn("telegram agent: failed to publish owner-link handshake", "error", err)
-	}
+	return publishEvent(nc, a2a.TelegramOwnerLinkSubject, payload)
 }
 
 // publishApprovalCallback acks the callback (so Telegram stops the spinner) and
 // publishes it for the api consumer. The ack carries no verdict text — the
 // consumer sends the terminal toast after it validates + resolves — so a
 // non-owner tap gets a bare ack here and is silently rejected server-side,
-// leaking nothing about the batch. A publish failure is logged, not retried:
-// the owner can tap again (resolve is idempotent).
-func publishApprovalCallback(bot *telegram.Bot, nc *natslib.Conn, cq telegram.CallbackEvent) {
+// leaking nothing about the batch.
+func publishApprovalCallback(bot *telegram.Bot, nc *natslib.Conn, cq telegram.CallbackEvent) error {
 	if err := bot.AnswerCallback(cq.QueryID, "", false); err != nil {
 		slog.Warn("telegram agent: failed to ack callback_query", "error", err)
 	}
@@ -177,10 +133,16 @@ func publishApprovalCallback(bot *telegram.Bot, nc *natslib.Conn, cq telegram.Ca
 		ChatID:          cq.ChatID,
 	})
 	if err != nil {
-		slog.Error("telegram agent: failed to marshal approval callback", "error", err)
-		return
+		return err
 	}
-	if err := nc.Publish(a2a.TelegramApprovalCallbackSubject, payload); err != nil {
-		slog.Warn("telegram agent: failed to publish approval callback", "error", err)
+	return publishEvent(nc, a2a.TelegramApprovalCallbackSubject, payload)
+}
+
+// Wait for the NATS server to receive the publication before confirming Telegram.
+func publishEvent(nc *natslib.Conn, subject string, payload []byte) error {
+	if err := nc.Publish(subject, payload); err != nil {
+		return err
 	}
+	const timeout = 5 * time.Second
+	return nc.FlushTimeout(timeout)
 }

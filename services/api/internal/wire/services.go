@@ -551,7 +551,7 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 	if s.AgentTaskPublisher != nil {
 		yandexPublisher = s.AgentTaskPublisher
 	}
-	telegramSyncer := platform.NewTelegramSyncer(adapter, platformHTTPClient, "", cfg.PublicURL)
+	telegramSyncer := platform.NewTelegramSyncer(adapter, nil, "", cfg.PublicURL)
 	vkSyncer := platform.NewVKSyncer(adapter, platformHTTPClient, "")
 	perPlatform := map[string]any{
 		a2a.AgentTelegram:       telegramSyncer,

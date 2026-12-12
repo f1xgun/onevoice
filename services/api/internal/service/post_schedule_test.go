@@ -53,7 +53,7 @@ type scheduleIntegrations struct {
 }
 
 func (r scheduleIntegrations) GetByBusinessPlatformExternal(_ context.Context, business uuid.UUID, platform, external string) (*domain.Integration, error) {
-	if business != r.business || platform != "telegram" || external != "@own" {
+	if business != r.business || platform != "telegram" || (external != "@own" && external != "-100123") {
 		return nil, domain.ErrIntegrationNotFound
 	}
 	return &domain.Integration{BusinessID: business, Platform: platform, ExternalID: external, Status: "active"}, nil
@@ -65,7 +65,7 @@ func TestScheduledPostQueuesAndPublishesOnce(t *testing.T) {
 	svc := WithPostScheduling(WithPostDispatcher(NewPostService(repo, nil), requester), scheduleIntegrations{business: business})
 	ctx := authz.WithBusinessContext(context.Background(), authz.BusinessContext{BusinessID: business, Permissions: []authz.Permission{authz.PermContentCreate}})
 	future := time.Now().Add(time.Hour)
-	post, err := svc.Schedule(ctx, business, "@own", "caption", []string{"https://example.org/photo.png"}, future)
+	post, err := svc.Schedule(ctx, business, "-100123", "caption", []string{"https://example.org/photo.png"}, future)
 	require.NoError(t, err)
 	require.Equal(t, "scheduled", post.Status)
 	require.Zero(t, requester.calls)
@@ -74,7 +74,7 @@ func TestScheduledPostQueuesAndPublishesOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 	require.Equal(t, 1, requester.calls)
-	require.Equal(t, "@own", requester.req.Args["channel_id"])
+	require.Equal(t, "-100123", requester.req.Args["channel_id"])
 	require.Equal(t, true, requester.req.Args["strict_target"])
 	require.Equal(t, "https://example.org/photo.png", requester.req.Args["photo_url"])
 	require.Equal(t, "published", repo.completed.Status)

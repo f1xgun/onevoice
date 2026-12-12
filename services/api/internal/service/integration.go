@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -361,6 +362,9 @@ func (s *integrationService) UpdateMetadata(ctx context.Context, integrationID u
 		return fmt.Errorf("update integration: %w", err)
 	}
 
+	if integ.Platform == a2a.AgentTelegram {
+		s.invalidateTokens(ctx, integ)
+	}
 	audit.LogIntegrationMetadataUpdated(ctx, s.audit, integ.BusinessID, integrationID, integ.Platform, sortedKeys(metadata))
 	return nil
 }
@@ -400,6 +404,20 @@ func (s *integrationService) UpdateExternalID(ctx context.Context, integrationID
 		return fmt.Errorf("get integration: %w", err)
 	}
 
+	if integ.Platform == a2a.AgentTelegram {
+		claimant, err := s.checkClaim(ctx, integ.BusinessID, integ.Platform, externalID)
+		if err != nil {
+			return err
+		}
+		if claimant != nil && claimant.ID != integrationID {
+			return domain.ErrIntegrationExists
+		}
+		if strings.HasPrefix(integ.ExternalID, "@") {
+			if _, err := s.checkClaim(ctx, integ.BusinessID, integ.Platform, strings.ToLower(integ.ExternalID)); err != nil {
+				return err
+			}
+		}
+	}
 	if err := s.repo.UpdateExternalID(ctx, integrationID, externalID); err != nil {
 		if errors.Is(err, domain.ErrIntegrationNotFound) {
 			return err
@@ -407,6 +425,9 @@ func (s *integrationService) UpdateExternalID(ctx context.Context, integrationID
 		return fmt.Errorf("update integration: %w", err)
 	}
 
+	if integ.Platform == a2a.AgentTelegram {
+		s.invalidateTokens(ctx, integ)
+	}
 	audit.LogIntegrationExternalIDUpdated(ctx, s.audit, integ.BusinessID, integrationID, integ.Platform, integ.ExternalID, externalID)
 	return nil
 }
@@ -442,6 +463,11 @@ func (s *integrationService) Delete(ctx context.Context, integrationID, actorID 
 
 	audit.LogIntegrationDeleted(ctx, s.audit, integ.BusinessID, actorID, integrationID, integ.Platform, integ.ExternalID)
 
+	s.invalidateTokens(ctx, integ)
+	return nil
+}
+
+func (s *integrationService) invalidateTokens(ctx context.Context, integ *domain.Integration) {
 	if s.nats != nil {
 		subject := fmt.Sprintf("integrations.revoked.%s.%s", integ.Platform, integ.BusinessID.String())
 		if err := s.nats.Publish(subject, []byte("{}")); err != nil {
@@ -450,8 +476,21 @@ func (s *integrationService) Delete(ctx context.Context, integrationID, actorID 
 			metrics.IncIntegrationsRevokePublishFailed()
 		}
 	}
+}
 
-	return nil
+// checkClaim returns an existing active row only when owned by this business.
+func (s *integrationService) checkClaim(ctx context.Context, businessID uuid.UUID, platform, externalID string) (*domain.Integration, error) {
+	claimant, err := s.repo.GetActiveByPlatformExternal(ctx, platform, externalID)
+	switch {
+	case errors.Is(err, domain.ErrIntegrationNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("lookup cross-tenant integration: %w", err)
+	case claimant.BusinessID != businessID:
+		return nil, domain.ErrIntegrationClaimedByOtherTenant
+	default:
+		return claimant, nil
+	}
 }
 
 // Connect creates a new platform integration, encrypting tokens via envelope
@@ -479,26 +518,30 @@ func (s *integrationService) Connect(ctx context.Context, params ConnectParams) 
 	}
 
 	if params.ExternalID != "" {
-		claimant, claimErr := s.repo.GetActiveByPlatformExternal(ctx, params.Platform, params.ExternalID)
-		switch {
-		case claimErr == nil:
-			if claimant.BusinessID != params.BusinessID {
-				return nil, domain.ErrIntegrationClaimedByOtherTenant
+		if _, err := s.checkClaim(ctx, params.BusinessID, params.Platform, params.ExternalID); err != nil {
+			return nil, err
+		}
+		// A pre-canonical connection may still own the channel under @Username.
+		var legacy *domain.Integration
+		if username, _ := params.Metadata["channel_username"].(string); params.Platform == a2a.AgentTelegram && username != "" && !strings.HasPrefix(params.ExternalID, "@") {
+			var err error
+			legacy, err = s.checkClaim(ctx, params.BusinessID, params.Platform, "@"+username)
+			if err != nil {
+				return nil, err
 			}
-		case errors.Is(claimErr, domain.ErrIntegrationNotFound):
-		default:
-			return nil, fmt.Errorf("lookup cross-tenant integration: %w", claimErr)
 		}
 
 		existing, lookupErr := s.repo.GetByBusinessPlatformExternal(ctx, params.BusinessID, params.Platform, params.ExternalID)
-		switch {
-		case lookupErr == nil:
-			if delErr := s.repo.SoftDelete(ctx, existing.ID); delErr != nil && !errors.Is(delErr, domain.ErrIntegrationNotFound) {
+		if lookupErr != nil && !errors.Is(lookupErr, domain.ErrIntegrationNotFound) {
+			return nil, fmt.Errorf("lookup existing integration: %w", lookupErr)
+		}
+		for _, row := range []*domain.Integration{existing, legacy} {
+			if row == nil {
+				continue
+			}
+			if delErr := s.repo.SoftDelete(ctx, row.ID); delErr != nil && !errors.Is(delErr, domain.ErrIntegrationNotFound) {
 				return nil, fmt.Errorf("retire existing integration: %w", delErr)
 			}
-		case errors.Is(lookupErr, domain.ErrIntegrationNotFound):
-		default:
-			return nil, fmt.Errorf("lookup existing integration: %w", lookupErr)
 		}
 	}
 
@@ -552,6 +595,9 @@ func (s *integrationService) Connect(ctx context.Context, params ConnectParams) 
 		return nil, err
 	}
 
+	if integration.Platform == a2a.AgentTelegram {
+		s.invalidateTokens(ctx, integration)
+	}
 	audit.LogIntegrationConnected(ctx, s.audit, params.BusinessID, params.ActorID, integration.ID, params.Platform, params.ExternalID, params.ActorIP, params.UserAgent, params.ParsedFormat)
 	if s.valueTelemetry != nil {
 		s.valueTelemetry.RecordValue(ctx, valuetelemetry.Event{Action: valuetelemetry.IntegrationConnected, SourceID: integration.ID.String(), UserID: params.ActorID, BusinessID: params.BusinessID, Platform: params.Platform, Kind: "integration"})

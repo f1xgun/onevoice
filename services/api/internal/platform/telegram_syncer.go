@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,8 @@ const defaultTelegramAPIBase = "https://api.telegram.org"
 
 // defaultHTTPClientTimeout matches the prior Syncer default.
 const defaultHTTPClientTimeout = 10 * time.Second
+
+const maxTelegramPhotoBytes = 10 << 20
 
 // TelegramSyncer pushes business updates to Telegram channels via the Bot API.
 // Implements TitleSyncer + DescriptionSyncer + PhotoSyncer; Telegram has no
@@ -56,8 +59,12 @@ func NewTelegramSyncer(integrations integrationProvider, httpClient *http.Client
 		// VMs have no IPv6 route, so a dual-stack dial can hang on the dead v6
 		// address until timeout.
 		httpClient = &http.Client{
-			Timeout:   defaultHTTPClientTimeout,
-			Transport: &http.Transport{DialContext: netdial.TCP4DialContext},
+			Timeout: defaultHTTPClientTimeout,
+			Transport: &http.Transport{
+				DialContext:           netdial.TCP4DialContext,
+				ResponseHeaderTimeout: defaultHTTPClientTimeout,
+				IdleConnTimeout:       defaultHTTPClientTimeout,
+			},
 		}
 	}
 	if telegramBase == "" {
@@ -196,6 +203,28 @@ func (t *TelegramSyncer) syncTelegramPhoto(ctx context.Context, businessID uuid.
 	}
 	defer func() { _ = imgResp.Body.Close() }()
 
+	if imgResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download image: HTTP %d", imgResp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(imgResp.Body, maxTelegramPhotoBytes+1))
+	if err != nil {
+		return fmt.Errorf("read image: %w", err)
+	}
+	if len(data) > maxTelegramPhotoBytes {
+		return fmt.Errorf("download image: exceeds %d bytes", maxTelegramPhotoBytes)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("download image: empty response")
+	}
+	mediaType, _, _ := strings.Cut(imgResp.Header.Get("Content-Type"), ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		mediaType = http.DetectContentType(data)
+	}
+	if !strings.HasPrefix(mediaType, "image/") {
+		return fmt.Errorf("download image: unexpected content type %q", mediaType)
+	}
+
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	if err := mw.WriteField("chat_id", channelID); err != nil {
@@ -207,7 +236,7 @@ func (t *TelegramSyncer) syncTelegramPhoto(ctx context.Context, businessID uuid.
 		slog.ErrorContext(ctx, "platform sync: telegram: create form file failed", "error", err)
 		return fmt.Errorf("create form file: %w", err)
 	}
-	if _, err := io.Copy(fw, imgResp.Body); err != nil {
+	if _, err := fw.Write(data); err != nil {
 		slog.ErrorContext(ctx, "platform sync: telegram: copy image data failed", "error", err)
 		return fmt.Errorf("copy image data: %w", err)
 	}

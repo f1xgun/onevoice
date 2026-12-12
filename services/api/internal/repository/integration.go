@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Masterminds/squirrel"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
 )
 
@@ -85,6 +87,17 @@ func scanIntegration(row scanner) (domain.Integration, error) {
 	return integration, err
 }
 
+func integrationWriteError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		if pgErr.ConstraintName == "uq_active_telegram_channel" {
+			return domain.ErrIntegrationClaimedByOtherTenant
+		}
+		return domain.ErrIntegrationExists
+	}
+	return err
+}
+
 func (r *integrationRepository) Create(ctx context.Context, integration *domain.Integration) error {
 	if integration.ID == uuid.Nil {
 		integration.ID = uuid.New()
@@ -104,11 +117,7 @@ func (r *integrationRepository) Create(ctx context.Context, integration *domain.
 
 	_, err = r.pool.Exec(ctx, sql, args...)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return domain.ErrIntegrationExists
-		}
-		return fmt.Errorf("insert integration: %w", err)
+		return fmt.Errorf("insert integration: %w", integrationWriteError(err))
 	}
 
 	return nil
@@ -310,7 +319,7 @@ func (r *integrationRepository) UpdateExternalID(ctx context.Context, id uuid.UU
 
 	cmdTag, err := r.pool.Exec(ctx, sql, args...)
 	if err != nil {
-		return fmt.Errorf("update integration external_id: %w", err)
+		return fmt.Errorf("update integration external_id: %w", integrationWriteError(err))
 	}
 
 	if cmdTag.RowsAffected() == 0 {
@@ -553,21 +562,30 @@ func (r *integrationRepository) GetByBusinessPlatformExternal(ctx context.Contex
 }
 
 func (r *integrationRepository) GetActiveByPlatformExternal(ctx context.Context, platform, externalID string) (*domain.Integration, error) {
-	sql, args, err := r.activeQuery().
-		Where(ActiveIntegrationStatusEq()).
-		Where(squirrel.Eq{"platform": platform, "external_id": externalID}).
-		Limit(1).
-		ToSql()
+	query := r.activeQuery().Where(ActiveIntegrationStatusEq()).Where(squirrel.Eq{"platform": platform})
+	if platform == a2a.AgentTelegram && strings.HasPrefix(externalID, "@") {
+		// Existing case variants may already be held by two businesses. Fail
+		// closed on ambiguous ownership instead of selecting an arbitrary row.
+		query = query.Where("LOWER(BTRIM(external_id)) = LOWER(?)", externalID).Limit(2)
+	} else {
+		query = query.Where(squirrel.Eq{"external_id": externalID}).Limit(1)
+	}
+	sql, args, err := query.ToSql()
 	if err != nil {
 		return nil, fmt.Errorf("build select: %w", err)
 	}
-
-	integration, err := scanIntegration(r.pool.QueryRow(ctx, sql, args...))
+	rows, err := r.pool.Query(ctx, sql, args...)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, domain.ErrIntegrationNotFound
-		}
 		return nil, fmt.Errorf("query integration: %w", err)
+	}
+	integration, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (domain.Integration, error) { return scanIntegration(row) })
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, domain.ErrIntegrationNotFound
+	case errors.Is(err, pgx.ErrTooManyRows):
+		return nil, domain.ErrIntegrationClaimedByOtherTenant
+	case err != nil:
+		return nil, fmt.Errorf("scan integration: %w", err)
 	}
 	return &integration, nil
 }

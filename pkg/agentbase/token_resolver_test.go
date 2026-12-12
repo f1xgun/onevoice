@@ -50,6 +50,7 @@ func TestTokenResolver_GetToken_DelegatesToClient(t *testing.T) {
 		ExternalID:    "group-456",
 		AccessToken:   "community-token-secret",
 		UserToken:     "user-token-secret",
+		Metadata:      map[string]any{"linked_chat_id": "-123"},
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +72,7 @@ func TestTokenResolver_GetToken_DelegatesToClient(t *testing.T) {
 	assert.Equal(t, "user-token-secret", got.UserToken,
 		"UserToken must propagate — VK agent depends on it (see services/agent-vk/internal/agent/handler.go:201)")
 	assert.Equal(t, "group-456", got.ExternalID)
+	assert.Equal(t, want.Metadata, got.Metadata)
 }
 
 // TestTokenResolver_GetToken_ReasonPropagates verifies the resolver forwards

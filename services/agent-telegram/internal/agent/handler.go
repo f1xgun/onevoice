@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,7 +42,6 @@ type Sender interface {
 	SendMessage(chat, text string) (telegram.SentMessage, error)
 	SendPhoto(chat, photoURL, caption string) (telegram.SentMessage, error)
 	SendReply(chat string, messageID int, text string) error
-	GetReviews(limit int) ([]map[string]interface{}, error)
 	// SendMessageWithMarkup is the additive send path that carries an optional
 	// inline keyboard. A nil markup is exactly equivalent to SendMessage (minus
 	// the receipt, which DM notifications never need), so existing callers are
@@ -64,7 +65,7 @@ type SenderFactory func(botToken string) (Sender, error)
 // legitimate own-channel target selected by external_id); every other supplied
 // value falls back to the owned resolved channel, making it impossible to post
 // to a channel the acting business does not own. Telegram accepts either a
-// numeric ID or a public @channelusername, both stored by the connect flow.
+// numeric ID or a legacy public @channelusername.
 // Errors with channel_not_found only when the owned channel is itself unusable.
 // See AGENTS.md §"Channel ID Resolution Pattern".
 func resolveChatTarget(supplied, resolved string) (string, error) {
@@ -95,6 +96,7 @@ func isValidChatTarget(s string) bool {
 // error) lives in agentbase.NewRouter; this struct only owns the per-tool
 // methods + their dependencies.
 type Handler struct {
+	inbox         telegram.CommentInbox
 	tokens        TokenFetcher
 	senderFactory SenderFactory
 	exec          agentbase.ToolExec
@@ -107,6 +109,11 @@ type Handler struct {
 
 // Option configures a Handler at construction time.
 type Option func(*Handler)
+
+// WithCommentInbox enables non-destructive reads from the system bot's inbox.
+func WithCommentInbox(inbox telegram.CommentInbox) Option {
+	return func(h *Handler) { h.inbox = inbox }
+}
 
 // WithApprovalHMACSecret enables the inline approve/reject buttons on owner
 // notifications by supplying the HMAC secret used to sign each button's opaque
@@ -194,18 +201,23 @@ func classifyTelegramError(err error) error {
 	return a2a.NewCodedError("transient", err)
 }
 
-// getSender retrieves a Sender and the resolved externalID for a tool request.
+// getSender retrieves a Sender and the verified integration for a tool request.
 // When externalID is empty, the first active integration for the business is used.
-func (h *Handler) getSender(ctx context.Context, req a2a.ToolRequest, externalID string) (Sender, string, error) {
+func (h *Handler) getSender(ctx context.Context, req a2a.ToolRequest, externalID string) (Sender, TokenInfo, error) {
 	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, externalID, req.Tool)
 	if err != nil {
-		return nil, "", err
+		return nil, TokenInfo{}, err
 	}
+	sender, err := h.newSender(info)
+	return sender, info, err
+}
+
+func (h *Handler) newSender(info TokenInfo) (Sender, error) {
 	sender, err := h.senderFactory(info.AccessToken)
 	if err != nil {
-		return nil, "", a2a.NewNonRetryableError(fmt.Errorf("create sender: %w", err))
+		return nil, a2a.NewNonRetryableError(fmt.Errorf("create sender: %w", err))
 	}
-	return sender, info.ExternalID, nil
+	return sender, nil
 }
 
 // telegramPermalinkBase is the public t.me prefix a channel-post permalink is
@@ -218,10 +230,16 @@ const telegramPermalinkBase = "https://t.me/"
 // @username target itself is the fallback for responses that omit the chat.
 // Private channels have neither — the permalink is then empty and the tool
 // result simply carries no url.
-func channelPostURL(sent telegram.SentMessage, target string) string {
+func channelPostURL(sent telegram.SentMessage, target string, metadata map[string]any) string {
 	username := sent.ChatUsername
 	if username == "" && strings.HasPrefix(target, "@") {
 		username = target[1:]
+	}
+	if username == "" {
+		if _, err := strconv.ParseInt(target, 10, 64); err == nil {
+			username, _ = metadata["channel_username"].(string)
+			username = strings.TrimPrefix(username, "@")
+		}
 	}
 	if username == "" || sent.MessageID <= 0 {
 		return ""
@@ -231,9 +249,9 @@ func channelPostURL(sent telegram.SentMessage, target string) string {
 
 // sentPostResult builds the tool-result payload of a delivered channel post:
 // the message id always, the t.me permalink when the channel is public.
-func sentPostResult(sent telegram.SentMessage, target string) map[string]any {
+func sentPostResult(sent telegram.SentMessage, target string, metadata map[string]any) map[string]any {
 	result := map[string]any{"status": "sent", "message_id": sent.MessageID, "external_id": target}
-	if url := channelPostURL(sent, target); url != "" {
+	if url := channelPostURL(sent, target, metadata); url != "" {
 		result["url"] = url
 	}
 	return result
@@ -249,15 +267,15 @@ func (h *Handler) sendChannelPost(ctx context.Context, req a2a.ToolRequest) (*a2
 	text, _ := req.Args["text"].(string)
 	channelIDStr, _ := req.Args["channel_id"].(string)
 
-	sender, resolvedID, err := h.getSender(ctx, req, channelIDStr)
+	sender, info, err := h.getSender(ctx, req, channelIDStr)
 	if err != nil {
 		return nil, err
 	}
 
-	if strict, _ := req.Args[strictTargetArg].(bool); strict && channelIDStr != resolvedID {
+	if strict, _ := req.Args[strictTargetArg].(bool); strict && channelIDStr != info.ExternalID {
 		return nil, a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("telegram: original connected channel is unavailable")))
 	}
-	target, err := resolveChatTarget(channelIDStr, resolvedID)
+	target, err := resolveChatTarget(channelIDStr, info.ExternalID)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +288,7 @@ func (h *Handler) sendChannelPost(ctx context.Context, req a2a.ToolRequest) (*a2
 		return nil, fmt.Errorf("telegram: send message: %w", classifyTelegramError(err))
 	}
 
-	return a2a.OK(req, sentPostResult(sent, target)), nil
+	return a2a.OK(req, sentPostResult(sent, target, info.Metadata)), nil
 }
 
 func (h *Handler) sendChannelPhoto(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
@@ -284,15 +302,15 @@ func (h *Handler) sendChannelPhoto(ctx context.Context, req a2a.ToolRequest) (*a
 	caption, _ := req.Args["caption"].(string)
 	channelIDStr, _ := req.Args["channel_id"].(string)
 
-	sender, resolvedID, err := h.getSender(ctx, req, channelIDStr)
+	sender, info, err := h.getSender(ctx, req, channelIDStr)
 	if err != nil {
 		return nil, err
 	}
 
-	if strict, _ := req.Args[strictTargetArg].(bool); strict && channelIDStr != resolvedID {
+	if strict, _ := req.Args[strictTargetArg].(bool); strict && channelIDStr != info.ExternalID {
 		return nil, a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("telegram: original connected channel is unavailable")))
 	}
-	target, err := resolveChatTarget(channelIDStr, resolvedID)
+	target, err := resolveChatTarget(channelIDStr, info.ExternalID)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +323,7 @@ func (h *Handler) sendChannelPhoto(ctx context.Context, req a2a.ToolRequest) (*a
 		return nil, fmt.Errorf("telegram: send photo: %w", classifyTelegramError(err))
 	}
 
-	return a2a.OK(req, sentPostResult(sent, target)), nil
+	return a2a.OK(req, sentPostResult(sent, target, info.Metadata)), nil
 }
 
 // sendNotification delivers a private message to the business owner. Unlike the
@@ -395,17 +413,89 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 		limit = domain.TelegramReviewLimitMax
 	}
 
-	sender, _, err := h.getSender(ctx, req, "")
+	channel, _ := req.Args["channel_id"].(string)
+	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, channel, req.Tool)
 	if err != nil {
 		return nil, err
 	}
-
-	reviews, err := sender.GetReviews(limit)
-	if err != nil {
-		return nil, fmt.Errorf("telegram: get reviews: %w", classifyTelegramError(err))
+	ids := make([]int64, 0, 2)
+	for _, value := range []any{info.Metadata["linked_chat_id"], info.ExternalID} {
+		if id := numericChatID(value); id != 0 && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
-
+	reviews := make([]map[string]any, 0)
+	if h.inbox != nil {
+		for _, id := range ids {
+			rows, err := h.inbox.List(ctx, id, limit)
+			if err != nil {
+				return nil, fmt.Errorf("read Telegram inbox: %w", err)
+			}
+			reviews = append(reviews, rows...)
+		}
+		slices.SortStableFunc(reviews, func(a, b map[string]any) int {
+			left, _ := a["created_at"].(string)
+			right, _ := b["created_at"].(string)
+			return strings.Compare(right, left)
+		})
+	} else if len(ids) > 0 {
+		sender, err := h.newSender(info)
+		if err != nil {
+			return nil, err
+		}
+		// Legacy senders can supply reviews, but the live bot never polls here.
+		if reader, ok := sender.(interface {
+			GetReviews(int) ([]map[string]any, error)
+		}); ok {
+			rows, err := reader.GetReviews(limit)
+			if err != nil {
+				return nil, fmt.Errorf("telegram: get reviews: %w", classifyTelegramError(err))
+			}
+			for _, row := range rows {
+				if slices.Contains(ids, numericChatID(row["chat_id"])) || slices.Contains(ids, numericChatID(row["channel_id"])) {
+					reviews = append(reviews, row)
+				}
+			}
+		}
+	}
+	reviews = reviews[:min(len(reviews), limit)]
 	return a2a.OK(req, map[string]any{"reviews": reviews, "count": len(reviews)}), nil
+}
+
+// numericChatID accepts JSON and native metadata without rounding fractional IDs.
+func numericChatID(value any) int64 {
+	switch v := value.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		if float64(int64(v)) == v {
+			return int64(v)
+		}
+	case json.Number:
+		if id, err := v.Int64(); err == nil {
+			return id
+		}
+	case string:
+		if id, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+func resolveReplyTarget(supplied, resolved string, metadata map[string]any) (string, error) {
+	if id := numericChatID(metadata["linked_chat_id"]); id != 0 {
+		linked := strconv.FormatInt(id, 10)
+		if supplied == "" || supplied == linked {
+			return linked, nil
+		}
+	}
+	if (supplied == "" || supplied == resolved) && isValidChatTarget(resolved) && resolved != "0" {
+		return resolved, nil
+	}
+	return "", a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("telegram: reply chat is not connected")))
 }
 
 func (h *Handler) replyToComment(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
@@ -430,16 +520,24 @@ func (h *Handler) replyToComment(ctx context.Context, req a2a.ToolRequest) (*a2a
 
 	slog.Info("telegram agent: reply_to_comment", "chat_id", chatIDStr, "message_id", messageID, "text_len", len(text))
 
-	sender, resolvedID, err := h.getSender(ctx, req, channelIDStr)
+	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, channelIDStr, req.Tool)
 	if err != nil {
 		return nil, err
 	}
 
-	target, err := resolveChatTarget(chatIDStr, resolvedID)
+	if raw, exists := req.Args["chat_id"]; exists && raw != "" && chatIDStr == "" {
+		// A non-string input must never be treated as an omitted target.
+		chatIDStr = strconv.FormatInt(numericChatID(raw), 10)
+	}
+	target, err := resolveReplyTarget(chatIDStr, info.ExternalID, info.Metadata)
 	if err != nil {
 		return nil, err
 	}
 
+	sender, err := h.newSender(info)
+	if err != nil {
+		return nil, err
+	}
 	if err := sender.SendReply(target, messageID, text); err != nil {
 		return nil, fmt.Errorf("telegram: reply to comment: %w", classifyTelegramError(err))
 	}
