@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/pkg/imagegen"
 	"github.com/f1xgun/onevoice/pkg/llm"
 	"github.com/f1xgun/onevoice/services/orchestrator/internal/orchestrator"
 	"github.com/f1xgun/onevoice/services/orchestrator/internal/toolregistry"
@@ -89,7 +91,7 @@ func batchWithCalls(t *testing.T, batchID string, calls []domain.PendingCall) *d
 		ProjectID:      "proj-r",
 		UserID:         "user-r",
 		MessageID:      "msg-r",
-		Status:         "pending",
+		Status:         "resuming",
 		Calls:          calls,
 		ModelMessages:  snapshot,
 		IterationIdx:   0,
@@ -582,7 +584,7 @@ func TestResume_AlreadyDispatched_SkipsReDispatch(t *testing.T) {
 }
 
 func TestResume_EditedArgs_PassesMergedArgsToExecutor(t *testing.T) {
-	stub := &stubLLM{responses: []*llm.ChatResponse{{Content: "ok", FinishReason: "stop"}}}
+	stub := &captureLLM{}
 
 	rec := &recordingExecutor{}
 	reg := toolregistry.NewRegistry()
@@ -603,6 +605,7 @@ func TestResume_EditedArgs_PassesMergedArgsToExecutor(t *testing.T) {
 			},
 		},
 	})
+	batch.ModelMessages = snapshotWithAssistantToolCall(t, "c-e", "edit_tool")
 	repo.store["batch-e"] = batch
 
 	orch := orchestrator.NewWithHITL(stub, reg, repo, orchestrator.Options{MaxIterations: 5})
@@ -611,6 +614,12 @@ func TestResume_EditedArgs_PassesMergedArgsToExecutor(t *testing.T) {
 
 	for range events {
 	}
+
+	req := stub.firstRequest()
+	require.NotNil(t, req)
+	require.Len(t, req.Messages, 3)
+	require.Len(t, req.Messages[1].ToolCalls, 1)
+	assert.JSONEq(t, `{"text":"edited","channel_id":"-100"}`, req.Messages[1].ToolCalls[0].Function.Arguments)
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
@@ -1090,4 +1099,125 @@ func TestResume_ApprovedToolPanic_RecoversToErrorEvent(t *testing.T) {
 		"the panicking approved call must surface as that call's tool_result error")
 	require.Contains(t, resultByID, "c-ok", "the sibling approved call must still produce a result")
 	assert.Empty(t, resultByID["c-ok"].ToolError, "the sibling approved call must succeed normally")
+}
+
+func TestResume_BatchStatus(t *testing.T) {
+	for _, status := range []string{"pending", "preparing", "resolved", "unknown", "resolving", "resuming"} {
+		t.Run(status, func(t *testing.T) {
+			stub := &captureLLM{}
+			reg, rec := registryWithRecording(t, "manual_tool", domain.ToolFloorManual)
+			repo := newMockPendingRepo()
+			batch := batchWithCalls(t, "b", []domain.PendingCall{{CallID: "c", ToolName: "manual_tool", Verdict: "approve"}})
+			batch.Status = status
+			repo.store[batch.ID] = batch
+			orch := orchestrator.NewWithHITL(stub, reg, repo, orchestrator.Options{MaxIterations: 5})
+			events, err := orch.Resume(t.Context(), orchestrator.ResumeRequest{BatchID: batch.ID, FallbackModel: "default"})
+			require.NoError(t, err)
+			got := drainEvents(events)
+			if status == "resolving" || status == "resuming" {
+				require.Len(t, findEvents(got, orchestrator.EventDone), 1)
+				assert.Equal(t, 1, rec.callCount())
+				require.NotNil(t, stub.firstRequest())
+				assert.Equal(t, "default", stub.firstRequest().Model, "legacy snapshot uses fallback")
+				return
+			}
+			require.Len(t, got, 1)
+			assert.Equal(t, orchestrator.EventError, got[0].Type)
+			assert.Equal(t, "invalid_batch_state", got[0].Code)
+			assert.NotEmpty(t, got[0].Content)
+			assert.NotContains(t, got[0].Content, status)
+			assert.Zero(t, rec.callCount())
+			assert.Nil(t, stub.firstRequest())
+			assert.Empty(t, repo.ops)
+		})
+	}
+}
+
+func TestResume_RestoresModelAndImageBudget(t *testing.T) {
+	reg := newRegistryWithFloor("publish", domain.ToolFloorManual, nil)
+	var allowed []bool
+	reg.Register(toolregistry.ToolSpec{
+		Def:   llm.ToolDefinition{Type: llm.ToolCallTypeFunction, Function: llm.FunctionDefinition{Name: "generate_image"}},
+		Floor: domain.ToolFloorAuto,
+	}, toolregistry.ExecutorFunc(func(ctx context.Context, _ map[string]interface{}) (interface{}, error) {
+		allowed = append(allowed, imagegen.ReserveTurnSlot(ctx, 1))
+		return nil, nil
+	}))
+	repo := newMockPendingRepo()
+	opts := orchestrator.Options{MaxIterations: 5}
+	fresh := &stubLLM{responses: []*llm.ChatResponse{{ToolCalls: []llm.ToolCall{
+		toolCall(t, "first", "generate_image"), toolCall(t, "approval", "publish"),
+	}}}}
+	orch := orchestrator.NewWithHITL(fresh, reg, repo, opts)
+	events, err := orch.Run(t.Context(), orchestrator.RunRequest{Model: "chosen"})
+	require.NoError(t, err)
+	require.Len(t, findEvents(drainEvents(events), orchestrator.EventToolApprovalRequired), 1)
+	require.Equal(t, []bool{true}, allowed)
+	batch := repo.insertedBatches[0]
+	batch.Status = "resuming"
+	batch.Calls[0].Verdict = "approve"
+	next := toolCall(t, "second", "generate_image")
+	resumed := &captureLLM{respFn: func() *llm.ChatResponse {
+		if len(allowed) == 1 {
+			return &llm.ChatResponse{ToolCalls: []llm.ToolCall{next}}
+		}
+		return &llm.ChatResponse{Content: "done"}
+	}}
+	orch = orchestrator.NewWithHITL(resumed, reg, repo, opts)
+	events, err = orch.Resume(t.Context(), orchestrator.ResumeRequest{BatchID: batch.ID, FallbackModel: "default"})
+	require.NoError(t, err)
+	require.Len(t, findEvents(drainEvents(events), orchestrator.EventDone), 1)
+	require.NotNil(t, resumed.firstRequest())
+	assert.Equal(t, "chosen", resumed.firstRequest().Model)
+	assert.Equal(t, []bool{true, false}, allowed)
+}
+
+type dispatchContextRepo struct {
+	*mockPendingRepo
+	liveWithDeadline bool
+}
+
+func (r *dispatchContextRepo) MarkDispatched(ctx context.Context, batchID, callID string) error {
+	deadline, ok := ctx.Deadline()
+	r.liveWithDeadline = ok && ctx.Err() == nil && time.Until(deadline) <= 5*time.Second
+	return r.mockPendingRepo.MarkDispatched(ctx, batchID, callID)
+}
+
+func TestResume_CancelDuringRejectionWaitsForApprovedCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		reg := newRegistryWithFloor("publish", domain.ToolFloorManual, &instrumentedExecutor{onDispatch: func() {
+			<-release
+		}})
+		repo := &dispatchContextRepo{mockPendingRepo: newMockPendingRepo()}
+		calls := make([]domain.PendingCall, 101)
+		calls[0] = domain.PendingCall{CallID: "approved", ToolName: "publish", Verdict: "approve"}
+		for i := 1; i < len(calls); i++ {
+			calls[i] = domain.PendingCall{CallID: fmt.Sprint(i), ToolName: "publish", Verdict: "reject"}
+		}
+		repo.store["b"] = batchWithCalls(t, "b", calls)
+		stub := &captureLLM{}
+		orch := orchestrator.NewWithHITL(stub, reg, repo, orchestrator.Options{MaxIterations: 5})
+		events, err := orch.Resume(ctx, orchestrator.ResumeRequest{BatchID: "b"})
+		require.NoError(t, err)
+		synctest.Wait()
+		for ev := range events {
+			if ev.Type == orchestrator.EventToolCall {
+				break
+			}
+		}
+		// The consumer stops reading while the rejection loop is blocked on a full buffer.
+		synctest.Wait()
+		require.Equal(t, cap(events), len(events))
+		cancel()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		drainEvents(events)
+		assert.True(t, repo.liveWithDeadline)
+		assert.Equal(t, []string{"MarkDispatched:b:approved"}, repo.ops)
+		assert.Nil(t, stub.firstRequest())
+	})
 }

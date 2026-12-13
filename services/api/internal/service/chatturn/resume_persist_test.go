@@ -241,7 +241,8 @@ func TestResumeApproved_RecordsPostsOnDone(t *testing.T) {
 			Role:           domain.MessageRoleAssistant,
 			Status:         domain.MessageStatusPendingApproval,
 			ToolCalls: []domain.ToolCall{
-				{ID: "tc_a", Name: "yandex_business__create_post", Status: domain.ToolCallStatusPending},
+				{ID: "tc_a", Name: "yandex_business__create_post", Status: domain.ToolCallStatusPending,
+					Arguments: map[string]interface{}{"text": "original draft"}},
 			},
 		},
 	}
@@ -266,6 +267,10 @@ func TestResumeApproved_RecordsPostsOnDone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeRejoinedResume, outcome)
 
+	require.NotNil(t, msgRepo.updated)
+	require.Len(t, msgRepo.updated.ToolCalls, 1)
+	assert.Equal(t, "hello world", msgRepo.updated.ToolCalls[0].Arguments["text"], "persist the edited text that ran")
+	assert.Equal(t, domain.ToolCallStatusApproved, msgRepo.updated.ToolCalls[0].Status)
 	require.Len(t, posts.created, 1, "approved create_post must record exactly one Post")
 	assert.Equal(t, "hello world", posts.created[0].Content)
 	assert.Equal(t, businessID, posts.created[0].BusinessID)

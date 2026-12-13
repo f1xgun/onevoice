@@ -28,13 +28,19 @@ func (r *messageRepository) Create(ctx context.Context, msg *domain.Message) err
 	if msg.ID == "" {
 		msg.ID = bson.NewObjectID().Hex()
 	}
-	msg.CreatedAt = time.Now()
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now()
+	}
 	if err := r.populateBusinessID(ctx, msg); err != nil {
 		return err
 	}
 
 	_, err := r.collection.InsertOne(ctx, msg)
 	if err != nil {
+		if mongo.IsDuplicateKeyError(err) && msg.Role == domain.MessageRoleAssistant &&
+			(msg.Status == domain.MessageStatusInProgress || msg.Status == domain.MessageStatusPendingApproval) {
+			return fmt.Errorf("%w: %w", domain.ErrActiveTurnExists, err)
+		}
 		return fmt.Errorf("insert message: %w", err)
 	}
 
@@ -196,10 +202,24 @@ func EnsureMessageIndexes(ctx context.Context, db *mongo.Database) error {
 		},
 	}
 	if _, err := coll.Indexes().CreateMany(ctx, models); err != nil {
-		if mongo.IsDuplicateKeyError(err) {
-			return nil
-		}
 		return fmt.Errorf("ensure message indexes: %w", err)
+	}
+
+	// Build separately so legacy duplicate active turns cannot abort the read indexes.
+	_, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "conversation_id", Value: 1}},
+		Options: options.Index().SetName("messages_one_active_assistant_per_conv").SetUnique(true).
+			SetPartialFilterExpression(bson.M{
+				"role":   domain.MessageRoleAssistant,
+				"status": bson.M{"$in": []string{domain.MessageStatusInProgress, domain.MessageStatusPendingApproval}},
+			}),
+	})
+	if mongo.IsDuplicateKeyError(err) {
+		slog.WarnContext(ctx, "active assistant index unavailable until duplicate active turns are resolved", "error", err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("ensure active assistant index: %w", err)
 	}
 	return nil
 }

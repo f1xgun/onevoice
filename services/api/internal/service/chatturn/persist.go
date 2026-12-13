@@ -37,27 +37,8 @@ func (t *Turn) persistUserMessage(ctx context.Context, msg *domain.Message) erro
 	return err
 }
 
-// persistAssistantPlaceholder writes the in_progress assistant Message reserved
-// before the stream opens. It serializes concurrent fresh turns: a second
-// POST /chat/{id} for the same conversation finds this active message via
-// FindByConversationActive and gates on the in-flight turn instead of running a
-// second parallel fresh turn. The finalize paths (persistAssistantComplete /
-// persistAssistantPause) reuse this same _id so the turn never strands; a crash
-// before finalize is reclaimed by the gateHealStranded heal path.
-func (t *Turn) persistAssistantPlaceholder(ctx context.Context, msg *domain.Message) error {
-	err := t.deps.Messages.Create(ctx, msg)
-	t.bumpLastMessageAt(ctx, msg)
-	return err
-}
-
-// finalizeAssistantMessage upserts the assistant Message by _id. The reservation
-// (persistAssistantPlaceholder) normally inserted the row already, so the finalize
-// is an Update. But the reservation is best-effort — if its Create failed (Mongo
-// blip / timeout / dup-key) the row is ABSENT and Update returns ErrMessageNotFound
-// with MatchedCount==0, which would otherwise SILENTLY DROP the assistant message.
-// On that not-found we fall back to Create so the message is still persisted,
-// preserving the pre-reservation behavior (always insert when no placeholder
-// exists). A genuine transient Update error (not not-found) is returned unchanged.
+// finalizeAssistantMessage updates the reserved row. A transient reservation
+// failure can leave it absent, in which case Create preserves the answer.
 func (t *Turn) finalizeAssistantMessage(ctx context.Context, msg *domain.Message) error {
 	err := t.deps.Messages.Update(ctx, msg)
 	if errors.Is(err, domain.ErrMessageNotFound) {

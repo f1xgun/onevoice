@@ -131,7 +131,7 @@ func New(deps Deps) *Turn {
 // Run drives one chat-turn lifecycle:
 //
 //  1. Gate — fresh / rejoin-resume / re-emit-approval / inline-error.
-//  2. Enrich — load business, integrations, project, history; persist user msg.
+//  2. Enrich — load business, integrations, project, history. Reserve the turn, then persist the user message.
 //  3. Stream — open orchestrator stream, dispatch SSE events through emit.
 //  4. Post-stream — persist assistant message, fire auto-title gate, postal fanout.
 //
@@ -185,13 +185,21 @@ func (t *Turn) Run(
 		slog.ErrorContext(ctx, "chatturn: enrich failed", "error", err)
 		return OutcomeError, fmt.Errorf("chatturn: enrich: %w", err)
 	}
+	// Reserve first, but keep the user first in history even at BSON millisecond precision.
+	streamStartID := streamStartMessageID()
+	enriched.userMessage.CreatedAt = time.Now()
+	streamStartAt := enriched.userMessage.CreatedAt.Add(time.Millisecond)
+	if err := t.reserveAssistantPlaceholder(ctx, req.ConversationID, streamStartID, streamStartAt); err != nil {
+		if errors.Is(err, domain.ErrActiveTurnExists) {
+			return OutcomeTurnInProgress, nil
+		}
+		slog.WarnContext(ctx, "chatturn: failed to reserve in_progress assistant placeholder",
+			"error", err, "conversation_id", req.ConversationID, "message_id", streamStartID)
+	}
 	if perr := t.persistUserMessage(ctx, enriched.userMessage); perr != nil {
 		slog.ErrorContext(ctx, "chatturn: failed to persist user message", "error", perr)
 	}
 
-	streamStartID := streamStartMessageID()
-	streamStartAt := time.Now()
-	t.reserveAssistantPlaceholder(ctx, req.ConversationID, streamStartID, streamStartAt)
 	state := newStreamState()
 	taskOpsCtx, cancelTaskOps := context.WithTimeout(context.Background(), streamBudget)
 	if corrID := logger.CorrelationIDFromContext(ctx); corrID != "" {
@@ -226,17 +234,9 @@ func (t *Turn) Run(
 	return OutcomeDone, nil
 }
 
-// reserveAssistantPlaceholder writes the in_progress assistant Message before
-// the stream opens so a concurrent fresh POST /chat/{id} for the same
-// conversation gates on the in-flight turn (via FindByConversationActive)
-// instead of running a second parallel fresh turn — two parallel fresh turns
-// would each build a history snapshot missing the other, double-fire the
-// titler, and tie on created_at. The reservation reuses streamStartID so the
-// post-stream finalize (persistAfterStream) Updates the same row; a crash
-// before finalize leaves it in_progress and is reclaimed by gateHealStranded on
-// the next request. Best-effort: a failed reservation is logged, not fatal —
-// the turn still proceeds (degrading to the pre-reservation behavior).
-func (t *Turn) reserveAssistantPlaceholder(parentCtx context.Context, conversationID, messageID string, createdAt time.Time) {
+// reserveAssistantPlaceholder competes for the conversation's unique active
+// assistant slot. Finalization reuses the same ID, and the gate heals stale slots.
+func (t *Turn) reserveAssistantPlaceholder(parentCtx context.Context, conversationID, messageID string, createdAt time.Time) error {
 	saveCtx, cancel := t.persistContext(parentCtx)
 	defer cancel()
 	placeholder := &domain.Message{
@@ -246,10 +246,8 @@ func (t *Turn) reserveAssistantPlaceholder(parentCtx context.Context, conversati
 		Status:         domain.MessageStatusInProgress,
 		CreatedAt:      createdAt,
 	}
-	if err := t.persistAssistantPlaceholder(saveCtx, placeholder); err != nil {
-		slog.WarnContext(saveCtx, "chatturn: failed to reserve in_progress assistant placeholder",
-			"error", err, "conversation_id", conversationID, "message_id", messageID)
-	}
+	// Only the user message and finalized answer advance conversation recency.
+	return t.deps.Messages.Create(saveCtx, placeholder)
 }
 
 // ownsConversation is the cross-tenant access gate for the chat turn. The router

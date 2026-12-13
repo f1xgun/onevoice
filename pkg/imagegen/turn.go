@@ -13,14 +13,26 @@ type turnBudgetKey struct{}
 // holds even when the model emits several generate_image calls at once.
 type turnBudget struct{ used atomic.Int64 }
 
-// WithTurnBudget returns a context carrying a fresh per-turn image budget. The
-// orchestrator attaches one at the start of every agent turn (fresh run and
-// resume) so the generate_image executor can enforce a per-turn image cap
-// without owning any turn-scoped state of its own. A context with no budget
-// attached leaves the cap a no-op (ReserveTurnSlot returns true), which keeps
-// library callers and isolated tests unaffected.
+// WithTurnBudget starts a fresh per-turn image budget.
 func WithTurnBudget(ctx context.Context) context.Context {
-	return context.WithValue(ctx, turnBudgetKey{}, &turnBudget{})
+	return WithTurnBudgetUsed(ctx, 0)
+}
+
+// WithTurnBudgetUsed restores reservations made before a turn paused.
+func WithTurnBudgetUsed(ctx context.Context, used int64) context.Context {
+	b := &turnBudget{}
+	if used > 0 {
+		b.used.Store(used)
+	}
+	return context.WithValue(ctx, turnBudgetKey{}, b)
+}
+
+// TurnBudgetUsed returns the current reservation count, or zero outside a turn.
+func TurnBudgetUsed(ctx context.Context) int64 {
+	if b, ok := ctx.Value(turnBudgetKey{}).(*turnBudget); ok {
+		return b.used.Load()
+	}
+	return 0
 }
 
 // ReserveTurnSlot atomically claims one image slot for the current turn and

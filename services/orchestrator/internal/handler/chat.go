@@ -212,14 +212,19 @@ func (h *ChatHandler) Chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	events, err := h.runner.Run(ctx, runReq)
 	if err != nil {
-		writeSSE(ctx, w, flusher, translateRunnerError(ctx, err))
+		_ = writeSSE(ctx, w, flusher, translateRunnerError(ctx, err))
 		return
 	}
 
 	for event := range events {
-		writeSSE(ctx, w, flusher, sseevent.FromEvent(event))
+		if err := writeSSE(ctx, w, flusher, sseevent.FromEvent(event)); err != nil {
+			cancel()
+			return
+		}
 	}
 }
 
@@ -273,21 +278,42 @@ func friendlyRateLimitExceededMessage(ctx context.Context) string {
 	return rateLimitExceededRU
 }
 
+const sseWriteTimeout = 30 * time.Second
+
 // writeSSE marshals event and writes a single "data: ...\n\n" frame, then flushes.
-func writeSSE(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, event sse.Event) {
+func writeSSE(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, event sse.Event) error {
 	data, err := sse.Marshal(event)
 	if err != nil {
 		slog.ErrorContext(ctx, "failed to marshal SSE event", "error", err)
-		return
+		return err
+	}
+	rc := http.NewResponseController(w)
+	deadlineErr := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+		slog.DebugContext(ctx, "SSE write deadline unavailable", "error", deadlineErr)
 	}
 	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 		slog.ErrorContext(ctx, "SSE write failed",
 			"error", err,
 			"event_type", event.Type,
 		)
-		return
+		return err
 	}
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			flusher.Flush()
+		} else {
+			slog.ErrorContext(ctx, "SSE flush failed", "error", err, "event_type", event.Type)
+			return err
+		}
+	}
+	// HTTP/2 also expires idle streams. Bound only the write and flush, not the next LLM call.
+	if deadlineErr == nil {
+		if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+			slog.DebugContext(ctx, "SSE write deadline reset failed", "error", err)
+		}
+	}
+	return nil
 }
 
 // resolveChatLocale picks the language tag for the prompt builder: body field

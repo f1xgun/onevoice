@@ -13,6 +13,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/hitl"
 	"github.com/f1xgun/onevoice/pkg/i18n"
+	"github.com/f1xgun/onevoice/pkg/imagegen"
 	"github.com/f1xgun/onevoice/pkg/llm"
 	"github.com/f1xgun/onevoice/pkg/metrics"
 	"github.com/f1xgun/onevoice/pkg/sse"
@@ -190,6 +191,9 @@ func translateChatError(ctx context.Context, err error) Event {
 //nolint:unparam // StepOutcome consumed by Resume's dispatchApprovedCalls path.
 func (o *Orchestrator) stepRun(ctx context.Context, state *RunState, out chan<- Event) (StepOutcome, string, error) {
 	for state.Iter < o.options.MaxIterations {
+		if err := ctx.Err(); err != nil {
+			return OutcomeError, "", err
+		}
 		llmReq := llm.ChatRequest{
 			UserID:         state.UserUUID,
 			BusinessID:     parseBizID(state.BusinessID),
@@ -321,7 +325,7 @@ func (o *Orchestrator) stepRun(ctx context.Context, state *RunState, out chan<- 
 			}
 
 			batchID := uuid.NewString()
-			batch := buildPendingBatch(batchID, state, manualCalls)
+			batch := buildPendingBatch(ctx, batchID, state, manualCalls)
 
 			if err := o.pendingRepo.Persist(ctx, batch); err != nil {
 				slog.ErrorContext(ctx, "stepRun: failed to persist approval batch", "error", err, "batch_id", batchID)
@@ -376,6 +380,8 @@ func parseBizID(s string) uuid.UUID {
 
 // modelMessagesSnapshotV2 versions the pause-snapshot envelope. See docs/orchestrator/step.md.
 type modelMessagesSnapshotV2 struct {
+	Model          string        `json:"model,omitempty"`
+	ImageGenUsed   int64         `json:"image_gen_used,omitempty"`
 	V              int           `json:"v"`
 	Messages       []llm.Message `json:"messages"`
 	SystemPlatform string        `json:"system_platform,omitempty"`
@@ -390,8 +396,10 @@ type modelMessagesSnapshotV2 struct {
 }
 
 // buildPendingBatch assembles the pause-time PendingToolCallBatch with a versioned snapshot.
-func buildPendingBatch(batchID string, state *RunState, manualCalls []llm.ToolCall) *domain.PendingToolCallBatch {
+func buildPendingBatch(ctx context.Context, batchID string, state *RunState, manualCalls []llm.ToolCall) *domain.PendingToolCallBatch {
 	snapshot := modelMessagesSnapshotV2{
+		Model:                   state.Model,
+		ImageGenUsed:            imagegen.TurnBudgetUsed(ctx),
 		V:                       2,
 		Messages:                state.Messages,
 		SystemPlatform:          state.SystemPlatform,

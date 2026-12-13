@@ -469,7 +469,12 @@ func (t *Turn) runResumeStream(
 				})
 				if ev.ToolCallID != "" {
 					freshCallIDs[ev.ToolCallID] = struct{}{}
-					if _, known := callIdx[ev.ToolCallID]; !known {
+					if idx, known := callIdx[ev.ToolCallID]; known {
+						if ev.ToolArgs != nil {
+							msg.ToolCalls[idx].Arguments = ev.ToolArgs
+						}
+						msg.ToolCalls[idx].Status = domain.ToolCallStatusApproved
+					} else {
 						callIdx[ev.ToolCallID] = len(msg.ToolCalls)
 						msg.ToolCalls = append(msg.ToolCalls, domain.ToolCall{
 							ID:         ev.ToolCallID,

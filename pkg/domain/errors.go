@@ -128,7 +128,8 @@ var (
 
 // Message errors.
 var (
-	ErrMessageNotFound = errors.New("message not found")
+	ErrMessageNotFound  = errors.New("message not found")
+	ErrActiveTurnExists = errors.New("active assistant turn already exists")
 )
 
 // Review errors.
