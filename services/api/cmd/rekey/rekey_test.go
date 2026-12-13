@@ -71,6 +71,9 @@ func (f *fakeRepo) CountRekeyRemaining(_ context.Context, targetVersion int16) (
 }
 
 func (f *fakeRepo) Create(_ context.Context, _ *domain.Integration) error { return nil }
+func (f *fakeRepo) Replace(_ context.Context, _ []uuid.UUID, _ *domain.Integration) error {
+	return errors.New("unexpected integration replacement")
+}
 func (f *fakeRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.Integration, error) {
 	return nil, domain.ErrIntegrationNotFound
 }

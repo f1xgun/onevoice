@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -158,4 +159,33 @@ func TestOAuthAuthURL_SetsCSRFCookie(t *testing.T) {
 	if csrf.SameSite != http.SameSiteLaxMode {
 		t.Errorf("expected SameSite=Lax (survives provider redirect), got %v", csrf.SameSite)
 	}
+}
+
+func TestOAuthCallback_RejectsStateFromAnotherPlatform(t *testing.T) {
+	states := new(MockOAuthStateService)
+	h := NewOAuthHandler(states, new(MockOAuthIntegrationService), new(MockBusinessService), OAuthConfig{}, failingVKClient(), nil)
+	for _, tc := range []struct {
+		name     string
+		callback http.HandlerFunc
+		platform string
+	}{
+		{"vk", h.VKCallback, "google_business"},
+		{"vk community", h.VKCommunityCallback, "google_business"},
+		{"google", h.GoogleCallback, "vk"},
+		{"yandex", h.YandexCallback, "vk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			states.On("ValidateState", mock.Anything, "state").Return(&service.OAuthStateData{
+				Platform: tc.platform, Nonce: "nonce",
+			}, nil).Once()
+			req := httptest.NewRequest(http.MethodGet, "/?code=code&state=state", http.NoBody)
+			req.AddCookie(&http.Cookie{Name: oauthCSRFCookieName, Value: "nonce"})
+			rr := httptest.NewRecorder()
+			tc.callback(rr, req)
+			require.Equal(t, http.StatusFound, rr.Code)
+			require.Equal(t, "/integrations?error=invalid_state", rr.Header().Get("Location"))
+			require.Contains(t, rr.Header().Get("Set-Cookie"), "Max-Age=0")
+		})
+	}
+	states.AssertExpectations(t)
 }

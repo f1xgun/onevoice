@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -206,7 +208,7 @@ func TestGoogleCallback_SingleLocation_AutoConnects(t *testing.T) {
 
 func TestGoogleCallback_MultipleLocations_RedirectsToSelection(t *testing.T) {
 	businessID := uuid.New()
-	_ = uuid.New()
+	userID := uuid.New()
 
 	server := newGoogleMockServer(t,
 		map[string]interface{}{
@@ -233,6 +235,7 @@ func TestGoogleCallback_MultipleLocations_RedirectsToSelection(t *testing.T) {
 
 	stateData := &service.OAuthStateData{
 		BusinessID: businessID,
+		UserID:     userID,
 		Platform:   "google_business",
 		Nonce:      "csrf-nonce",
 	}
@@ -253,6 +256,7 @@ func TestGoogleCallback_MultipleLocations_RedirectsToSelection(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: oauthCSRFCookieName, Value: "csrf-nonce"})
 	rr := httptest.NewRecorder()
 
+	before := time.Now()
 	h.GoogleCallback(rr, req)
 
 	if rr.Code != http.StatusFound {
@@ -264,7 +268,7 @@ func TestGoogleCallback_MultipleLocations_RedirectsToSelection(t *testing.T) {
 		t.Errorf("expected redirect to google_step=select_location, got: %s", location)
 	}
 
-	val, err := redisClient.Get(context.Background(), "google_temp:"+businessID.String()).Result()
+	val, err := redisClient.Get(context.Background(), googleTempKey(businessID, userID)).Result()
 	if err != nil {
 		t.Fatalf("expected temp data in Redis: %v", err)
 	}
@@ -276,6 +280,20 @@ func TestGoogleCallback_MultipleLocations_RedirectsToSelection(t *testing.T) {
 	}
 
 	mockOAuth.AssertExpectations(t)
+	var temp googleTempData
+	require.NoError(t, json.Unmarshal([]byte(val), &temp))
+	require.False(t, temp.ExpiresAt.Before(before.Add(time.Hour)))
+	require.False(t, temp.ExpiresAt.After(time.Now().Add(time.Hour)))
+
+	other := oauthBizCtx(businessID, uuid.New(), authz.PermIntegrationsConnect)
+	list := httptest.NewRecorder()
+	h.GoogleLocations(list, httptest.NewRequest(http.MethodGet, "/", http.NoBody).WithContext(other))
+	require.Equal(t, http.StatusGone, list.Code)
+	selection := strings.NewReader(`{"account_id":"accounts/123","location_id":"locations/456"}`)
+	selectResult := httptest.NewRecorder()
+	h.GoogleSelectLocation(selectResult, httptest.NewRequest(http.MethodPost, "/", selection).WithContext(other))
+	require.Equal(t, http.StatusGone, selectResult.Code)
+	require.True(t, mr.Exists(googleTempKey(businessID, userID)))
 }
 
 func TestGoogleCallback_MissingParams(t *testing.T) {
@@ -371,7 +389,7 @@ func TestGoogleLocations_ReturnsTempData(t *testing.T) {
 	redisClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 
 	tempData := `{"access_token":"tok","refresh_token":"ref","expires_in":3600,"business_id":"` + businessID.String() + `","locations":[{"account_name":"accounts/1","location_name":"locations/2","title":"Test Shop"}]}`
-	_ = mr.Set("google_temp:"+businessID.String(), tempData)
+	_ = mr.Set(googleTempKey(businessID, userID), tempData)
 
 	mockBusiness := new(MockBusinessService)
 
@@ -433,8 +451,8 @@ func TestGoogleSelectLocation_ConnectsAndCleansUp(t *testing.T) {
 	mr := miniredis.RunT(t)
 	redisClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 
-	tempData := `{"access_token":"tok","refresh_token":"ref","expires_in":3600,"business_id":"` + businessID.String() + `","locations":[{"account_name":"accounts/1","location_name":"locations/2","title":"Test Shop"},{"account_name":"accounts/1","location_name":"locations/3","title":"Other Shop"}]}`
-	_ = mr.Set("google_temp:"+businessID.String(), tempData)
+	tempData := `{"access_token":"tok","refresh_token":"ref","expires_in":3600,"expires_at":"2030-02-03T04:05:06Z","business_id":"` + businessID.String() + `","locations":[{"account_name":"accounts/1","location_name":"locations/2","title":"Test Shop"},{"account_name":"accounts/1","location_name":"locations/3","title":"Other Shop"}]}`
+	_ = mr.Set(googleTempKey(businessID, userID), tempData)
 
 	mockBusiness := new(MockBusinessService)
 
@@ -448,6 +466,7 @@ func TestGoogleSelectLocation_ConnectsAndCleansUp(t *testing.T) {
 			p.ExternalID == "locations/2" &&
 			p.AccessToken == "tok" &&
 			p.RefreshToken == "ref" &&
+			p.ExpiresAt != nil && p.ExpiresAt.Equal(time.Date(2030, 2, 3, 4, 5, 6, 0, time.UTC)) &&
 			acctID == "accounts/1" &&
 			locID == "locations/2" &&
 			locTitle == "Test Shop"
@@ -470,7 +489,7 @@ func TestGoogleSelectLocation_ConnectsAndCleansUp(t *testing.T) {
 		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
 	}
 
-	exists := mr.Exists("google_temp:" + businessID.String())
+	exists := mr.Exists(googleTempKey(businessID, userID))
 	if exists {
 		t.Error("expected Redis temp key to be deleted after select-location")
 	}

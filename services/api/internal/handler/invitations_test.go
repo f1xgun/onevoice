@@ -29,7 +29,7 @@ import (
 // --- New mocks (those not already declared in members_test.go) ---
 
 // MockInvitationRepository is a testify/mock implementation of
-// domain.InvitationRepository. All 9 methods are stubbed via mock.Mock.
+// domain.InvitationRepository. All methods are stubbed via mock.Mock.
 type MockInvitationRepository struct{ mock.Mock }
 
 func (m *MockInvitationRepository) Create(ctx context.Context, inv *domain.Invitation) error {
@@ -42,6 +42,14 @@ func (m *MockInvitationRepository) CreateInTx(ctx context.Context, tx pgx.Tx, in
 
 func (m *MockInvitationRepository) GetByTokenHash(ctx context.Context, tokenHash string) (*domain.Invitation, error) {
 	args := m.Called(ctx, tokenHash)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Invitation), args.Error(1)
+}
+
+func (m *MockInvitationRepository) GetByTokenHashInTx(ctx context.Context, tx pgx.Tx, tokenHash string) (*domain.Invitation, error) {
+	args := m.Called(ctx, tx, tokenHash)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -543,7 +551,7 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				accepted := f.now.Add(-time.Minute)
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 				f.mockPool.ExpectRollback()
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 					ID: invID, BusinessID: bizID, RoleID: roleID, AcceptedAt: &accepted, ExpiresAt: f.now.Add(time.Hour),
 				}, nil)
 				return userID, rawToken
@@ -559,7 +567,7 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				revoked := f.now.Add(-time.Minute)
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 				f.mockPool.ExpectRollback()
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 					ID: uuid.New(), BusinessID: uuid.New(), RoleID: uuid.New(), RevokedAt: &revoked, ExpiresAt: f.now.Add(time.Hour),
 				}, nil)
 				return userID, "raw-token-2"
@@ -574,7 +582,7 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				userID := uuid.New()
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 				f.mockPool.ExpectRollback()
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 					ID: uuid.New(), BusinessID: uuid.New(), RoleID: uuid.New(), ExpiresAt: f.now.Add(-time.Hour),
 				}, nil)
 				return userID, "raw-token-3"
@@ -589,7 +597,7 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				userID := uuid.New()
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 				f.mockPool.ExpectRollback()
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(nil, domain.ErrInvitationNotFound)
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(nil, domain.ErrInvitationNotFound)
 				return userID, "unknown-raw"
 			},
 			wantStatus:  http.StatusGone,
@@ -604,10 +612,10 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				roleID := uuid.New()
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 				f.mockPool.ExpectRollback()
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 					ID: uuid.New(), BusinessID: bizID, RoleID: roleID, ExpiresAt: f.now.Add(time.Hour),
 				}, nil)
-				f.memRepo.On("GetByBusinessUser", mock.Anything, bizID, userID).Return(&domain.BusinessMember{
+				f.memRepo.On("GetByBusinessUserInTx", mock.Anything, mock.Anything, bizID, userID).Return(&domain.BusinessMember{
 					BusinessID: bizID, UserID: userID, RoleID: roleID, Status: "active",
 				}, nil)
 				return userID, "already-member-raw"
@@ -625,10 +633,10 @@ func TestInvitationsHandler_Accept_RefusalMatrix(t *testing.T) {
 				invID := uuid.New()
 				inviterID := uuid.New()
 				f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-				f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+				f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 					ID: invID, BusinessID: bizID, RoleID: roleID, ExpiresAt: f.now.Add(time.Hour), CreatedBy: inviterID, CreatedAt: f.now.Add(-time.Hour),
 				}, nil)
-				f.memRepo.On("GetByBusinessUser", mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
+				f.memRepo.On("GetByBusinessUserInTx", mock.Anything, mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
 				f.memRepo.On("Insert", mock.Anything, mock.Anything, mock.AnythingOfType("*domain.BusinessMember")).Return(nil)
 				f.invRepo.On("MarkAcceptedInTx", mock.Anything, mock.Anything, invID, userID).Return(nil)
 				f.mockPool.ExpectCommit()
@@ -692,12 +700,17 @@ func TestInvitationsHandler_Accept_HappyPath_InvalidateAfterCommit(t *testing.T)
 	inviterID := uuid.New()
 
 	f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+	var readTx pgx.Tx
+	f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, computeTokenHash("happy")).Run(func(args mock.Arguments) {
+		readTx = args.Get(1).(pgx.Tx)
+		require.NotNil(t, readTx)
+	}).Return(&domain.Invitation{
 		ID: invID, BusinessID: bizID, RoleID: roleID, ExpiresAt: f.now.Add(time.Hour), CreatedBy: inviterID, CreatedAt: f.now.Add(-time.Hour),
 	}, nil)
-	f.memRepo.On("GetByBusinessUser", mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
-	f.memRepo.On("Insert", mock.Anything, mock.Anything, mock.AnythingOfType("*domain.BusinessMember")).Return(nil)
-	f.invRepo.On("MarkAcceptedInTx", mock.Anything, mock.Anything, invID, userID).Return(nil)
+	sameTx := mock.MatchedBy(func(tx pgx.Tx) bool { return tx == readTx })
+	f.memRepo.On("GetByBusinessUserInTx", mock.Anything, sameTx, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
+	f.memRepo.On("Insert", mock.Anything, sameTx, mock.AnythingOfType("*domain.BusinessMember")).Return(nil)
+	f.invRepo.On("MarkAcceptedInTx", mock.Anything, sameTx, invID, userID).Return(nil)
 	f.mockPool.ExpectCommit()
 	f.inv.On("InvalidateMember", bizID, userID).Return()
 
@@ -722,10 +735,10 @@ func TestInvitationsHandler_Accept_CommitFails_NoInvalidate(t *testing.T) {
 	invID := uuid.New()
 
 	f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+	f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 		ID: invID, BusinessID: bizID, RoleID: roleID, ExpiresAt: f.now.Add(time.Hour), CreatedBy: uuid.New(), CreatedAt: f.now.Add(-time.Hour),
 	}, nil)
-	f.memRepo.On("GetByBusinessUser", mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
+	f.memRepo.On("GetByBusinessUserInTx", mock.Anything, mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
 	f.memRepo.On("Insert", mock.Anything, mock.Anything, mock.AnythingOfType("*domain.BusinessMember")).Return(nil)
 	f.invRepo.On("MarkAcceptedInTx", mock.Anything, mock.Anything, invID, userID).Return(nil)
 	f.mockPool.ExpectCommit().WillReturnError(errors.New("commit failed"))
@@ -758,10 +771,10 @@ func TestInvitationsHandler_Accept_TokenNotLogged(t *testing.T) {
 	invID := uuid.New()
 
 	f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+	f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 		ID: invID, BusinessID: bizID, RoleID: roleID, ExpiresAt: f.now.Add(time.Hour), CreatedBy: uuid.New(), CreatedAt: f.now.Add(-time.Hour),
 	}, nil)
-	f.memRepo.On("GetByBusinessUser", mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
+	f.memRepo.On("GetByBusinessUserInTx", mock.Anything, mock.Anything, bizID, userID).Return(nil, domain.ErrMembershipNotFound)
 	f.memRepo.On("Insert", mock.Anything, mock.Anything, mock.AnythingOfType("*domain.BusinessMember")).Return(nil)
 	f.invRepo.On("MarkAcceptedInTx", mock.Anything, mock.Anything, invID, userID).Return(nil)
 	f.mockPool.ExpectCommit()
@@ -896,11 +909,11 @@ func TestInvitationsHandler_AcceptRemovedCreatorsOwnLinkCannotRestoreAuthority(t
 	f := newInvitationFixture(t)
 	userID, businessID, invitationID := uuid.New(), uuid.New(), uuid.New()
 	f.mockPool.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	f.invRepo.On("GetByTokenHash", mock.Anything, mock.Anything).Return(&domain.Invitation{
+	f.invRepo.On("GetByTokenHashInTx", mock.Anything, mock.Anything, mock.Anything).Return(&domain.Invitation{
 		ID: invitationID, BusinessID: businessID, RoleID: uuid.New(),
 		CreatedBy: userID, ExpiresAt: f.now.Add(time.Hour),
 	}, nil)
-	f.memRepo.On("GetByBusinessUser", mock.Anything, businessID, userID).
+	f.memRepo.On("GetByBusinessUserInTx", mock.Anything, mock.Anything, businessID, userID).
 		Return(nil, domain.ErrMembershipNotFound)
 	f.invRepo.On("MarkAcceptedInTx", mock.Anything, mock.Anything, invitationID, userID).
 		Run(func(mock.Arguments) {

@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,12 +11,26 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/vkapi"
 	"github.com/f1xgun/onevoice/services/api/internal/middleware"
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 )
+
+func vkTempTokenKey(businessID, userID uuid.UUID) string {
+	return fmt.Sprintf("vk_temp_token:%s:%s", businessID.String(), userID.String())
+}
+
+func (h *OAuthHandler) vkGet(ctx context.Context, endpoint string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	return h.httpClient.Do(req)
+}
 
 // GetVKAuthURL generates a classic VK OAuth authorization URL (PermIntegrationsConnect required).
 // Uses oauth.vk.com code flow (not VK ID / id.vk.com) — the resulting user
@@ -72,20 +87,10 @@ func (h *OAuthHandler) VKCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stateData, err := h.oauthService.ValidateState(r.Context(), state)
-	if err != nil {
-		slog.Warn("invalid VK OAuth state", "error", err)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
+	stateData := h.callbackState(w, r, state, a2a.AgentVK)
+	if stateData == nil {
 		return
 	}
-
-	if !csrfCookieMatches(r, stateData.Nonce) {
-		slog.Warn("VK OAuth CSRF cookie mismatch", "business_id", stateData.BusinessID)
-		h.clearOAuthCSRFCookie(w)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
-		return
-	}
-	h.clearOAuthCSRFCookie(w)
 
 	tokenEndpoint := fmt.Sprintf("%s/access_token?client_id=%s&client_secret=%s&redirect_uri=%s&code=%s",
 		h.vkTokenBaseURL(),
@@ -94,7 +99,7 @@ func (h *OAuthHandler) VKCallback(w http.ResponseWriter, r *http.Request) {
 		url.QueryEscape(h.cfg.VKRedirectURI),
 		url.QueryEscape(code),
 	)
-	resp, err := h.httpClient.Get(tokenEndpoint)
+	resp, err := h.vkGet(r.Context(), tokenEndpoint)
 	if err != nil {
 		slog.Error("VK token exchange failed", "error", redactURLErr(err))
 		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
@@ -102,7 +107,11 @@ func (h *OAuthHandler) VKCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
 	var tokenResp struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
@@ -122,7 +131,7 @@ func (h *OAuthHandler) VKCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	redisKey := fmt.Sprintf("vk_temp_token:%s", stateData.BusinessID.String())
+	redisKey := vkTempTokenKey(stateData.BusinessID, stateData.UserID)
 	if err := h.storeTempCreds(r.Context(), redisKey, []byte(tokenResp.AccessToken), tempOAuthCredsTTL); err != nil {
 		slog.Error("failed to store temp VK token", "error", err)
 		http.Redirect(w, r, "/integrations?error=internal", http.StatusFound)
@@ -152,7 +161,7 @@ func (h *OAuthHandler) VKCommunities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	redisKey := fmt.Sprintf("vk_temp_token:%s", bc.BusinessID.String())
+	redisKey := vkTempTokenKey(bc.BusinessID, bc.UserID)
 	tokenBytes, err := h.loadTempCreds(r.Context(), redisKey)
 	if err != nil {
 		slog.Warn("VK temp token not found or expired", "error", err)
@@ -164,7 +173,7 @@ func (h *OAuthHandler) VKCommunities(w http.ResponseWriter, r *http.Request) {
 	vkURL := fmt.Sprintf(vkapi.DefaultAPIBaseURL+"/method/groups.get?filter=admin&extended=1&fields=name,photo_50,screen_name,members_count&access_token=%s&v="+vkapi.APIVersion,
 		url.QueryEscape(token),
 	)
-	resp, err := h.httpClient.Get(vkURL)
+	resp, err := h.vkGet(r.Context(), vkURL)
 	if err != nil {
 		slog.Error("VK groups.get failed", "error", redactURLErr(err))
 		writeJSONError(w, http.StatusBadGateway, "failed to fetch communities")
@@ -172,7 +181,11 @@ func (h *OAuthHandler) VKCommunities(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to fetch communities")
+		return
+	}
 	var vkResp struct {
 		Response struct {
 			Items []struct {
@@ -262,20 +275,10 @@ func (h *OAuthHandler) VKCommunityCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	stateData, err := h.oauthService.ValidateState(r.Context(), state)
-	if err != nil {
-		slog.Warn("invalid VK community OAuth state", "error", err)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
+	stateData := h.callbackState(w, r, state, a2a.AgentVK)
+	if stateData == nil {
 		return
 	}
-
-	if !csrfCookieMatches(r, stateData.Nonce) {
-		slog.Warn("VK community OAuth CSRF cookie mismatch", "business_id", stateData.BusinessID)
-		h.clearOAuthCSRFCookie(w)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
-		return
-	}
-	h.clearOAuthCSRFCookie(w)
 
 	tokenURL := fmt.Sprintf(h.vkTokenBaseURL()+"/access_token?client_id=%s&client_secret=%s&redirect_uri=%s&code=%s",
 		url.QueryEscape(h.cfg.VKClientID),
@@ -283,7 +286,7 @@ func (h *OAuthHandler) VKCommunityCallback(w http.ResponseWriter, r *http.Reques
 		url.QueryEscape(h.cfg.VKCommunityRedirectURI()),
 		url.QueryEscape(code),
 	)
-	resp, err := h.httpClient.Get(tokenURL)
+	resp, err := h.vkGet(r.Context(), tokenURL)
 	if err != nil {
 		slog.Error("VK community token exchange failed", "error", redactURLErr(err))
 		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
@@ -291,7 +294,11 @@ func (h *OAuthHandler) VKCommunityCallback(w http.ResponseWriter, r *http.Reques
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
 
 	var tokenResp struct {
 		Groups []struct {
@@ -322,7 +329,7 @@ func (h *OAuthHandler) VKCommunityCallback(w http.ResponseWriter, r *http.Reques
 	group := tokenResp.Groups[0]
 	groupIDStr := strconv.FormatInt(group.GroupID, 10)
 
-	redisKey := fmt.Sprintf("vk_temp_token:%s", stateData.BusinessID.String())
+	redisKey := vkTempTokenKey(stateData.BusinessID, stateData.UserID)
 	userTokenBytes, _ := h.loadTempCreds(r.Context(), redisKey)
 	userToken := string(userTokenBytes)
 

@@ -27,6 +27,7 @@ import (
 
 // Mock IntegrationRepository
 type mockIntegrationRepository struct {
+	replaceFunc                       func(context.Context, []uuid.UUID, *domain.Integration) error
 	createFunc                        func(ctx context.Context, integration *domain.Integration) error
 	getByIDFunc                       func(ctx context.Context, id uuid.UUID) (*domain.Integration, error)
 	getByBusinessAndPlatformFunc      func(ctx context.Context, businessID uuid.UUID, platform string) (*domain.Integration, error)
@@ -49,6 +50,13 @@ func (m *mockIntegrationRepository) Create(ctx context.Context, integration *dom
 		return m.createFunc(ctx, integration)
 	}
 	return nil
+}
+
+func (m *mockIntegrationRepository) Replace(ctx context.Context, ids []uuid.UUID, integration *domain.Integration) error {
+	if m.replaceFunc != nil {
+		return m.replaceFunc(ctx, ids, integration)
+	}
+	return errors.New("unexpected integration replacement")
 }
 
 func (m *mockIntegrationRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Integration, error) {
@@ -705,56 +713,76 @@ func TestConnect_ForwardsParsedFormat(t *testing.T) {
 	assert.Empty(t, details.ParsedFormat)
 }
 
-// TestConnect_IdempotentReconnect_SoftDeletesExistingRow — reconnecting the
-// same channel must retire the live row first (so the partial-unique index
-// lets the fresh active row replace a token_expired one), then create anew.
-func TestConnect_IdempotentReconnect_SoftDeletesExistingRow(t *testing.T) {
-	ctx := context.Background()
-	enc := testEncryptor(t)
+func TestConnect_ReplacesBeforeInvalidatingTokens(t *testing.T) {
+	businessID, priorID := uuid.New(), uuid.New()
+	for _, replaceErr := range []error{nil, domain.ErrIntegrationExists} {
+		nats := &stubNATSPublisher{}
+		replaced := false
+		repo := &mockIntegrationRepository{
+			getByBusinessPlatformExternalFunc: func(context.Context, uuid.UUID, string, string) (*domain.Integration, error) {
+				return &domain.Integration{ID: priorID, Status: domain.IntegrationStatusTokenExpired}, nil
+			},
+			replaceFunc: func(_ context.Context, ids []uuid.UUID, row *domain.Integration) error {
+				require.Empty(t, nats.published)
+				require.Equal(t, []uuid.UUID{priorID}, ids)
+				require.NotEqual(t, priorID, row.ID)
+				require.NotEmpty(t, row.EncryptedAccessToken)
+				require.Equal(t, domain.IntegrationStatusActive, row.Status)
+				replaced = true
+				return replaceErr
+			},
+		}
+		svc := WithNATSPublisher(NewIntegrationService(repo, testKMSEnvelope(t), nil, nil, audit.Nop()), nats)
+		_, err := svc.Connect(context.Background(), ConnectParams{
+			BusinessID: businessID, Platform: a2a.AgentVK, ExternalID: "group", AccessToken: "fresh",
+		})
+		require.True(t, replaced)
+		if replaceErr != nil {
+			require.ErrorIs(t, err, replaceErr)
+			require.Empty(t, nats.published)
+			continue
+		}
+		require.NoError(t, err)
+		require.Len(t, nats.published, 1)
+		require.Equal(t, "integrations.revoked.vk."+businessID.String(), nats.published[0].subject)
+	}
+}
 
+type failingIntegrationKMS struct{ *kmsfake.FakeKMSEncrypter }
+
+func (failingIntegrationKMS) Encrypt(context.Context, []byte, []byte) (ciphertext []byte, versionID string, err error) {
+	return nil, "", errors.New("KMS unavailable")
+}
+
+func TestIntegration_EncryptionFailurePreservesExistingRow(t *testing.T) {
 	businessID := uuid.New()
-	externalID := "ext_telegram_reconnect"
-	existingID := uuid.New()
-
-	var softDeletedID uuid.UUID
-	var created bool
 	repo := &mockIntegrationRepository{
-		getByBusinessPlatformExternalFunc: func(_ context.Context, bid uuid.UUID, plat, extID string) (*domain.Integration, error) {
-			if bid == businessID && plat == "telegram" && extID == externalID {
-				return &domain.Integration{
-					ID:         existingID,
-					BusinessID: businessID,
-					Platform:   "telegram",
-					ExternalID: externalID,
-					Status:     domain.IntegrationStatusTokenExpired,
-				}, nil
-			}
-			return nil, domain.ErrIntegrationNotFound
+		getByBusinessPlatformExternalFunc: func(context.Context, uuid.UUID, string, string) (*domain.Integration, error) {
+			return &domain.Integration{ID: uuid.New(), BusinessID: businessID}, nil
 		},
-		softDeleteFunc: func(_ context.Context, id uuid.UUID) error {
-			softDeletedID = id
+		softDeleteFunc: func(context.Context, uuid.UUID) error {
+			t.Fatal("soft delete before encryption")
 			return nil
 		},
-		createFunc: func(_ context.Context, integration *domain.Integration) error {
-			created = true
-			assert.Equal(t, domain.IntegrationStatusActive, integration.Status)
+		createFunc: func(context.Context, *domain.Integration) error {
+			t.Fatal("create before encryption")
+			return nil
+		},
+		replaceFunc: func(context.Context, []uuid.UUID, *domain.Integration) error {
+			t.Fatal("replace before encryption")
 			return nil
 		},
 	}
-
-	svc := NewIntegrationService(repo, testEnvelope(t, enc), nil, nil, audit.Nop())
-	result, err := svc.Connect(ctx, ConnectParams{
-		BusinessID:  businessID,
-		Platform:    "telegram",
-		ExternalID:  externalID,
-		AccessToken: "fresh_token",
+	env := crypto.NewEnvelope(failingIntegrationKMS{}, nil, "kms-key", nil)
+	svc := NewIntegrationService(repo, env, nil, nil, audit.Nop())
+	_, err := svc.Connect(context.Background(), ConnectParams{
+		BusinessID: businessID, Platform: a2a.AgentVK, ExternalID: "group", AccessToken: "fresh",
 	})
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, existingID, softDeletedID, "the existing live row must be soft-deleted before create")
-	assert.True(t, created, "a fresh active row must be created")
-	assert.Equal(t, domain.IntegrationStatusActive, result.Status)
+	require.ErrorContains(t, err, "KMS unavailable")
+	_, err = svc.SetSharedSession(context.Background(), SharedSessionParams{
+		SharedBusinessID: businessID, Platform: a2a.AgentYandexBusiness, Credential: "fresh",
+	})
+	require.ErrorContains(t, err, "KMS unavailable")
 }
 
 // TestConnect_NoExistingRow_SkipsSoftDelete — a first-time connect (no live
@@ -858,7 +886,7 @@ func TestConnect_SameTenantReconnectNotBlockedByClaimGuard(t *testing.T) {
 			}
 			return nil, domain.ErrIntegrationNotFound
 		},
-		createFunc: func(_ context.Context, _ *domain.Integration) error {
+		replaceFunc: func(_ context.Context, _ []uuid.UUID, _ *domain.Integration) error {
 			created = true
 			return nil
 		},

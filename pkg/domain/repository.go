@@ -71,6 +71,8 @@ type ContentTemplateRepository interface {
 // IntegrationRepository persists per-business platform integrations.
 type IntegrationRepository interface {
 	Create(ctx context.Context, integration *Integration) error
+	// Replace retires the previous rows and inserts their successor atomically.
+	Replace(ctx context.Context, retireIDs []uuid.UUID, integration *Integration) error
 	GetByID(ctx context.Context, id uuid.UUID) (*Integration, error)
 	GetByBusinessAndPlatform(ctx context.Context, businessID uuid.UUID, platform string) (*Integration, error)
 	ListByBusinessID(ctx context.Context, businessID uuid.UUID) ([]Integration, error)
@@ -200,6 +202,7 @@ type BusinessMembershipRepository interface {
 	Insert(ctx context.Context, tx pgx.Tx, m *BusinessMember) error
 
 	GetByBusinessUser(ctx context.Context, businessID, userID uuid.UUID) (*BusinessMember, error)
+	GetByBusinessUserInTx(ctx context.Context, tx pgx.Tx, businessID, userID uuid.UUID) (*BusinessMember, error)
 
 	ListByBusiness(ctx context.Context, businessID uuid.UUID) ([]BusinessMember, error)
 	ListByUser(ctx context.Context, userID uuid.UUID) ([]BusinessMember, error)
@@ -272,6 +275,7 @@ type InvitationRepository interface {
 	// CreateInTx + CountPendingByBusinessInTx hold under Serializable for the 20-pending cap.
 	CreateInTx(ctx context.Context, tx pgx.Tx, inv *Invitation) error
 	GetByTokenHash(ctx context.Context, tokenHash string) (*Invitation, error)
+	GetByTokenHashInTx(ctx context.Context, tx pgx.Tx, tokenHash string) (*Invitation, error)
 	ListPendingByBusiness(ctx context.Context, businessID uuid.UUID) ([]Invitation, error)
 	CountPendingByBusiness(ctx context.Context, businessID uuid.UUID) (int, error)
 	CountPendingByBusinessInTx(ctx context.Context, tx pgx.Tx, businessID uuid.UUID) (int, error)

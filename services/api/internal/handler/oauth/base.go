@@ -53,6 +53,8 @@ const (
 // radius if a token is stolen pre-binding.
 const tempOAuthCredsTTL = 5 * time.Minute
 
+const maxOAuthResponseBytes = 1 << 20
+
 // oauthCSRFCookieName carries the per-flow nonce that binds an OAuth callback
 // to the browser that requested the authorization URL (double-submit cookie).
 const oauthCSRFCookieName = "oauth_csrf"
@@ -314,6 +316,20 @@ func (h *OAuthHandler) clearOAuthCSRFCookie(w http.ResponseWriter) {
 	})
 }
 
+// callbackState binds the single-use state to both the provider and the initiating browser.
+func (h *OAuthHandler) callbackState(w http.ResponseWriter, r *http.Request, state, platform string) *service.OAuthStateData {
+	data, err := h.oauthService.ValidateState(r.Context(), state)
+	if err == nil && data != nil {
+		h.clearOAuthCSRFCookie(w)
+		if data.Platform == platform && csrfCookieMatches(r, data.Nonce) {
+			return data
+		}
+	}
+	slog.WarnContext(r.Context(), "invalid OAuth state or CSRF cookie", "platform", platform, "error", err)
+	http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
+	return nil
+}
+
 // csrfCookieMatches reports whether the request carries an oauth_csrf cookie
 // equal to the nonce stored in the state. A missing or mismatched cookie means
 // the callback was not reached by the browser that started the flow.
@@ -377,6 +393,7 @@ type googleTempData struct {
 	AccessToken  string              `json:"access_token"`
 	RefreshToken string              `json:"refresh_token"`
 	ExpiresIn    int64               `json:"expires_in"`
+	ExpiresAt    time.Time           `json:"expires_at,omitempty"`
 	BusinessID   string              `json:"business_id"`
 	Locations    []googleLocationRef `json:"locations"`
 }

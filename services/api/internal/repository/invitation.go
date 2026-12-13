@@ -126,6 +126,14 @@ func (r *invitationRepository) wrapInsertError(execErr error) error {
 // by hash equality on the unique index, so the compare is structurally
 // guaranteed to succeed on every successful lookup.
 func (r *invitationRepository) GetByTokenHash(ctx context.Context, tokenHash string) (*domain.Invitation, error) {
+	return r.getByTokenHash(ctx, r.pool, tokenHash)
+}
+
+func (r *invitationRepository) GetByTokenHashInTx(ctx context.Context, tx pgx.Tx, tokenHash string) (*domain.Invitation, error) {
+	return r.getByTokenHash(ctx, tx, tokenHash)
+}
+
+func (r *invitationRepository) getByTokenHash(ctx context.Context, db pgxPool, tokenHash string) (*domain.Invitation, error) {
 	sql, args, err := r.sb.
 		Select("id", "business_id", "role_id", "token_hash", "expires_at",
 			"accepted_at", "accepted_by", "revoked_at", "created_by", "created_at").
@@ -135,7 +143,7 @@ func (r *invitationRepository) GetByTokenHash(ctx context.Context, tokenHash str
 	if err != nil {
 		return nil, fmt.Errorf("build select invitation by hash: %w", err)
 	}
-	inv, scanErr := scanInvitation(r.pool.QueryRow(ctx, sql, args...))
+	inv, scanErr := scanInvitation(db.QueryRow(ctx, sql, args...))
 	if scanErr != nil {
 		if errors.Is(scanErr, pgx.ErrNoRows) {
 			return nil, domain.ErrInvitationNotFound

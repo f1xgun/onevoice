@@ -430,7 +430,7 @@ func (h *InvitationsHandler) Accept(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	inv, err := h.invitationRepo.GetByTokenHash(r.Context(), hash)
+	inv, err := h.invitationRepo.GetByTokenHashInTx(r.Context(), tx, hash)
 	if err != nil {
 		writeInvitationStateError(w, err)
 		return
@@ -448,7 +448,7 @@ func (h *InvitationsHandler) Accept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := h.membershipRepo.GetByBusinessUser(r.Context(), inv.BusinessID, userID)
+	existing, err := h.membershipRepo.GetByBusinessUserInTx(r.Context(), tx, inv.BusinessID, userID)
 	if err != nil && !errors.Is(err, domain.ErrMembershipNotFound) {
 		writeAuthzInvariantError(r.Context(), w, "accept.membership_check", err)
 		return

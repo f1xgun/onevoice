@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,9 +24,10 @@ import (
 
 // JWT token expiry durations.
 const (
-	AccessTokenExpiry     = 15 * time.Minute
-	RefreshTokenExpiry    = 7 * 24 * time.Hour
-	refreshTokenKeyPrefix = "onevoice:auth:refresh_token:" //nolint:gosec // not a credential, just a Redis key prefix
+	AccessTokenExpiry       = 15 * time.Minute
+	RefreshTokenExpiry      = 7 * 24 * time.Hour
+	refreshTokenKeyPrefix   = "onevoice:auth:refresh_token:" //nolint:gosec // not a credential, just a Redis key prefix
+	refreshSessionVerPrefix = "onevoice:auth:refresh_ver:"
 	// refreshTokenScanBatch is the SCAN page size for the refresh-token wipe —
 	// 256 balances roundtrips vs per-page work (Redis recommends 100-1000).
 	refreshTokenScanBatch int64 = 256
@@ -287,6 +289,54 @@ func purgeEligible(user *domain.User) bool {
 	return !time.Now().Before(graceEnd)
 }
 
+func formatRefreshValue(userID uuid.UUID, ver int64) string {
+	return userID.String() + ":" + strconv.FormatInt(ver, 10)
+}
+
+func parseRefreshValue(raw string) (userID string, ver int64, err error) {
+	userID, rawVer, versioned := strings.Cut(raw, ":")
+	if !versioned {
+		return userID, 0, nil // Legacy bindings predate the first password rotation.
+	}
+	ver, err = strconv.ParseInt(rawVer, 10, 64)
+	if err != nil || ver < 0 {
+		return "", 0, domain.ErrInvalidToken
+	}
+	return userID, ver, nil
+}
+
+func getRefreshSessionVersion(ctx context.Context, rdb *redis.Client, userID uuid.UUID) (int64, error) {
+	ver, err := rdb.Get(ctx, refreshSessionVerPrefix+userID.String()).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read refresh session version: %w", err)
+	}
+	return ver, nil
+}
+
+// A password rotation between the initial version check and SET must win.
+var storeRefreshIfVersionScript = redis.NewScript(`
+if tonumber(redis.call('GET', KEYS[1]) or '0') ~= tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', tonumber(ARGV[3]))
+return 1
+`)
+
+func (s *userService) storeRefreshIfVersion(ctx context.Context, userID, tokenID uuid.UUID, ver int64) error {
+	keys := []string{refreshSessionVerPrefix + userID.String(), refreshTokenKeyPrefix + tokenID.String()}
+	stored, err := storeRefreshIfVersionScript.Run(ctx, s.redis, keys, ver, formatRefreshValue(userID, ver), RefreshTokenExpiry.Milliseconds()).Int()
+	if err != nil {
+		return fmt.Errorf("store refresh token: %w", err)
+	}
+	if stored == 0 {
+		return domain.ErrInvalidToken
+	}
+	return nil
+}
+
 // Login authenticates user and issues access and refresh tokens. The lookup is
 // deletion-aware so a soft-deleted user still inside the restore grace window
 // can authenticate to reach the restore endpoint; a purge-eligible (past-grace)
@@ -323,10 +373,12 @@ func (s *userService) Login(ctx context.Context, email, password string) (user *
 		return nil, "", "", fmt.Errorf("generate refresh token: %w", err)
 	}
 
-	key := refreshTokenKeyPrefix + tokenID.String()
-	err = s.redis.Set(ctx, key, user.ID.String(), RefreshTokenExpiry).Err()
+	ver, err := getRefreshSessionVersion(ctx, s.redis, user.ID)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("store refresh token: %w", err)
+		return nil, "", "", err
+	}
+	if err := s.storeRefreshIfVersion(ctx, user.ID, tokenID, ver); err != nil {
+		return nil, "", "", err
 	}
 
 	return sanitizeUser(user), accessToken, refreshToken, nil
@@ -352,7 +404,7 @@ func (s *userService) RefreshToken(ctx context.Context, refreshToken string) (us
 	}
 
 	oldKey := refreshTokenKeyPrefix + claims.TokenID.String()
-	userID, err := s.redis.GetDel(ctx, oldKey).Result()
+	raw, err := s.redis.GetDel(ctx, oldKey).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, "", "", domain.ErrInvalidToken
@@ -360,7 +412,15 @@ func (s *userService) RefreshToken(ctx context.Context, refreshToken string) (us
 		return nil, "", "", fmt.Errorf("validate refresh token: %w", err)
 	}
 
-	if userID != claims.UserID.String() {
+	storedUserID, storedVer, err := parseRefreshValue(raw)
+	if err != nil || storedUserID != claims.UserID.String() {
+		return nil, "", "", domain.ErrInvalidToken
+	}
+	currentVer, err := getRefreshSessionVersion(ctx, s.redis, claims.UserID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if storedVer != currentVer {
 		return nil, "", "", domain.ErrInvalidToken
 	}
 
@@ -386,10 +446,8 @@ func (s *userService) RefreshToken(ctx context.Context, refreshToken string) (us
 		return nil, "", "", fmt.Errorf("generate refresh token: %w", err)
 	}
 
-	newKey := refreshTokenKeyPrefix + newTokenID.String()
-	err = s.redis.Set(ctx, newKey, user.ID.String(), RefreshTokenExpiry).Err()
-	if err != nil {
-		return nil, "", "", fmt.Errorf("store refresh token: %w", err)
+	if err := s.storeRefreshIfVersion(ctx, user.ID, newTokenID, storedVer); err != nil {
+		return nil, "", "", err
 	}
 
 	return sanitizeUser(user), accessToken, newRefreshToken, nil
@@ -496,12 +554,15 @@ func (s *userService) ChangePassword(ctx context.Context, userID uuid.UUID, curr
 	return nil
 }
 
-// wipeRefreshTokensForUser deletes every refresh-token Redis key whose value is
-// the target userID. Uses SCAN (not KEYS — KEYS blocks Redis in production).
-// Shared by the password-change and password-reset flows so a credential
-// rotation invalidates every outstanding session regardless of entry point.
+// wipeRefreshTokensForUser revokes outstanding sessions in one operation.
+// The subsequent best-effort SCAN only reclaims stale keys. A login that
+// already observed the new generation must survive this cleanup.
 func wipeRefreshTokensForUser(ctx context.Context, rdb *redis.Client, userID uuid.UUID) error {
 	target := userID.String()
+	newVer, err := rdb.Incr(ctx, refreshSessionVerPrefix+target).Result()
+	if err != nil {
+		return fmt.Errorf("increment refresh session version: %w", err)
+	}
 	var cursor uint64
 	var toDelete []string
 	for {
@@ -517,7 +578,10 @@ func wipeRefreshTokensForUser(ctx context.Context, rdb *redis.Client, userID uui
 			if err != nil {
 				return fmt.Errorf("get %s: %w", k, err)
 			}
-			if val == target {
+			if val == target || strings.HasPrefix(val, target+":") {
+				if _, ver, err := parseRefreshValue(val); err == nil && ver >= newVer {
+					continue
+				}
 				toDelete = append(toDelete, k)
 			}
 		}

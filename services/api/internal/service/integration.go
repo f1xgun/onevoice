@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -529,6 +530,7 @@ func (s *integrationService) Connect(ctx context.Context, params ConnectParams) 
 		return nil, err
 	}
 
+	var retireIDs []uuid.UUID
 	if params.ExternalID != "" {
 		if _, err := s.checkClaim(ctx, params.BusinessID, params.Platform, params.ExternalID); err != nil {
 			return nil, err
@@ -548,11 +550,8 @@ func (s *integrationService) Connect(ctx context.Context, params ConnectParams) 
 			return nil, fmt.Errorf("lookup existing integration: %w", lookupErr)
 		}
 		for _, row := range []*domain.Integration{existing, legacy} {
-			if row == nil {
-				continue
-			}
-			if delErr := s.repo.SoftDelete(ctx, row.ID); delErr != nil && !errors.Is(delErr, domain.ErrIntegrationNotFound) {
-				return nil, fmt.Errorf("retire existing integration: %w", delErr)
+			if row != nil && row.ID != uuid.Nil && !slices.Contains(retireIDs, row.ID) {
+				retireIDs = append(retireIDs, row.ID)
 			}
 		}
 	}
@@ -603,11 +602,16 @@ func (s *integrationService) Connect(ctx context.Context, params ConnectParams) 
 		UserTokenExpiresAt:       params.UserTokenExpires,
 	}
 
-	if err := s.repo.Create(ctx, integration); err != nil {
+	if len(retireIDs) > 0 {
+		err = s.repo.Replace(ctx, retireIDs, integration)
+	} else {
+		err = s.repo.Create(ctx, integration)
+	}
+	if err != nil {
 		return nil, err
 	}
 
-	if integration.Platform == a2a.AgentTelegram {
+	if len(retireIDs) > 0 || integration.Platform == a2a.AgentTelegram {
 		s.invalidateTokens(ctx, integration)
 	}
 	audit.LogIntegrationConnected(ctx, s.audit, params.BusinessID, params.ActorID, integration.ID, params.Platform, params.ExternalID, params.ActorIP, params.UserAgent, params.ParsedFormat)
@@ -639,14 +643,12 @@ func (s *integrationService) SetSharedSession(ctx context.Context, params Shared
 	externalID := tools.YandexSharedRepExternalID
 
 	existing, lookupErr := s.repo.GetByBusinessPlatformExternal(ctx, params.SharedBusinessID, params.Platform, externalID)
-	switch {
-	case lookupErr == nil:
-		if delErr := s.repo.SoftDelete(ctx, existing.ID); delErr != nil && !errors.Is(delErr, domain.ErrIntegrationNotFound) {
-			return nil, fmt.Errorf("retire existing shared session: %w", delErr)
-		}
-	case errors.Is(lookupErr, domain.ErrIntegrationNotFound):
-	default:
+	if lookupErr != nil && !errors.Is(lookupErr, domain.ErrIntegrationNotFound) {
 		return nil, fmt.Errorf("lookup existing shared session: %w", lookupErr)
+	}
+	var retireIDs []uuid.UUID
+	if existing != nil && existing.ID != uuid.Nil {
+		retireIDs = append(retireIDs, existing.ID)
 	}
 
 	integrationID := uuid.New()
@@ -676,10 +678,18 @@ func (s *integrationService) SetSharedSession(ctx context.Context, params Shared
 		},
 	}
 
-	if err := s.repo.Create(ctx, integration); err != nil {
+	if len(retireIDs) > 0 {
+		err = s.repo.Replace(ctx, retireIDs, integration)
+	} else {
+		err = s.repo.Create(ctx, integration)
+	}
+	if err != nil {
 		return nil, err
 	}
 
+	if len(retireIDs) > 0 {
+		s.invalidateTokens(ctx, integration)
+	}
 	audit.LogIntegrationConnected(ctx, s.audit, params.SharedBusinessID, uuid.Nil, integration.ID, params.Platform, externalID, params.ActorIP, params.UserAgent, ParsedFormatAccessToken)
 
 	return integration, nil

@@ -317,7 +317,7 @@ func TestUserService_Login(t *testing.T) {
 
 		val, err := redisClient.Get(ctx, "onevoice:auth:refresh_token:"+refreshClaims.TokenID.String()).Result()
 		require.NoError(t, err)
-		assert.Equal(t, existingUser.ID.String(), val)
+		assert.Equal(t, existingUser.ID.String()+":0", val)
 
 		ttl, err := redisClient.TTL(ctx, "onevoice:auth:refresh_token:"+refreshClaims.TokenID.String()).Result()
 		require.NoError(t, err)
@@ -409,7 +409,7 @@ func TestUserService_Login(t *testing.T) {
 		assert.Nil(t, user)
 		assert.Empty(t, accessToken)
 		assert.Empty(t, refreshToken)
-		assert.Contains(t, err.Error(), "store refresh token")
+		assert.Contains(t, err.Error(), "read refresh session version")
 	})
 }
 
@@ -491,7 +491,7 @@ func TestUserService_RefreshToken(t *testing.T) {
 
 		val, err := redisClient.Get(ctx, "onevoice:auth:refresh_token:"+newClaims.TokenID.String()).Result()
 		require.NoError(t, err)
-		assert.Equal(t, userID.String(), val)
+		assert.Equal(t, userID.String()+":0", val)
 	})
 
 	t.Run("invalid token format", func(t *testing.T) {
@@ -1303,13 +1303,13 @@ func TestUserService_ChangePassword_WipesRefreshTokens(t *testing.T) {
 			}
 			return nil, domain.ErrUserNotFound
 		},
-		updateFunc: func(_ context.Context, _ *domain.User) error { return nil },
+		getByEmailFunc: func(context.Context, string) (*domain.User, error) { return user, nil },
 	}
 	svc, _ := NewUserService(repo, redisClient, jwtSecret)
 
 	for i := 0; i < 3; i++ {
 		require.NoError(t, redisClient.Set(ctx,
-			fmt.Sprintf("%st-%d", refreshTokenKeyPrefix, i), userID.String(), time.Hour).Err())
+			fmt.Sprintf("%st-%d", refreshTokenKeyPrefix, i), formatRefreshValue(userID, 0), time.Hour).Err())
 	}
 	require.NoError(t, redisClient.Set(ctx,
 		refreshTokenKeyPrefix+"o-0", otherID.String(), time.Hour).Err())
@@ -1323,6 +1323,26 @@ func TestUserService_ChangePassword_WipesRefreshTokens(t *testing.T) {
 	val, gerr := redisClient.Get(ctx, refreshTokenKeyPrefix+"o-0").Result()
 	require.NoError(t, gerr)
 	require.Equal(t, otherID.String(), val, "other user's refresh token must survive")
+
+	require.Equal(t, "1", redisClient.Get(ctx, refreshSessionVerPrefix+userID.String()).Val())
+	// Simulate a legacy binding missed by SCAN.
+	legacy := signRefreshToken(t, ctx, redisClient, jwtSecret, userID)
+	_, _, _, err = svc.RefreshToken(ctx, legacy)
+	require.ErrorIs(t, err, domain.ErrInvalidToken)
+
+	_, _, fresh, err := svc.Login(ctx, user.Email, "Qw8#vR2-nL5t")
+	require.NoError(t, err)
+	keys, err := redisClient.Keys(ctx, refreshTokenKeyPrefix+"*").Result()
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	for _, key := range keys {
+		if key != refreshTokenKeyPrefix+"o-0" {
+			require.Equal(t, userID.String()+":1", redisClient.Get(ctx, key).Val())
+		}
+	}
+	_, _, rotated, err := svc.RefreshToken(ctx, fresh)
+	require.NoError(t, err)
+	require.NotEmpty(t, rotated)
 }
 
 func TestUserService_NormalizesEmail(t *testing.T) {
@@ -1343,4 +1363,48 @@ func TestUserService_NormalizesEmail(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = svc.Login(context.Background(), "  OWNER@example.COM  ", "Zx9!mK7-qP2w")
 	require.ErrorIs(t, err, domain.ErrInvalidCredentials)
+}
+
+// Run the password operation inside the refresh lookup, after GETDEL and the
+// version check but before the replacement is stored. No timing assumptions.
+func assertRefreshLosesRace(t *testing.T, rdb *redis.Client, user *domain.User, rotatePassword func()) {
+	t.Helper()
+	ctx := context.Background()
+	const secret = "test-secret-must-be-32bytes-ok!!"
+	lookup := false
+	repo := &mockUserRepository{
+		getByIDFunc: func(context.Context, uuid.UUID) (*domain.User, error) {
+			lookup = true
+			require.Empty(t, rdb.Keys(ctx, refreshTokenKeyPrefix+"*").Val())
+			rotatePassword()
+			return user, nil
+		},
+	}
+	svc, err := NewUserService(repo, rdb, secret)
+	require.NoError(t, err)
+	token := signRefreshToken(t, ctx, rdb, secret, user.ID)
+	_, access, refresh, err := svc.RefreshToken(ctx, token)
+	require.True(t, lookup)
+	require.ErrorIs(t, err, domain.ErrInvalidToken)
+	require.Empty(t, access)
+	require.Empty(t, refresh)
+	require.Equal(t, "1", rdb.Get(ctx, refreshSessionVerPrefix+user.ID.String()).Val())
+	keys, err := rdb.Keys(ctx, refreshTokenKeyPrefix+"*").Result()
+	require.NoError(t, err)
+	require.Empty(t, keys)
+}
+
+func TestRefreshToken_ChangePasswordDuringRotation(t *testing.T) {
+	rdb, _ := setupRedis(t)
+	hash, err := bcrypt.GenerateFromPassword([]byte("Zx9!mK7-qP2w"), bcrypt.MinCost)
+	require.NoError(t, err)
+	user := &domain.User{ID: uuid.New(), PasswordHash: string(hash)}
+	repo := &mockUserRepository{
+		getByIDFunc: func(context.Context, uuid.UUID) (*domain.User, error) { return user, nil },
+	}
+	svc, err := NewUserService(repo, rdb, "test-secret-must-be-32bytes-ok!!")
+	require.NoError(t, err)
+	assertRefreshLosesRace(t, rdb, user, func() {
+		require.NoError(t, svc.ChangePassword(context.Background(), user.ID, "Zx9!mK7-qP2w", "Qw8#vR2-nL5t"))
+	})
 }

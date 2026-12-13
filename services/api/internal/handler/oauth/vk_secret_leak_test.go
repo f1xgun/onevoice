@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -190,7 +189,7 @@ func TestVKCommunities_TransportError_NoAccessTokenLeak(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	redisClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
-	if err := redisClient.Set(context.Background(), fmt.Sprintf("vk_temp_token:%s", businessID.String()), userToken, 0).Err(); err != nil {
+	if err := redisClient.Set(context.Background(), vkTempTokenKey(businessID, userID), userToken, 0).Err(); err != nil {
 		t.Fatalf("failed to seed temp token: %v", err)
 	}
 

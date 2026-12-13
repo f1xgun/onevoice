@@ -442,3 +442,22 @@ func TestBusinessMembershipRepository_DeleteInTx_NilTx(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tx is required")
 }
+
+func TestGetByBusinessUserInTx_UsesSuppliedTransaction(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxmock.NewPool()
+	require.NoError(t, err)
+	defer pool.Close()
+	pool.ExpectBegin()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	pool.ExpectQuery(`SELECT .+ FROM business_members WHERE`).
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnError(pgx.ErrNoRows)
+	pool.ExpectRollback()
+
+	// A nil repository pool makes any second connection attempt fail.
+	_, err = NewBusinessMembershipRepository(nil).GetByBusinessUserInTx(ctx, tx, uuid.New(), uuid.New())
+	require.ErrorIs(t, err, domain.ErrMembershipNotFound)
+	require.NoError(t, tx.Rollback(ctx))
+	require.NoError(t, pool.ExpectationsWereMet())
+}

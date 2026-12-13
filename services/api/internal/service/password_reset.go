@@ -57,7 +57,7 @@ type UserRepoForReset interface {
 // PasswordResetService owns the no-enumeration password recovery flow.
 // See docs/services/password-reset.md.
 type PasswordResetService struct {
-	pool      *pgxpool.Pool
+	pool      RegisterTxPool
 	tokenRepo *repository.PasswordResetTokenRepository
 	userRepo  UserRepoForReset
 	outbox    *repository.EmailOutboxRepository
@@ -213,7 +213,7 @@ func (s *PasswordResetService) ConfirmReset(ctx context.Context, plaintextToken,
 		return fmt.Errorf("password reset: tx commit: %w", err)
 	}
 
-	if err := s.wipeRefreshTokens(ctx, userID); err != nil {
+	if err := wipeRefreshTokensForUser(ctx, s.redis, userID); err != nil {
 		slog.ErrorContext(ctx, "password reset: wipe refresh tokens", "error", err, "user_id", userID)
 	}
 
@@ -245,13 +245,6 @@ func (s *PasswordResetService) bumpRateLimit(ctx context.Context, emailAddr stri
 		return false
 	}
 	return count > resetRateLimitMax
-}
-
-// wipeRefreshTokens deletes every refresh-token Redis key whose value is the
-// target userID, invalidating all outstanding sessions after a password reset.
-// Delegates to the shared SCAN/Get/Del helper. See docs/services/password-reset.md.
-func (s *PasswordResetService) wipeRefreshTokens(ctx context.Context, userID uuid.UUID) error {
-	return wipeRefreshTokensForUser(ctx, s.redis, userID)
 }
 
 // audit fires a fire-and-forget audit row; details are pre-marshaled to json.RawMessage at this boundary.
