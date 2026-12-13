@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
@@ -60,20 +61,10 @@ func (h *OAuthHandler) YandexCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stateData, err := h.oauthService.ValidateState(r.Context(), state)
-	if err != nil {
-		slog.Warn("invalid Yandex OAuth state", "error", err)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
+	stateData := h.callbackState(w, r, state, a2a.AgentYandexBusiness)
+	if stateData == nil {
 		return
 	}
-
-	if !csrfCookieMatches(r, stateData.Nonce) {
-		slog.Warn("Yandex OAuth CSRF cookie mismatch", "business_id", stateData.BusinessID)
-		h.clearOAuthCSRFCookie(w)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
-		return
-	}
-	h.clearOAuthCSRFCookie(w)
 
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -81,7 +72,13 @@ func (h *OAuthHandler) YandexCallback(w http.ResponseWriter, r *http.Request) {
 		"client_id":     {h.cfg.YandexClientID},
 		"client_secret": {h.cfg.YandexClientSecret},
 	}
-	resp, err := h.httpClient.PostForm(h.yandexTokenURL(), form)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.yandexTokenURL(), strings.NewReader(form.Encode()))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := h.httpClient.Do(req)
 	if err != nil {
 		slog.Error("Yandex token exchange failed", "error", err)
 		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
@@ -89,7 +86,11 @@ func (h *OAuthHandler) YandexCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
 	var tokenResp struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`

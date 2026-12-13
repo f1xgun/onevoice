@@ -2,16 +2,13 @@
 // rate-limit tier the orchestrator must apply) from its active subscription,
 // with a short-TTL in-process cache.
 //
-// It is FAIL-SAFE by construction: a DB error, a missing subscription, or a
-// missing plan row all resolve to Free — never to a higher tier. This is what
-// makes wiring it into the chat-turn hot path (replacing the hardcoded
-// "tier": "" in the orchestrator request) safe: the worst case is a business is
-// briefly rate-limited as Free, never that it is accidentally granted
-// Enterprise limits.
+// Resolve falls back to Free for rate limiting. ResolveStrict surfaces store
+// failures so monthly grants can wait for an authoritative plan.
 package planresolver
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -85,43 +82,41 @@ func New(store Store, ttl time.Duration) *Resolver {
 	}
 }
 
-// Resolve returns the business's effective plan. It serves a live cache entry
-// when present, otherwise fetches through the store and caches the result. Any
-// failure (store error, no active subscription) resolves to Free and is cached
-// so a persistent DB fault does not hammer the store on every chat turn.
+// Resolve falls back to Free for this request only when the store fails.
 func (r *Resolver) Resolve(ctx context.Context, businessID uuid.UUID) Plan {
+	plan, err := r.ResolveStrict(ctx, businessID)
+	if err != nil {
+		slog.WarnContext(ctx, "planresolver: falling back to Free", "business_id", businessID, "error", err)
+		return freePlan
+	}
+	return plan
+}
+
+// ResolveStrict caches only a confirmed subscription or the catalog Free plan
+// when the business has no active subscription.
+func (r *Resolver) ResolveStrict(ctx context.Context, businessID uuid.UUID) (Plan, error) {
 	now := r.now()
 
 	r.mu.Lock()
 	if entry, ok := r.cache[businessID]; ok && now.Before(entry.expiresAt) {
 		plan := entry.plan
 		r.mu.Unlock()
-		return plan
+		return plan, nil
 	}
 	r.mu.Unlock()
 
-	plan := r.fetch(ctx, businessID)
+	plan, err := r.store.ActivePlanForBusiness(ctx, businessID)
+	if errors.Is(err, domain.ErrSubscriptionNotFound) {
+		plan, err = r.store.FreePlan(ctx)
+	}
+	if err != nil {
+		return Plan{}, err
+	}
 
 	r.mu.Lock()
 	r.cache[businessID] = cachedPlan{plan: plan, expiresAt: now.Add(r.ttl)}
 	r.mu.Unlock()
-	return plan
-}
-
-// fetch resolves without touching the cache. Fail-safe: any error path yields
-// Free.
-func (r *Resolver) fetch(ctx context.Context, businessID uuid.UUID) Plan {
-	plan, err := r.store.ActivePlanForBusiness(ctx, businessID)
-	if err == nil {
-		return plan
-	}
-	free, ferr := r.store.FreePlan(ctx)
-	if ferr != nil {
-		slog.WarnContext(ctx, "planresolver: falling back to hardcoded Free plan",
-			"business_id", businessID, "active_err", err, "free_err", ferr)
-		return freePlan
-	}
-	return free
+	return plan, nil
 }
 
 // Invalidate drops the cached plan for a business so the next Resolve refetches.

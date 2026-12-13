@@ -72,17 +72,15 @@ type tierResolver interface {
 // repair. It never auto-heals: on drift it only stores + exposes the delta; the
 // verify endpoint re-invokes the existing SyncBusiness re-push.
 type ReconciliationService struct {
-	syncState      domain.SyncStateRepository
-	integRepo      domain.IntegrationRepository
-	businessRepo   domain.BusinessRepository
-	nc             natsRequester
-	fetchers       map[string]platform.RemoteFetcher
-	tiers          tierResolver
-	now            func() time.Time
-	tasks          domain.AgentTaskRepository
-	driftDMEnabled bool
-	publicURL      string
-	scheduleAudit  audit.Logger
+	syncState     domain.SyncStateRepository
+	integRepo     domain.IntegrationRepository
+	businessRepo  domain.BusinessRepository
+	nc            natsRequester
+	fetchers      map[string]platform.RemoteFetcher
+	tiers         tierResolver
+	now           func() time.Time
+	tasks         domain.AgentTaskRepository
+	scheduleAudit audit.Logger
 }
 
 // NewReconciliationService wires the reconciler. nc may be nil (Yandex checks
@@ -111,12 +109,9 @@ func NewReconciliationService(
 	}
 }
 
-// SetDriftAlerts wires the informational task and optional private-DM delivery.
-// The environment gate is independent from each business's explicit consent.
-func (s *ReconciliationService) SetDriftAlerts(tasks domain.AgentTaskRepository, dmEnabled bool, publicURL string) {
+// SetDriftAlerts wires the repository for in-app drift tasks.
+func (s *ReconciliationService) SetDriftAlerts(tasks domain.AgentTaskRepository) {
 	s.tasks = tasks
-	s.driftDMEnabled = dmEnabled
-	s.publicURL = strings.TrimRight(publicURL, "/")
 }
 
 // Reconcile runs one reconcile pass: it enrolls any newly connected channel,
@@ -230,7 +225,7 @@ func (s *ReconciliationService) reconcileOne(ctx context.Context, row domain.Syn
 	if err != nil {
 		if errors.Is(err, domain.ErrBusinessNotFound) {
 			// Soft-deleted / gone business: stop polling it, no drift.
-			return false, s.syncState.MarkChecked(ctx, row.ID, nil, nil, now, now.Add(reconcileBaseCadence))
+			return false, s.syncState.MarkChecked(ctx, row.ID, nil, nil, now, now.Add(reconcileBaseCadence), row.UpdatedAt)
 		}
 		return false, err
 	}
@@ -238,7 +233,7 @@ func (s *ReconciliationService) reconcileOne(ctx context.Context, row domain.Syn
 	integ, err := s.integRepo.GetByBusinessPlatformExternal(ctx, row.BusinessID, row.Platform, row.ExternalID)
 	if err != nil {
 		if errors.Is(err, domain.ErrIntegrationNotFound) {
-			return false, s.syncState.MarkChecked(ctx, row.ID, nil, nil, now, now.Add(reconcileBaseCadence))
+			return false, s.syncState.MarkChecked(ctx, row.ID, nil, nil, now, now.Add(reconcileBaseCadence), row.UpdatedAt)
 		}
 		return false, err
 	}
@@ -266,7 +261,7 @@ func (s *ReconciliationService) reconcileOne(ctx context.Context, row domain.Syn
 	}
 
 	next := now.Add(s.cadence(ctx, business.ID, row.Platform))
-	episode, err := s.syncState.MarkCheckedEpisode(ctx, row.ID, snapshot.Fields, drift, now, next)
+	episode, err := s.syncState.MarkCheckedEpisode(ctx, row.ID, snapshot.Fields, drift, now, next, row.UpdatedAt)
 	if err != nil {
 		return false, err
 	}
@@ -390,7 +385,7 @@ func (s *ReconciliationService) recordFailure(ctx context.Context, row domain.Sy
 	if authInvalid {
 		back = reconcileMaxBackoff
 	}
-	return s.syncState.MarkFailure(ctx, row.ID, reason, now, now.Add(back))
+	return s.syncState.MarkFailure(ctx, row.ID, reason, now, now.Add(back), row.UpdatedAt)
 }
 
 // fetchRemote reads the platform's live profile. Telegram/VK go through their

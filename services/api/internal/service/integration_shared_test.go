@@ -102,7 +102,8 @@ func TestSetSharedSession_RetiresPrevious(t *testing.T) {
 	sharedBusinessID := uuid.New()
 	priorID := uuid.New()
 
-	var softDeleted uuid.UUID
+	nats := &stubNATSPublisher{}
+	var retired []uuid.UUID
 	repo := &mockIntegrationRepository{
 		getByBusinessPlatformExternalFunc: func(_ context.Context, _ uuid.UUID, _, ext string) (*domain.Integration, error) {
 			if ext == tools.YandexSharedRepExternalID {
@@ -110,20 +111,24 @@ func TestSetSharedSession_RetiresPrevious(t *testing.T) {
 			}
 			return nil, domain.ErrIntegrationNotFound
 		},
-		softDeleteFunc: func(_ context.Context, id uuid.UUID) error {
-			softDeleted = id
+		replaceFunc: func(_ context.Context, ids []uuid.UUID, _ *domain.Integration) error {
+			require.Empty(t, nats.published)
+			retired = ids
 			return nil
 		},
 	}
 	svc := NewIntegrationService(repo, testKMSEnvelope(t), nil, nil, audit.Nop())
 
+	svc = WithNATSPublisher(svc, nats)
 	_, err := svc.SetSharedSession(ctx, SharedSessionParams{
 		SharedBusinessID: sharedBusinessID,
 		Platform:         a2a.AgentYandexBusiness,
 		Credential:       `[{"name":"Session_id","value":"new"}]`,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, priorID, softDeleted, "rotate must soft-delete the prior shared session row")
+	require.Equal(t, []uuid.UUID{priorID}, retired)
+	require.Len(t, nats.published, 1)
+	assert.Equal(t, "integrations.revoked.yandex_business."+sharedBusinessID.String(), nats.published[0].subject)
 }
 
 // TestSetSharedSession_RejectsEmptyCredential guards the fail-closed contract:

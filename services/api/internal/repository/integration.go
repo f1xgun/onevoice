@@ -99,6 +99,37 @@ func integrationWriteError(err error) error {
 }
 
 func (r *integrationRepository) Create(ctx context.Context, integration *domain.Integration) error {
+	return r.insert(ctx, r.pool, integration)
+}
+
+func (r *integrationRepository) Replace(ctx context.Context, retireIDs []uuid.UUID, integration *domain.Integration) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin integration replacement: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now()
+	seen := make(map[uuid.UUID]bool, len(retireIDs))
+	for _, id := range retireIDs {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, err := tx.Exec(ctx, "UPDATE integrations SET deleted_at = $1, updated_at = $1 WHERE id = $2 AND deleted_at IS NULL", now, id); err != nil {
+			return fmt.Errorf("retire integration: %w", err)
+		}
+	}
+	if err := r.insert(ctx, tx, integration); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit integration replacement: %w", err)
+	}
+	return nil
+}
+
+func (r *integrationRepository) insert(ctx context.Context, db pgxPool, integration *domain.Integration) error {
 	if integration.ID == uuid.Nil {
 		integration.ID = uuid.New()
 	}
@@ -115,7 +146,7 @@ func (r *integrationRepository) Create(ctx context.Context, integration *domain.
 		return fmt.Errorf("build insert: %w", err)
 	}
 
-	_, err = r.pool.Exec(ctx, sql, args...)
+	_, err = db.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("insert integration: %w", integrationWriteError(err))
 	}
@@ -290,9 +321,27 @@ func (r *integrationRepository) SetMetadataKeys(ctx context.Context, id uuid.UUI
 		expr,
 	)
 
+	// Both the checker and legacy nudge cleanup send a single health patch.
+	// Compare the probe timestamps in the UPDATE, after any competing writer.
+	_, health := keys["connection_health"]
+	guardHealth := health && len(keys) == 1
+	if guardHealth {
+		sql += ` AND COALESCE((metadata->'connection_health'->>'checked_at')::timestamptz, '-infinity'::timestamptz)
+			<= COALESCE(($2::jsonb->>'checked_at')::timestamptz, '-infinity'::timestamptz)`
+	}
+
 	cmdTag, err := r.pool.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("set integration metadata keys: %w", err)
+	}
+	if guardHealth && cmdTag.RowsAffected() == 0 {
+		var exists bool
+		if err := r.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM integrations WHERE id = $1 AND deleted_at IS NULL)", id).Scan(&exists); err != nil {
+			return fmt.Errorf("check stale integration health: %w", err)
+		}
+		if exists {
+			return nil
+		}
 	}
 	if cmdTag.RowsAffected() == 0 {
 		return domain.ErrIntegrationNotFound

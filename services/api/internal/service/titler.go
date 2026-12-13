@@ -50,12 +50,16 @@ type chatCaller interface {
 	Chat(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error)
 }
 
+// TitlerPlanResolver shares the billing summary's read-only plan lookup.
+type TitlerPlanResolver = PlanResolver
+
 // Titler generates and atomically persists short chat titles via the cheap TITLER_MODEL.
 // See docs/services/titler.md.
 type Titler struct {
-	router chatCaller
-	repo   domain.ConversationRepository
-	model  string
+	planResolver TitlerPlanResolver
+	router       chatCaller
+	repo         domain.ConversationRepository
+	model        string
 }
 
 // NewTitler constructs a Titler; nil router/repo or empty model panics (wiring-bug guard).
@@ -71,6 +75,11 @@ func NewTitler(router chatCaller, repo domain.ConversationRepository, model stri
 		panic("NewTitler: model cannot be empty (set TITLER_MODEL or LLM_MODEL)")
 	}
 	return &Titler{router: router, repo: repo, model: model}
+}
+
+// SetPlanResolver configures the business tier lookup before the first title request.
+func (t *Titler) SetPlanResolver(r TitlerPlanResolver) {
+	t.planResolver = r
 }
 
 // GenerateAndSave runs the full best-effort auto-title pipeline (redact → LLM → sanitize → PII gate → atomic write).
@@ -95,6 +104,13 @@ func (t *Titler) GenerateAndSave(ctx context.Context, businessID, conversationID
 		}
 	}
 
+	tier := "free"
+	if t.planResolver != nil && bizID != uuid.Nil {
+		if resolved := t.planResolver.Resolve(ctx, bizID).RateLimitTier; resolved != "" {
+			tier = resolved
+		}
+	}
+
 	req := llm.ChatRequest{
 		UserID:     uuid.Nil,
 		BusinessID: bizID,
@@ -105,7 +121,7 @@ func (t *Titler) GenerateAndSave(ctx context.Context, businessID, conversationID
 		},
 		MaxTokens:   titleMaxOutputTokens,
 		Temperature: titleTemperature,
-		Tier:        "background",
+		Tier:        tier,
 	}
 
 	resp, err := t.router.Chat(ctx, req)

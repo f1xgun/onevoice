@@ -37,6 +37,7 @@ import (
 )
 
 const (
+	billingDrainTimeout  = 5 * time.Second
 	mongoShutdownTimeout = 5 * time.Second
 	httpReadTimeout      = 15 * time.Second
 	redisPingTimeout     = 3 * time.Second
@@ -166,6 +167,13 @@ func run(log *slog.Logger, cfg *config.Config) error {
 	})
 	handlers := wire.Handlers(orch, registry, router, cfg)
 
+	defer func() {
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), billingDrainTimeout)
+		defer cancelDrain()
+		if err := router.Close(drainCtx); err != nil {
+			log.Warn("billing drain timed out", "error", err)
+		}
+	}()
 	return runServers(ctx, log, cfg, handlers, hc)
 }
 

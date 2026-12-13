@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -58,13 +57,15 @@ func (h *OAuthHandler) resolveVKGroupID(ctx context.Context, input string) (stri
 	}
 	apiURL := fmt.Sprintf(vkapi.DefaultAPIBaseURL+"/method/groups.getById?group_id=%s&access_token=%s&v="+vkapi.APIVersion,
 		url.QueryEscape(input), url.QueryEscape(h.cfg.VKServiceKey))
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, http.NoBody)
-	resp, err := h.httpClient.Do(req)
+	resp, err := h.vkGet(ctx, apiURL)
 	if err != nil {
 		return "", fmt.Errorf("vk API request failed: %w", redactURLErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("read VK response: %w", err)
+	}
 	var vkResp struct {
 		Response struct {
 			Groups []struct {
@@ -102,16 +103,15 @@ func (h *OAuthHandler) fetchVKCommunityName(ctx context.Context, groupID, token 
 	}
 	apiURL := fmt.Sprintf(vkapi.DefaultAPIBaseURL+"/method/groups.getById?group_id=%s&fields=name&access_token=%s&v="+vkapi.APIVersion,
 		url.QueryEscape(groupID), url.QueryEscape(token))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, http.NoBody)
-	if err != nil {
-		return "", err
-	}
-	resp, err := h.httpClient.Do(req)
+	resp, err := h.vkGet(ctx, apiURL)
 	if err != nil {
 		return "", redactURLErr(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("read VK response: %w", err)
+	}
 	var vkResp struct {
 		Response struct {
 			Groups []struct {

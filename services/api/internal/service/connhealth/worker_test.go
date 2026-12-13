@@ -2,7 +2,6 @@ package connhealth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -15,30 +14,28 @@ import (
 	"github.com/f1xgun/onevoice/pkg/domain"
 )
 
-// fakeNATS records dispatched tool requests and returns a canned success reply.
-type fakeNATS struct {
-	mu         sync.Mutex
-	dispatches []a2a.ToolRequest
+type fakeNATS struct{}
+
+func (*fakeNATS) RequestMsgWithContext(context.Context, *natslib.Msg) (*natslib.Msg, error) {
+	panic("health worker must not send owner messages")
 }
 
-func (f *fakeNATS) RequestMsgWithContext(_ context.Context, msg *natslib.Msg) (*natslib.Msg, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var req a2a.ToolRequest
-	_ = json.Unmarshal(msg.Data, &req)
-	f.dispatches = append(f.dispatches, req)
-	resp, _ := json.Marshal(a2a.ToolResponse{Success: true})
-	return &natslib.Msg{Data: resp}, nil
+type contendedLocker struct{ calls int }
+
+func (l *contendedLocker) WithLock(context.Context, func() error) (bool, error) {
+	l.calls++
+	return false, nil
 }
 
-func (f *fakeNATS) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.dispatches)
+func TestWorker_ContendedPassSkipsFleet(t *testing.T) {
+	w := NewWorker(nil, nil, &fakeNATS{})
+	locker := &contendedLocker{}
+	w.SetPassLocker(locker)
+	if err := w.RunOnce(context.Background()); err != nil || locker.calls != 1 {
+		t.Fatalf("RunOnce on contention returned %v, lock attempts %d", err, locker.calls)
+	}
 }
 
-// yandexReplyStore is a fakeStore whose ListAllActiveByPlatforms serves both the
-// Yandex integration under test and an owner-bearing Telegram row.
 type yandexReplyStore struct {
 	rows    []domain.Integration
 	updated map[uuid.UUID]map[string]interface{}
@@ -143,25 +140,6 @@ func TestWorker_Recovery_PersistsActiveAfterNudgeClear(t *testing.T) {
 	}
 }
 
-func TestWorker_NoBoundOwnerChat_RecordsHealthNoDispatch(t *testing.T) {
-	bizID, yID := uuid.New(), uuid.New()
-	priorActive := MergeIntoMetadata(nil, Result{Status: StatusActive, ReasonCode: ReasonOK, CheckedAt: time.Now().Add(-time.Hour)})
-	rows := []domain.Integration{yandexRow(bizID, yID, priorActive)}
-	nc := &fakeNATS{}
-	dispatch := &fakeDispatcher{err: a2a.NewCodedError(codeIntegrationTokenInvalid, errors.New("session expired"))}
-	w, store := newYandexWorker(t, dispatch, nc, rows)
-
-	if err := w.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-	if nc.count() != 0 {
-		t.Fatalf("expected no dispatch without a bound owner chat, got %d", nc.count())
-	}
-	if ReadFromMetadata(store.get(yID)).Status != StatusBroken {
-		t.Fatalf("expected health recorded broken even without owner chat")
-	}
-}
-
 func TestWorker_YandexSessionExpired_MapsBroken_TimeoutUnknown(t *testing.T) {
 	bizID, yID := uuid.New(), uuid.New()
 	rows := []domain.Integration{yandexRow(bizID, yID, nil)}
@@ -209,11 +187,7 @@ func vkRow(bizID, id uuid.UUID, meta map[string]interface{}) domain.Integration 
 	return domain.Integration{ID: id, BusinessID: bizID, Platform: a2a.AgentVK, ExternalID: "236912172", Metadata: meta}
 }
 
-// TestWorker_TelegramBreak_PersistsHealth_NoNudge: a Telegram channel that
-// probes broken has its verdict persisted (so the dashboard badge is live) but
-// is NOT DM-nudged — even though the same row carries an owner chat, proving the
-// nudge-eligibility gate (not a missing chat) suppresses the DM.
-func TestWorker_TelegramBreak_PersistsHealth_NoNudge(t *testing.T) {
+func TestWorker_TelegramBreak_PersistsHealth(t *testing.T) {
 	bizID, tgID := uuid.New(), uuid.New()
 	meta := MergeIntoMetadata(nil, Result{Status: StatusActive, ReasonCode: ReasonOK, CheckedAt: time.Now().Add(-time.Hour)})
 	meta["telegram_user_id"] = "555"
@@ -228,14 +202,9 @@ func TestWorker_TelegramBreak_PersistsHealth_NoNudge(t *testing.T) {
 	if got := ReadFromMetadata(store.get(tgID)).Status; got != StatusBroken {
 		t.Fatalf("expected the Telegram break persisted for a live badge, got %q", got)
 	}
-	if nc.count() != 0 {
-		t.Fatalf("Telegram is not nudge-eligible: expected 0 owner DMs even with a bound chat, got %d", nc.count())
-	}
 }
 
-// TestWorker_VKBreak_PersistsHealth_NoNudge: a VK community that probes broken
-// records health but is not DM-nudged, with an owner chat available.
-func TestWorker_VKBreak_PersistsHealth_NoNudge(t *testing.T) {
+func TestWorker_VKBreak_PersistsHealth(t *testing.T) {
 	bizID, vkID := uuid.New(), uuid.New()
 	priorActive := MergeIntoMetadata(nil, Result{Status: StatusActive, ReasonCode: ReasonOK, CheckedAt: time.Now().Add(-time.Hour)})
 	rows := []domain.Integration{
@@ -255,19 +224,9 @@ func TestWorker_VKBreak_PersistsHealth_NoNudge(t *testing.T) {
 	if got := ReadFromMetadata(store.get(vkID)).Status; got != StatusBroken {
 		t.Fatalf("expected the VK break persisted for a live badge, got %q", got)
 	}
-	if nc.count() != 0 {
-		t.Fatalf("VK is not nudge-eligible: expected 0 owner DMs, got %d", nc.count())
-	}
 }
 
-// TestWorker_MultiPlatform_ProbesAll_NudgesYandexOnly: one pass probes and
-// persists Telegram, VK, and Yandex health, and DMs the owner exactly once —
-// for the Yandex break only.
-
-// TestWorker_TelegramFlaky_KeepsPriorActive_NoNudge proves fail-soft holds for
-// the newly-enabled Telegram path when driven THROUGH RunOnce: an inconclusive
-// (Unknown) probe over a prior-active channel keeps it active and never nudges.
-func TestWorker_TelegramFlaky_KeepsPriorActive_NoNudge(t *testing.T) {
+func TestWorker_TelegramFlaky_KeepsPriorActive(t *testing.T) {
 	bizID, tgID := uuid.New(), uuid.New()
 	meta := MergeIntoMetadata(nil, Result{Status: StatusActive, ReasonCode: ReasonOK, CheckedAt: time.Now().Add(-time.Hour)})
 	meta["telegram_user_id"] = "555"
@@ -282,15 +241,12 @@ func TestWorker_TelegramFlaky_KeepsPriorActive_NoNudge(t *testing.T) {
 	if got := ReadFromMetadata(store.get(tgID)).Status; got != StatusActive {
 		t.Fatalf("fail-soft: an Unknown Telegram probe must keep the prior active verdict, got %q", got)
 	}
-	if nc.count() != 0 {
-		t.Fatalf("expected no nudge on an inconclusive probe, got %d", nc.count())
-	}
 }
 
 // TestWorker_HealthWrite_PreservesSiblingKeys is the end-to-end clobber guard:
 // persisting a Telegram health verdict must leave connect-critical sibling keys
 // (telegram_user_id, channel_title) on the same row intact — a regression would
-// silently un-bind the owner and disable Yandex reconnect DMs.
+// silently unbind the owner.
 func TestWorker_HealthWrite_PreservesSiblingKeys(t *testing.T) {
 	bizID, tgID := uuid.New(), uuid.New()
 	meta := map[string]interface{}{"telegram_user_id": "555", "channel_title": "Кафе"}
@@ -314,9 +270,6 @@ func TestWorker_HealthWrite_PreservesSiblingKeys(t *testing.T) {
 	}
 }
 
-// TestWorker_TelegramRecovery_DoesNotClearYandexNudge: a Telegram row recovering
-// to active in the same pass must not disturb a Yandex row's owner-nudge stamp
-// (the nudge gate returns before the clear branch for ineligible platforms).
 func TestWorker_TelegramRecovery_DoesNotClearYandexNudge(t *testing.T) {
 	bizID, yID, tgID := uuid.New(), uuid.New(), uuid.New()
 	yandexBrokenNudged := MergeNudgedAt(
@@ -343,37 +296,5 @@ func TestWorker_TelegramRecovery_DoesNotClearYandexNudge(t *testing.T) {
 	}
 	if got := ReadFromMetadata(store.get(tgID)).Status; got != StatusActive {
 		t.Fatalf("expected the Telegram recovery persisted active, got %q", got)
-	}
-	if nc.count() != 0 {
-		t.Fatalf("expected no nudge this pass (Yandex already broken+nudged), got %d", nc.count())
-	}
-}
-
-// perBizDispatcher fails the Yandex canary only for one business, so multi-tenant
-// nudge isolation can be exercised.
-
-// TestWorker_TwoBusinesses_NudgeIsolation: with two businesses each holding a
-// Yandex row and a bound owner, only the business whose Yandex session broke is
-// DMed, and only on its own owner chat — no cross-tenant leakage.
-
-func TestWorkerKeepsHealthButNeverNudgesBoundOwner(t *testing.T) {
-	bizID, yID := uuid.New(), uuid.New()
-	rows := []domain.Integration{yandexRow(bizID, yID, MergeIntoMetadata(nil, Result{Status: StatusActive, ReasonCode: ReasonOK, CheckedAt: time.Now().Add(-time.Hour)})), telegramOwnerRow(bizID, "555")}
-	nc := &fakeNATS{}
-	w, store := newYandexWorker(t, &fakeDispatcher{err: a2a.NewCodedError(codeIntegrationTokenInvalid, errors.New("expired"))}, nc, rows)
-	if err := w.RunOnce(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if ReadFromMetadata(store.get(yID)).Status != StatusBroken {
-		t.Fatal("health checks must still record broken access")
-	}
-	if nc.count() != 0 || !ReadNudgedAt(store.get(yID)).IsZero() {
-		t.Fatal("health pass must not DM or stamp an owner nudge")
-	}
-	if err := w.dispatchNudge(context.Background(), rows[0], "555", time.Now()); err == nil {
-		t.Fatal("direct proactive nudge must be blocked")
-	}
-	if nc.count() != 0 {
-		t.Fatal("direct nudge sent a DM")
 	}
 }

@@ -96,7 +96,9 @@ func (r *spyAgentTaskRepo) UpdateVerification(context.Context, string, string, d
 func (r *spyAgentTaskRepo) RestartVerification(context.Context, string, string) (*domain.AgentTask, error) {
 	return nil, domain.ErrAgentTaskNotFound
 }
-func (r *spyAgentTaskRepo) RecoverStaleVerifications(context.Context, time.Time) error { return nil }
+func (r *spyAgentTaskRepo) ClaimRecoverableVerifications(context.Context, time.Time, time.Time, int64, int) ([]domain.AgentTask, error) {
+	return nil, nil
+}
 
 func uuidShort(n int) string {
 	return string(rune('a'+(n-1))) + "01"

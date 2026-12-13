@@ -45,6 +45,14 @@ func (m *MockBusinessMembershipRepository) GetByBusinessUser(ctx context.Context
 	return args.Get(0).(*domain.BusinessMember), args.Error(1)
 }
 
+func (m *MockBusinessMembershipRepository) GetByBusinessUserInTx(ctx context.Context, tx pgx.Tx, businessID, userID uuid.UUID) (*domain.BusinessMember, error) {
+	args := m.Called(ctx, tx, businessID, userID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.BusinessMember), args.Error(1)
+}
+
 func (m *MockBusinessMembershipRepository) ListByBusiness(ctx context.Context, businessID uuid.UUID) ([]domain.BusinessMember, error) {
 	args := m.Called(ctx, businessID)
 	if args.Get(0) == nil {

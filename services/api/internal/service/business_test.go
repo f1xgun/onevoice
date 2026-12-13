@@ -110,6 +110,10 @@ func (m *mockBusinessMembershipRepository) GetByBusinessUser(_ context.Context, 
 	return nil, domain.ErrMembershipNotFound
 }
 
+func (m *mockBusinessMembershipRepository) GetByBusinessUserInTx(_ context.Context, _ pgx.Tx, _, _ uuid.UUID) (*domain.BusinessMember, error) {
+	return nil, domain.ErrMembershipNotFound
+}
+
 func (m *mockBusinessMembershipRepository) ListByBusiness(_ context.Context, _ uuid.UUID) ([]domain.BusinessMember, error) {
 	return nil, nil
 }

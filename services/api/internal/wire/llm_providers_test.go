@@ -38,16 +38,8 @@ func (c *countingBillingRepo) LogUsage(_ context.Context, _ *llm.UsageLog) error
 	return nil
 }
 
-func (c *countingBillingRepo) GetUserBalance(context.Context, uuid.UUID) (float64, error) {
-	return 0, nil
-}
-
 func (c *countingBillingRepo) GetDailySpend(context.Context, uuid.UUID, time.Time) (float64, error) {
 	return 0, nil
-}
-
-func (c *countingBillingRepo) GetMonthlyUsage(context.Context, uuid.UUID, int, int) ([]llm.UsageLog, error) {
-	return nil, nil
 }
 
 func (c *countingBillingRepo) GetCreditBalance(context.Context, uuid.UUID) (int, error) {
@@ -120,7 +112,7 @@ func titlerFakeSelectorOpt() llm.RouterOption {
 	})
 }
 
-// titlerChatRequest is the BusinessID-bearing, background-tier completion the
+// titlerChatRequest is the BusinessID-bearing, Free-tier completion the
 // auto-titler issues on every chat turn (see service/titler.go GenerateAndSave).
 func titlerChatRequest() llm.ChatRequest {
 	return llm.ChatRequest{
@@ -128,7 +120,7 @@ func titlerChatRequest() llm.ChatRequest {
 		BusinessID: uuid.New(),
 		Model:      "anthropic/claude-haiku-4-5",
 		Messages:   []llm.Message{{Role: "user", Content: "hi"}},
-		Tier:       "background",
+		Tier:       "free",
 	}
 }
 

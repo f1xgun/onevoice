@@ -84,33 +84,47 @@ func TestResolve_NoSubscription_FallsBackToFree(t *testing.T) {
 	}
 	r := New(store, time.Minute)
 
-	got := r.Resolve(context.Background(), uuid.New())
+	id := uuid.New()
+	got := r.Resolve(t.Context(), id)
+	cached, err := r.ResolveStrict(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, store.freePlan, cached)
+	require.Equal(t, 1, store.activeCalls)
 	require.Equal(t, "free", got.Code)
 	require.Equal(t, "free", got.RateLimitTier)
 	require.Equal(t, 1, store.freeCalls)
 }
 
-func TestResolve_StoreError_FallsBackToFreeNeverHigher(t *testing.T) {
-	store := &fakeStore{
-		activeErr: errors.New("db down"),
-		freePlan:  Plan{Code: "free", RateLimitTier: "free"},
+func TestResolve_StoreFailureIsNotCached(t *testing.T) {
+	outage := errors.New("db down")
+	for _, tc := range []struct {
+		name  string
+		store fakeStore
+		want  Plan
+	}{
+		{"subscription", fakeStore{activeErr: outage}, Plan{Code: "pro", MonthlyCredits: 2000}},
+		{"catalog", fakeStore{activeErr: domain.ErrSubscriptionNotFound, freeErr: outage}, Plan{Code: "free", MonthlyCredits: 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.New()
+			r := New(&tc.store, time.Minute)
+			require.Equal(t, freePlan, r.Resolve(t.Context(), id))
+			got, err := r.ResolveStrict(t.Context(), id)
+			require.ErrorIs(t, err, outage)
+			require.Empty(t, got)
+
+			if tc.store.activeErr == outage {
+				require.Zero(t, tc.store.freeCalls)
+				tc.store.activeErr = nil
+				tc.store.activePlan = tc.want
+			} else {
+				tc.store.freeErr = nil
+				tc.store.freePlan = tc.want
+			}
+			require.Equal(t, tc.want, r.Resolve(t.Context(), id))
+			require.Equal(t, 3, tc.store.activeCalls)
+		})
 	}
-	r := New(store, time.Minute)
-
-	got := r.Resolve(context.Background(), uuid.New())
-	require.Equal(t, "free", got.RateLimitTier, "a store error must never resolve to a higher tier")
-}
-
-func TestResolve_FreeAlsoFails_HardcodedFree(t *testing.T) {
-	store := &fakeStore{
-		activeErr: errors.New("db down"),
-		freeErr:   errors.New("catalog missing"),
-	}
-	r := New(store, time.Minute)
-
-	got := r.Resolve(context.Background(), uuid.New())
-	require.Equal(t, "free", got.Code)
-	require.Equal(t, "free", got.RateLimitTier, "even a total DB fault resolves to Free, never Enterprise")
 }
 
 func TestInvalidate_ForcesRefetch(t *testing.T) {

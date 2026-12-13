@@ -163,13 +163,81 @@ func (r *agentTaskRepository) RestartVerification(ctx context.Context, businessI
 	return &task, nil
 }
 
-func (r *agentTaskRepository) RecoverStaleVerifications(ctx context.Context, before time.Time) error {
-	filter := bson.M{"verification_status": bson.M{"$in": []string{domain.VerificationPending, domain.VerificationRunning}}, "verification_updated_at": bson.M{"$lt": before}}
-	update := bson.M{"$set": bson.M{"verification_status": domain.VerificationError, "verification_error_code": "interrupted", "verification_checked_at": time.Now(), "verification_updated_at": time.Now()}}
-	if _, err := r.collection.UpdateMany(ctx, filter, update); err != nil {
-		return fmt.Errorf("recover stale task verifications: %w", err)
+func (r *agentTaskRepository) ClaimRecoverableVerifications(ctx context.Context, pendingBefore, runningBefore time.Time, maxAttempts int64, limit int) ([]domain.AgentTask, error) {
+	now := time.Now()
+	staleRunning := bson.M{"$lt": runningBefore}
+	pendingCond := bson.M{"verification_status": domain.VerificationPending}
+	if !pendingBefore.IsZero() {
+		pendingCond["$or"] = bson.A{
+			bson.M{"verification_updated_at": bson.M{"$lt": pendingBefore}},
+			bson.M{"verification_updated_at": bson.M{"$exists": false}},
+		}
 	}
-	return nil
+	filter := bson.M{
+		"status": taskStatusDone,
+		"$or": bson.A{
+			pendingCond,
+			bson.M{"verification_status": domain.VerificationRunning, "verification_updated_at": staleRunning},
+		},
+		"verification_attempt": bson.M{"$gte": maxAttempts},
+	}
+	terminal := bson.M{"$set": bson.M{
+		"verification_status": domain.VerificationError, "verification_error_code": "interrupted",
+		"verification_checked_at": now, "verification_updated_at": now,
+	}}
+	if _, err := r.collection.UpdateMany(ctx, filter, terminal); err != nil {
+		return nil, fmt.Errorf("settle exhausted verifications: %w", err)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	// Read a bounded snapshot before claiming. Claims stay pending until a
+	// worker starts, so scanning while updating could select the same job twice.
+	filter["verification_attempt"] = bson.M{"$not": bson.M{"$gte": maxAttempts}}
+	find := options.Find().SetLimit(int64(limit)).SetSort(bson.D{{Key: "verification_updated_at", Value: 1}})
+	cursor, err := r.collection.Find(ctx, filter, find)
+	if err != nil {
+		return nil, fmt.Errorf("find recoverable verifications: %w", err)
+	}
+	var candidates []domain.AgentTask
+	if err := cursor.All(ctx, &candidates); err != nil {
+		return nil, fmt.Errorf("decode recoverable verifications: %w", err)
+	}
+
+	claim := bson.M{
+		"$set": bson.M{"verification_status": domain.VerificationPending, "verification_updated_at": now},
+		"$inc": bson.M{"verification_attempt": 1},
+	}
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	claimed := make([]domain.AgentTask, 0, len(candidates))
+	for _, task := range candidates {
+		match := bson.M{
+			"_id": task.ID, "business_id": task.BusinessID, "status": taskStatusDone,
+			"verification_status": task.VerificationStatus, "verification_attempt": task.VerificationAttempt,
+		}
+		if task.VerificationAttempt == 0 { // Zero is omitted by AgentTask's BSON tags.
+			match["verification_attempt"] = bson.M{"$in": bson.A{nil, 0}}
+		}
+		if task.VerificationStatus == domain.VerificationRunning {
+			match["verification_updated_at"] = staleRunning
+		} else if !pendingBefore.IsZero() {
+			match["$or"] = bson.A{
+				bson.M{"verification_updated_at": bson.M{"$lt": pendingBefore}},
+				bson.M{"verification_updated_at": bson.M{"$exists": false}},
+			}
+		}
+		var fresh domain.AgentTask
+		err := r.collection.FindOneAndUpdate(ctx, match, claim, opts).Decode(&fresh)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			continue // A worker or another replica advanced this attempt.
+		}
+		if err != nil {
+			return claimed, fmt.Errorf("claim task verification: %w", err)
+		}
+		claimed = append(claimed, fresh)
+	}
+	return claimed, nil
 }
 
 func (r *agentTaskRepository) GetByID(ctx context.Context, businessID, taskID string) (*domain.AgentTask, error) {

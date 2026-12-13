@@ -401,3 +401,22 @@ func TestInvitationRepo_DetachedTerminalRole(t *testing.T) {
 		})
 	}
 }
+
+func TestGetByTokenHashInTx_UsesSuppliedTransaction(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxmock.NewPool()
+	require.NoError(t, err)
+	defer pool.Close()
+	pool.ExpectBegin()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	pool.ExpectQuery(`SELECT .+ FROM invitations WHERE token_hash`).
+		WithArgs("missing").WillReturnError(pgx.ErrNoRows)
+	pool.ExpectRollback()
+
+	// A nil repository pool makes any second connection attempt fail.
+	_, err = NewInvitationRepository(nil).GetByTokenHashInTx(ctx, tx, "missing")
+	require.ErrorIs(t, err, domain.ErrInvitationNotFound)
+	require.NoError(t, tx.Rollback(ctx))
+	require.NoError(t, pool.ExpectationsWereMet())
+}

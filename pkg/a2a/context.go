@@ -7,6 +7,7 @@ type ctxKey int
 const (
 	businessIDKey ctxKey = iota
 	conversationIDKey
+	tierKey
 )
 
 // WithBusinessID attaches a business ID to the context.
@@ -34,4 +35,15 @@ func WithConversationID(ctx context.Context, id string) context.Context {
 func ConversationIDFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(conversationIDKey).(string)
 	return v
+}
+
+// WithTier carries the resolved turn tier to in-process tool executors.
+func WithTier(ctx context.Context, tier string) context.Context {
+	return context.WithValue(ctx, tierKey, tier)
+}
+
+// TierFromContext returns the turn tier, or "" when unset.
+func TierFromContext(ctx context.Context) string {
+	tier, _ := ctx.Value(tierKey).(string)
+	return tier
 }

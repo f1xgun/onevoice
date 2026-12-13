@@ -41,6 +41,7 @@ import (
 )
 
 const (
+	billingDrainTimeout   = 5 * time.Second
 	verificationQueueSize = 64
 	platformSyncQueueSize = 32
 )
@@ -60,6 +61,7 @@ type Services struct {
 	Project             *service.ProjectService
 	Conversation        *service.ConversationService
 	HITL                *service.HITLService
+	titlerRouter        *llm.Router
 	Titler              *service.Titler // may be nil — graceful disable
 
 	// TelegramApproval consumes inline-button HITL approval callbacks published
@@ -226,6 +228,13 @@ func (s *Services) Close() {
 	}
 	if s.telegramOwnerLinkUnsub != nil {
 		s.telegramOwnerLinkUnsub()
+	}
+	if s.titlerRouter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), billingDrainTimeout)
+		defer cancel()
+		if err := s.titlerRouter.Close(ctx); err != nil {
+			slog.Warn("auto-title: billing drain timed out", "error", err)
+		}
 	}
 }
 
@@ -397,7 +406,9 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		return nil, err
 	}
 	if llmRouter != nil {
+		s.titlerRouter = llmRouter
 		s.Titler = service.NewTitler(llmRouter, repos.Conversation, titlerModel)
+		s.Titler.SetPlanResolver(s.PlanResolver)
 		log.Info("auto-titler: service constructed", "model", titlerModel)
 	}
 
@@ -479,6 +490,9 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		}
 		syncInterval := time.Duration(cfg.ReviewSyncInterval) * time.Minute
 		s.ReviewSyncer = service.NewReviewSyncer(h.NATS, repos.Integration, repos.Review, passiveDrafter, syncInterval)
+		if h.PG != nil {
+			s.ReviewSyncer.SetPassLocker(repository.NewAdvisoryLocker(h.PG, "onevoice.review-sync"))
+		}
 	}
 
 	// Product-metrics gauge collector — the North-Star is derived from the
@@ -552,7 +566,7 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		remoteFetchers,
 		s.PlanResolver,
 	)
-	s.Reconciler.SetDriftAlerts(repos.AgentTask, cfg.DriftAlertDeliveryEnabled, cfg.PublicURL)
+	s.Reconciler.SetDriftAlerts(repos.AgentTask)
 	s.Reconciler.SetScheduleAudit(s.AuditLogger)
 
 	s.WeeklyValueRecap = service.NewWeeklyValueRecapService(repos.WeeklyValueRecap, repos.WeeklyValueRecapSource)

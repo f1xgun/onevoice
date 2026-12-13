@@ -10,11 +10,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/text/language"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/i18n"
 	"github.com/f1xgun/onevoice/pkg/llm"
+	"github.com/f1xgun/onevoice/services/api/internal/service/planresolver"
 )
 
 // fakeRouter implements the package-private chatCaller interface so we can
@@ -387,6 +390,31 @@ func TestTitler_PassesBusinessIDToLLM(t *testing.T) {
 	}
 	if got := router.lastReq.BusinessID.String(); got != bizID {
 		t.Fatalf("ChatRequest.BusinessID = %q, want %q", got, bizID)
+	}
+}
+
+func TestTitler_SystemCallUsesBusinessTier(t *testing.T) {
+	captureLogs(t)
+	for _, tc := range []struct {
+		name     string
+		resolver TitlerPlanResolver
+		want     string
+	}{
+		{"default", nil, "free"},
+		{"empty tier", fakeSummaryResolver{}, "free"},
+		{"paid", fakeSummaryResolver{plan: planresolver.Plan{RateLimitTier: "pro"}}, "pro"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bizID := uuid.New()
+			router := &fakeRouter{returnContent: "Title"}
+			titler := NewTitler(router, &fakeConvRepo{}, "test-model")
+			titler.SetPlanResolver(tc.resolver)
+			titler.GenerateAndSave(t.Context(), bizID.String(), "conv-1", "u", "a")
+			require.NotNil(t, router.lastReq)
+			require.Equal(t, bizID, router.lastReq.BusinessID)
+			require.Equal(t, uuid.Nil, router.lastReq.UserID)
+			require.Equal(t, tc.want, router.lastReq.Tier)
+		})
 	}
 }
 

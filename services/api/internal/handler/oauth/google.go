@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/authz"
@@ -16,6 +19,10 @@ import (
 	"github.com/f1xgun/onevoice/services/api/internal/openapi"
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 )
+
+func googleTempKey(businessID, userID uuid.UUID) string {
+	return fmt.Sprintf("google_temp:%s:%s", businessID.String(), userID.String())
+}
 
 // --- Google Business Profile OAuth ---
 
@@ -66,20 +73,10 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stateData, err := h.oauthService.ValidateState(r.Context(), state)
-	if err != nil {
-		slog.Warn("invalid Google OAuth state", "error", err)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
+	stateData := h.callbackState(w, r, state, a2a.AgentGoogleBusiness)
+	if stateData == nil {
 		return
 	}
-
-	if !csrfCookieMatches(r, stateData.Nonce) {
-		slog.Warn("Google OAuth CSRF cookie mismatch", "business_id", stateData.BusinessID)
-		h.clearOAuthCSRFCookie(w)
-		http.Redirect(w, r, "/integrations?error=invalid_state", http.StatusFound)
-		return
-	}
-	h.clearOAuthCSRFCookie(w)
 
 	form := url.Values{
 		"code":          {code},
@@ -88,7 +85,13 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		"redirect_uri":  {h.cfg.GoogleRedirectURI},
 		"grant_type":    {"authorization_code"},
 	}
-	resp, err := h.httpClient.PostForm(h.googleTokenURL(), form)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.googleTokenURL(), strings.NewReader(form.Encode()))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := h.httpClient.Do(req)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "Google token exchange failed", "error", err)
 		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
@@ -96,7 +99,11 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		http.Redirect(w, r, "/integrations?error=token_exchange", http.StatusFound)
+		return
+	}
 	var tokenResp struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
@@ -115,6 +122,7 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 	accounts, err := h.googleDiscoverAccounts(r.Context(), tokenResp.AccessToken)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "Google account discovery failed", "error", err)
@@ -150,7 +158,6 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 
 	if len(allLocations) == 1 {
 		loc := allLocations[0]
-		expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 		_, err = h.integrationService.Connect(r.Context(), service.ConnectParams{
 			BusinessID:   stateData.BusinessID,
 			ActorID:      stateData.UserID,
@@ -181,11 +188,12 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
+		ExpiresAt:    expiresAt,
 		BusinessID:   stateData.BusinessID.String(),
 		Locations:    allLocations,
 	}
 	tempJSON, _ := json.Marshal(tempData)
-	redisKey := "google_temp:" + stateData.BusinessID.String()
+	redisKey := googleTempKey(stateData.BusinessID, stateData.UserID)
 	if err := h.storeTempCreds(r.Context(), redisKey, tempJSON, tempOAuthCredsTTL); err != nil {
 		slog.ErrorContext(r.Context(), "failed to store Google temp data in Redis", "error", err)
 		http.Redirect(w, r, "/integrations?error=internal_error", http.StatusFound)
@@ -210,7 +218,10 @@ func (h *OAuthHandler) googleDiscoverAccounts(ctx context.Context, accessToken s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read Google response: %w", err)
+	}
 	var result struct {
 		Accounts []googleAccount `json:"accounts"`
 	}
@@ -235,7 +246,10 @@ func (h *OAuthHandler) googleDiscoverLocations(ctx context.Context, accessToken,
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read Google response: %w", err)
+	}
 	var result struct {
 		Locations []googleLocation `json:"locations"`
 	}
@@ -259,7 +273,7 @@ func (h *OAuthHandler) GoogleLocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	redisKey := "google_temp:" + bc.BusinessID.String()
+	redisKey := googleTempKey(bc.BusinessID, bc.UserID)
 	val, err := h.loadTempCreds(r.Context(), redisKey)
 	if err != nil {
 		writeJSONError(w, http.StatusGone, "Google session expired, please reconnect")
@@ -316,7 +330,7 @@ func (h *OAuthHandler) GoogleSelectLocation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	redisKey := "google_temp:" + bc.BusinessID.String()
+	redisKey := googleTempKey(bc.BusinessID, bc.UserID)
 	val, err := h.loadTempCreds(r.Context(), redisKey)
 	if err != nil {
 		writeJSONError(w, http.StatusGone, "Google session expired, please reconnect")
@@ -343,7 +357,10 @@ func (h *OAuthHandler) GoogleSelectLocation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	expiresAt := time.Now().Add(time.Duration(tempData.ExpiresIn) * time.Second)
+	expiresAt := tempData.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = time.Now().Add(time.Duration(tempData.ExpiresIn) * time.Second)
+	}
 	integration, err := h.integrationService.Connect(r.Context(), service.ConnectParams{
 		BusinessID:   bc.BusinessID,
 		ActorID:      bc.UserID,

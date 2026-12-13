@@ -71,6 +71,8 @@ type ContentTemplateRepository interface {
 // IntegrationRepository persists per-business platform integrations.
 type IntegrationRepository interface {
 	Create(ctx context.Context, integration *Integration) error
+	// Replace retires the previous rows and inserts their successor atomically.
+	Replace(ctx context.Context, retireIDs []uuid.UUID, integration *Integration) error
 	GetByID(ctx context.Context, id uuid.UUID) (*Integration, error)
 	GetByBusinessAndPlatform(ctx context.Context, businessID uuid.UUID, platform string) (*Integration, error)
 	ListByBusinessID(ctx context.Context, businessID uuid.UUID) ([]Integration, error)
@@ -141,6 +143,11 @@ type IntegrationRepository interface {
 	CountRekeyRemaining(ctx context.Context, targetVersion int16) (int, error)
 }
 
+// PassLocker runs fn only when this replica acquires the worker's lock.
+type PassLocker interface {
+	WithLock(ctx context.Context, fn func() error) (bool, error)
+}
+
 // SyncStateRepository persists the proactive platform-sync reconciliation
 // state — one row per (business, platform, external_id). It tracks when a
 // connected channel was last compared against its stored business profile,
@@ -164,19 +171,20 @@ type SyncStateRepository interface {
 
 	// MarkChecked records a successful reconcile: it stores the remote snapshot
 	// and drift result, resets consecutive_failures + last_error, and schedules
-	// the next check. driftDetected is derived from len(driftFields) > 0.
-	MarkChecked(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt time.Time) error
+	// the next check. All three completion methods take UpdatedAt from ListDue
+	// so a concurrent ScheduleImmediate keeps its earlier deadline.
+	MarkChecked(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) error
 
 	// MarkFailure records a failed fetch: it increments consecutive_failures,
 	// stores the (already-redacted) error, and applies the backoff next_check_at.
 	// Drift state is intentionally left unchanged — a fetch failure is "unknown",
 	// never "drift".
-	MarkFailure(ctx context.Context, id uuid.UUID, lastError string, checkedAt, nextCheckAt time.Time) error
+	MarkFailure(ctx context.Context, id uuid.UUID, lastError string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) error
 
 	// WithReconcileLock serializes the complete fleet-wide pass.
 	WithReconcileLock(ctx context.Context, fn func() error) (bool, error)
 	// MarkCheckedEpisode atomically applies drift state and its episode lifecycle.
-	MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt time.Time) (DriftAlertEpisode, error)
+	MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) (DriftAlertEpisode, error)
 	ListPendingDriftAlerts(ctx context.Context) ([]DriftAlertEpisode, error)
 	GetCurrentDriftAlert(ctx context.Context, id, episodeID uuid.UUID) (DriftAlertEpisode, error)
 	MarkDriftTaskCreated(ctx context.Context, id, episodeID uuid.UUID) error
@@ -200,6 +208,7 @@ type BusinessMembershipRepository interface {
 	Insert(ctx context.Context, tx pgx.Tx, m *BusinessMember) error
 
 	GetByBusinessUser(ctx context.Context, businessID, userID uuid.UUID) (*BusinessMember, error)
+	GetByBusinessUserInTx(ctx context.Context, tx pgx.Tx, businessID, userID uuid.UUID) (*BusinessMember, error)
 
 	ListByBusiness(ctx context.Context, businessID uuid.UUID) ([]BusinessMember, error)
 	ListByUser(ctx context.Context, userID uuid.UUID) ([]BusinessMember, error)
@@ -272,6 +281,7 @@ type InvitationRepository interface {
 	// CreateInTx + CountPendingByBusinessInTx hold under Serializable for the 20-pending cap.
 	CreateInTx(ctx context.Context, tx pgx.Tx, inv *Invitation) error
 	GetByTokenHash(ctx context.Context, tokenHash string) (*Invitation, error)
+	GetByTokenHashInTx(ctx context.Context, tx pgx.Tx, tokenHash string) (*Invitation, error)
 	ListPendingByBusiness(ctx context.Context, businessID uuid.UUID) ([]Invitation, error)
 	CountPendingByBusiness(ctx context.Context, businessID uuid.UUID) (int, error)
 	CountPendingByBusinessInTx(ctx context.Context, tx pgx.Tx, businessID uuid.UUID) (int, error)
@@ -563,7 +573,11 @@ type AgentTaskRepository interface {
 	ResolveOriginConversationIDs(ctx context.Context, businessID, userID string, tasks []AgentTask) (map[string]string, error)
 	UpdateVerification(ctx context.Context, businessID, taskID string, update AgentTaskVerificationUpdate) error
 	RestartVerification(ctx context.Context, businessID, taskID string) (*AgentTask, error)
-	RecoverStaleVerifications(ctx context.Context, before time.Time) error
+	// ClaimRecoverableVerifications advances the attempt for deferred or abandoned
+	// readbacks. Zero pendingBefore reclaims every pending task (startup); a
+	// non-zero pendingBefore only reclaims pending tasks older than that cutoff
+	// so healthy queued work is not churned. Exhausted attempts settle as interrupted.
+	ClaimRecoverableVerifications(ctx context.Context, pendingBefore, runningBefore time.Time, maxAttempts int64, limit int) ([]AgentTask, error)
 }
 
 // --- HITL — pending tool-call batches. See docs/pkg/hitlstore.md + docs/pkg/domain-repository.md. ---

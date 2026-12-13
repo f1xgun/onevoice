@@ -247,6 +247,7 @@ func (o *Orchestrator) Run(ctx context.Context, req RunRequest) (<-chan Event, e
 	}
 
 	ctx = a2a.WithConversationID(ctx, req.ConversationID)
+	ctx = a2a.WithTier(ctx, state.Tier)
 	ctx = imagegen.WithTurnBudget(ctx)
 
 	go func() {

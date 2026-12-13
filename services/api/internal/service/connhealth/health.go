@@ -83,7 +83,7 @@ func ReadFromMetadata(meta map[string]interface{}) Result {
 		res.ReasonCode = rc
 	}
 	if ts, ok := sub["checked_at"].(string); ok {
-		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
 			res.CheckedAt = parsed
 		}
 	}
@@ -118,7 +118,7 @@ func MergeIntoMetadata(existing map[string]interface{}, res Result) map[string]i
 	sub := map[string]interface{}{
 		"status":      string(res.Status),
 		"reason_code": res.ReasonCode,
-		"checked_at":  res.CheckedAt.UTC().Format(time.RFC3339),
+		"checked_at":  res.CheckedAt.UTC().Format(time.RFC3339Nano),
 	}
 	if nudged := ReadNudgedAt(existing); !nudged.IsZero() {
 		sub["nudged_at"] = nudged.UTC().Format(time.RFC3339)
@@ -138,7 +138,7 @@ func HealthPatch(existing map[string]interface{}, res Result) map[string]interfa
 	sub := map[string]interface{}{
 		"status":      string(res.Status),
 		"reason_code": res.ReasonCode,
-		"checked_at":  res.CheckedAt.UTC().Format(time.RFC3339),
+		"checked_at":  res.CheckedAt.UTC().Format(time.RFC3339Nano),
 	}
 	if nudged := ReadNudgedAt(existing); !nudged.IsZero() {
 		sub["nudged_at"] = nudged.UTC().Format(time.RFC3339)

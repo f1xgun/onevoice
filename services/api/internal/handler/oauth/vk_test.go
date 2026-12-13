@@ -151,7 +151,7 @@ func TestGetVKAuthURL_OAuthNotConfigured(t *testing.T) {
 
 func TestVKCallback_ExchangesCode(t *testing.T) {
 	businessID := uuid.New()
-	_ = uuid.New()
+	userID := uuid.New()
 
 	vkServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -170,6 +170,7 @@ func TestVKCallback_ExchangesCode(t *testing.T) {
 
 	stateData := &service.OAuthStateData{
 		BusinessID: businessID,
+		UserID:     userID,
 		Platform:   "vk",
 		Nonce:      "csrf-nonce",
 	}
@@ -199,7 +200,7 @@ func TestVKCallback_ExchangesCode(t *testing.T) {
 		t.Errorf("expected redirect to /integrations?vk_step=select_community, got: %s", location)
 	}
 
-	tempKey := fmt.Sprintf("vk_temp_token:%s", businessID.String())
+	tempKey := vkTempTokenKey(businessID, userID)
 	storedToken, err := redisClient.Get(context.Background(), tempKey).Result()
 	if err != nil {
 		t.Fatalf("expected temp token in redis: %v", err)
@@ -209,6 +210,13 @@ func TestVKCallback_ExchangesCode(t *testing.T) {
 	}
 
 	mockOAuth.AssertExpectations(t)
+	other := httptest.NewRequest(http.MethodGet, "/oauth/vk/communities", http.NoBody)
+	other = other.WithContext(oauthBizCtx(businessID, uuid.New(), authz.PermIntegrationsConnect))
+	denied := httptest.NewRecorder()
+	h.VKCommunities(denied, other)
+	if denied.Code != http.StatusGone {
+		t.Fatalf("another member got %d, want 410", denied.Code)
+	}
 }
 
 func TestVKCallback_InvalidState(t *testing.T) {

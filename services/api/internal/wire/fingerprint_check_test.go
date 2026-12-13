@@ -26,6 +26,9 @@ func (s *stubIntegrationRepo) CountIntegrationsWithDifferentFingerprint(_ contex
 }
 
 func (s *stubIntegrationRepo) Create(_ context.Context, _ *domain.Integration) error { return nil }
+func (s *stubIntegrationRepo) Replace(_ context.Context, _ []uuid.UUID, _ *domain.Integration) error {
+	return errors.New("unexpected integration replacement")
+}
 func (s *stubIntegrationRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.Integration, error) {
 	return nil, domain.ErrIntegrationNotFound
 }

@@ -53,7 +53,7 @@ type IntegrationStore interface {
 // Checker computes and persists per-integration connection health. It is the
 // concrete collaborator behind IntegrationHandler.VerifyIntegrations
 // (synchronous per-business CheckAll) and the shared probe body of the Yandex
-// worker (CheckIntegration). All writes go through UpdateMetadata (targeted
+// worker (CheckIntegration). All writes go through SetMetadataKeys (targeted
 // jsonb) and are audited via integration.metadata_updated — no new audit action
 // and no schema migration.
 type Checker struct {
@@ -113,15 +113,14 @@ func (c *Checker) CheckAll(ctx context.Context, businessID uuid.UUID) ([]Integra
 // CheckIntegration probes one integration, applies the fail-soft demotion rule
 // against its prior stored verdict, persists the verdict via a targeted
 // jsonb_set on the connection_health sub-key, audits the write, and returns the
-// effective (post-demotion) Result together with the exact patch it wrote. The
-// second return is the { connection_health: {...} } patch (carrying any
-// preserved nudged_at), which the worker layers its nudge stamp / clear onto and
-// re-persists through the same targeted write — so neither write ever touches a
-// sibling key and the stale pre-check integ.Metadata is never re-persisted
-// wholesale. Shared by CheckAll and the worker.
+// effective verdict and its patch. The worker can clear a legacy nudged_at
+// stamp using the same checked_at guard as the initial write.
 func (c *Checker) CheckIntegration(ctx context.Context, integ domain.Integration) (Result, map[string]interface{}, error) {
 	prev := ReadFromMetadata(integ.Metadata)
 	probed := c.probePlatform(ctx, integ)
+	if !probed.CheckedAt.IsZero() && probed.CheckedAt.Before(prev.CheckedAt) {
+		return prev, nil, nil
+	}
 	effective := DemoteOnlyIfConclusive(prev, probed)
 
 	patch := HealthPatch(integ.Metadata, effective)

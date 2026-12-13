@@ -69,6 +69,7 @@ type ReviewSyncer struct {
 	reviewRepo   domain.ReviewRepository
 	drafter      DraftPassRunner // nil = AI drafts disabled
 	syncInterval time.Duration
+	locker       domain.PassLocker
 }
 
 // NewReviewSyncer creates a ReviewSyncer. syncInterval 0 disables the ticker
@@ -94,12 +95,16 @@ func NewReviewSyncer(
 	}
 }
 
-// Start runs SyncAll immediately, then repeats on syncInterval until ctx is done.
+func (s *ReviewSyncer) SetPassLocker(locker domain.PassLocker) {
+	s.locker = locker
+}
+
+// Start runs an initial pass and repeats it only when background sync is enabled.
 func (s *ReviewSyncer) Start(ctx context.Context) {
-	s.runOnce(ctx)
 	if s.syncInterval <= 0 {
 		return
 	}
+	s.runOnce(ctx)
 	ticker := time.NewTicker(s.syncInterval)
 	defer ticker.Stop()
 	for {
@@ -113,7 +118,13 @@ func (s *ReviewSyncer) Start(ctx context.Context) {
 }
 
 func (s *ReviewSyncer) runOnce(ctx context.Context) {
-	if err := s.SyncAll(ctx); err != nil {
+	var err error
+	if s.locker != nil {
+		_, err = s.locker.WithLock(ctx, func() error { return s.SyncAll(ctx) })
+	} else {
+		err = s.SyncAll(ctx)
+	}
+	if err != nil {
 		slog.Error("review sync failed", "error", err)
 	}
 }

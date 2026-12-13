@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,15 +26,14 @@ type verificationTaskRepo struct {
 	task domain.AgentTask
 }
 
-type blockingRecoveryRepo struct {
-	domain.AgentTaskRepository
-	calls atomic.Int64
-}
-
-func (r *blockingRecoveryRepo) GetByID(ctx context.Context, _, _ string) (*domain.AgentTask, error) {
-	r.calls.Add(1)
-	<-ctx.Done()
-	return nil, ctx.Err()
+func (r *verificationTaskRepo) ClaimRecoverableVerifications(_ context.Context, _, _ time.Time, _ int64, limit int) ([]domain.AgentTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if limit == 0 || r.task.VerificationStatus != domain.VerificationPending {
+		return nil, nil
+	}
+	r.task.VerificationAttempt++
+	return []domain.AgentTask{r.task}, nil
 }
 
 func (r *verificationTaskRepo) GetByID(_ context.Context, businessID, taskID string) (*domain.AgentTask, error) {
@@ -151,21 +150,43 @@ func TestTaskVerificationWorkerDoesNotReadDeletedOrDisconnectedTarget(t *testing
 	})
 }
 
-func TestTaskVerificationShutdownBoundsRecoveryAcrossFullQueue(t *testing.T) {
-	repo := &blockingRecoveryRepo{}
-	verifier := NewTaskVerification(repo, nil, nil, nil, nil, nil, 64)
-	verifier.accepting = true
-	for i := 0; i < cap(verifier.jobs); i++ {
-		verifier.jobs <- verificationJob{businessID: "business", taskID: string(rune(i)), attempt: 1}
-	}
-
+func TestTaskVerificationShutdownAndOverflowLeavePending(t *testing.T) {
+	v, repo, _, _ := verificationFixture(platform.RemoteSnapshot{}, nil)
+	v.accepting = true
+	require.NoError(t, v.Enqueue(repo.task.BusinessID, repo.task.ID, 1))
+	require.ErrorIs(t, v.Enqueue(repo.task.BusinessID, repo.task.ID, 1), ErrVerificationQueueFull)
+	require.Equal(t, domain.VerificationPending, repo.task.VerificationStatus)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	started := time.Now()
-	verifier.maintain(ctx)
+	v.maintain(ctx)
+	require.Empty(t, v.jobs)
+	require.ErrorIs(t, v.Enqueue(repo.task.BusinessID, repo.task.ID, 1), ErrVerificationQueueFull)
+	require.Equal(t, domain.VerificationPending, repo.task.VerificationStatus)
+	require.Empty(t, repo.task.VerificationErrorCode)
+}
 
-	assert.Less(t, time.Since(started), 6*time.Second)
-	assert.Equal(t, int64(64), repo.calls.Load())
+func TestTaskVerificationRecoversAtStartupAndOnTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, repo, reader, _ := verificationFixture(platform.RemoteSnapshot{Fields: map[string]string{platform.FieldTitle: "Frozen name"}}, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var wg sync.WaitGroup
+		v.Start(ctx, 1, &wg)
+		synctest.Wait()
+		require.Equal(t, domain.VerificationVerified, repo.task.VerificationStatus)
+		require.EqualValues(t, 2, repo.task.VerificationAttempt)
+
+		repo.mu.Lock()
+		repo.task.VerificationStatus = domain.VerificationPending
+		repo.mu.Unlock()
+		time.Sleep(verificationRecoveryInterval)
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+		require.Equal(t, domain.VerificationVerified, repo.task.VerificationStatus)
+		require.EqualValues(t, 3, repo.task.VerificationAttempt)
+		require.Equal(t, 2, reader.calls)
+	})
 }
 
 type yandexVerificationRequester struct {

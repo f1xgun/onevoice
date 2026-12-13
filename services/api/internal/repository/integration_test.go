@@ -723,3 +723,47 @@ func TestTelegramConcurrentClaimConflict(t *testing.T) {
 	require.ErrorIs(t, repo.UpdateExternalID(ctx, id, "-100123"), domain.ErrIntegrationClaimedByOtherTenant)
 	require.NoError(t, pool.ExpectationsWereMet())
 }
+
+func TestIntegrationReplace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failInsert bool
+	}{
+		{"commit", false},
+		{"rollback on conflict", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, pool := newTestIntegrationRepo(t)
+			defer pool.Close()
+			first, second := uuid.New(), uuid.New()
+			pool.ExpectBegin()
+			for _, id := range []uuid.UUID{first, second} {
+				pool.ExpectExec(`UPDATE integrations SET deleted_at = \$1, updated_at = \$1 WHERE id = \$2 AND deleted_at IS NULL`).
+					WithArgs(pgxmock.AnyArg(), id).
+					WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			}
+			row := &domain.Integration{ID: uuid.New(), BusinessID: uuid.New(), Platform: "vk"}
+			args := make([]any, len(integrationColumns))
+			for i := range args {
+				args[i] = pgxmock.AnyArg()
+			}
+			args[0], args[1], args[2] = row.ID, row.BusinessID, row.Platform
+			insert := pool.ExpectExec("INSERT INTO integrations.*wrapped_dek.*key_version.*encryption_key_fingerprint").WithArgs(args...)
+			if tc.failInsert {
+				insert.WillReturnError(&pgconn.PgError{Code: "23505"})
+				pool.ExpectRollback()
+			} else {
+				insert.WillReturnResult(pgxmock.NewResult("INSERT", 1))
+				pool.ExpectCommit()
+			}
+
+			err := repo.Replace(context.Background(), []uuid.UUID{first, uuid.Nil, first, second}, row)
+			if tc.failInsert {
+				require.ErrorIs(t, err, domain.ErrIntegrationExists)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, pool.ExpectationsWereMet())
+		})
+	}
+}

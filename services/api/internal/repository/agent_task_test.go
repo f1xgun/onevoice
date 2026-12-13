@@ -117,24 +117,64 @@ func TestAgentTaskRepository_RestartVerificationCASAllowsOneRerun(t *testing.T) 
 	assert.EqualValues(t, 2, fetched.VerificationAttempt)
 }
 
-func TestAgentTaskRepository_RecoveryLeavesCurrentOtherInstanceLeaseAlone(t *testing.T) {
-	db := setupMongoTestDB(t)
-	repo := NewAgentTaskRepository(db)
+func TestAgentTaskRepository_ClaimRecoverableVerifications(t *testing.T) {
+	repo := NewAgentTaskRepository(setupMongoTestDB(t))
 	ctx := context.Background()
 	now := time.Now()
-	stale := &domain.AgentTask{BusinessID: "biz-stale", Type: "sync_title", Status: "done", Platform: "telegram", VerificationStatus: domain.VerificationRunning, VerificationAttempt: 1, VerificationUpdatedAt: ptrTime(now.Add(-3 * time.Hour))}
-	current := &domain.AgentTask{BusinessID: "biz-current", Type: "sync_title", Status: "done", Platform: "telegram", VerificationStatus: domain.VerificationRunning, VerificationAttempt: 1, VerificationUpdatedAt: ptrTime(now)}
-	require.NoError(t, repo.Create(ctx, stale))
-	require.NoError(t, repo.Create(ctx, current))
-	require.NoError(t, repo.RecoverStaleVerifications(ctx, now.Add(-2*time.Hour)))
-	gotStale, _ := repo.GetByID(ctx, stale.BusinessID, stale.ID)
-	gotCurrent, _ := repo.GetByID(ctx, current.BusinessID, current.ID)
-	assert.Equal(t, domain.VerificationError, gotStale.VerificationStatus)
-	assert.Equal(t, "interrupted", gotStale.VerificationErrorCode)
-	assert.Equal(t, domain.VerificationRunning, gotCurrent.VerificationStatus)
-}
+	old := now.Add(-time.Hour)
+	create := func(status, verification string, attempt int64, updated time.Time) string {
+		t.Helper()
+		task := &domain.AgentTask{BusinessID: "biz", Status: status, VerificationStatus: verification,
+			VerificationAttempt: attempt, VerificationUpdatedAt: &updated}
+		require.NoError(t, repo.Create(ctx, task))
+		return task.ID
+	}
+	stale := create("done", domain.VerificationRunning, 1, old)
+	pending := create("done", domain.VerificationPending, 2, now)
+	current := create("done", domain.VerificationRunning, 3, now)
+	notDone := create("running", domain.VerificationPending, 1, old)
+	exhausted := []string{
+		create("done", domain.VerificationPending, 3, old),
+		create("done", domain.VerificationRunning, 4, old),
+	}
 
-func ptrTime(value time.Time) *time.Time { return &value }
+	// Steady-state recovery skips freshly queued pending tasks so in-flight queues aren't churned.
+	periodicClaimed, err := repo.ClaimRecoverableVerifications(ctx, now.Add(-2*time.Minute), now.Add(-5*time.Minute), 3, 2)
+	require.NoError(t, err)
+	require.Len(t, periodicClaimed, 1)
+	require.Equal(t, stale, periodicClaimed[0].ID)
+	require.Equal(t, domain.VerificationPending, periodicClaimed[0].VerificationStatus)
+	require.EqualValues(t, 2, periodicClaimed[0].VerificationAttempt)
+
+	// Even after the replacement starts running, the prior worker cannot settle it.
+	require.NoError(t, repo.UpdateVerification(ctx, "biz", stale, domain.AgentTaskVerificationUpdate{
+		ExpectedStatus: domain.VerificationPending, Status: domain.VerificationRunning, Attempt: 2,
+	}))
+	require.ErrorIs(t, repo.UpdateVerification(ctx, "biz", stale, domain.AgentTaskVerificationUpdate{
+		ExpectedStatus: domain.VerificationRunning, Status: domain.VerificationVerified, Attempt: 1,
+	}), domain.ErrAgentTaskNotFound)
+
+	// Startup recovery (zero pendingBefore) immediately claims surviving pending tasks.
+	startupClaimed, err := repo.ClaimRecoverableVerifications(ctx, time.Time{}, now.Add(-5*time.Minute), 3, 2)
+	require.NoError(t, err)
+	require.Len(t, startupClaimed, 1)
+	require.Equal(t, pending, startupClaimed[0].ID)
+	require.Equal(t, domain.VerificationPending, startupClaimed[0].VerificationStatus)
+	require.EqualValues(t, 3, startupClaimed[0].VerificationAttempt)
+	for _, id := range exhausted {
+		task, err := repo.GetByID(ctx, "biz", id)
+		require.NoError(t, err)
+		require.Equal(t, domain.VerificationError, task.VerificationStatus)
+		require.Equal(t, "interrupted", task.VerificationErrorCode)
+		require.NotNil(t, task.VerificationCheckedAt)
+	}
+	active, err := repo.GetByID(ctx, "biz", current)
+	require.NoError(t, err)
+	require.Equal(t, domain.VerificationRunning, active.VerificationStatus)
+	unfinished, err := repo.GetByID(ctx, "biz", notDone)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, unfinished.VerificationAttempt)
+}
 
 func TestAgentTaskRepository_ResolveOriginConversationIDsScopesAndFailsClosed(t *testing.T) {
 	db := setupMongoTestDB(t)

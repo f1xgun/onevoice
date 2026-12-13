@@ -98,6 +98,14 @@ func (r *businessMembershipRepository) Insert(ctx context.Context, tx pgx.Tx, m 
 // GetByBusinessUser fetches a single membership row by composite PK.
 // Returns domain.ErrMembershipNotFound on no rows.
 func (r *businessMembershipRepository) GetByBusinessUser(ctx context.Context, businessID, userID uuid.UUID) (*domain.BusinessMember, error) {
+	return r.getByBusinessUser(ctx, r.pool, businessID, userID)
+}
+
+func (r *businessMembershipRepository) GetByBusinessUserInTx(ctx context.Context, tx pgx.Tx, businessID, userID uuid.UUID) (*domain.BusinessMember, error) {
+	return r.getByBusinessUser(ctx, tx, businessID, userID)
+}
+
+func (r *businessMembershipRepository) getByBusinessUser(ctx context.Context, db pgxPool, businessID, userID uuid.UUID) (*domain.BusinessMember, error) {
 	sql, args, err := r.sb.
 		Select(
 			"business_id", "user_id", "role_id", "status",
@@ -111,7 +119,7 @@ func (r *businessMembershipRepository) GetByBusinessUser(ctx context.Context, bu
 		return nil, fmt.Errorf("build select business_member: %w", err)
 	}
 
-	m, scanErr := scanBusinessMember(r.pool.QueryRow(ctx, sql, args...))
+	m, scanErr := scanBusinessMember(db.QueryRow(ctx, sql, args...))
 	if scanErr != nil {
 		if errors.Is(scanErr, pgx.ErrNoRows) {
 			return nil, domain.ErrMembershipNotFound

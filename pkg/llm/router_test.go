@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/f1xgun/onevoice/pkg/billingclient"
 	"github.com/f1xgun/onevoice/pkg/llm"
 	"github.com/f1xgun/onevoice/pkg/metrics"
 )
@@ -760,6 +761,78 @@ func TestRouter_RateLimit_CheckerError_Propagated(t *testing.T) {
 // Task 4 tests — billing and failure recording
 // ---------------------------------------------------------------------------
 
+type billingWriterFunc func(context.Context, *llm.UsageLog) error
+
+func (f billingWriterFunc) LogUsage(ctx context.Context, log *llm.UsageLog) error {
+	return f(ctx, log)
+}
+
+func TestRouter_Billing_Retries(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		failure             error
+		failures, wantCalls int
+	}{
+		{"recovers", billingclient.ErrTransient, 1, 2},
+		{"exhausted", billingclient.ErrTransient, 4, 3},
+		{"permanent", fmt.Errorf("api 400: %w", billingclient.ErrInvalidPayload), 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts []llm.UsageLog
+			writer := billingWriterFunc(func(_ context.Context, log *llm.UsageLog) error {
+				attempts = append(attempts, *log)
+				if len(attempts) <= tc.failures {
+					return tc.failure
+				}
+				return nil
+			})
+			r := llm.NewRouter(newTestRegistry(healthyEntry("gpt-4", "openai", 1, 3, 300)),
+				llm.WithProvider(makeStub("openai")), llm.WithBilling(writer), llm.WithBillingBackoff(0, 0))
+			_, err := r.Chat(t.Context(), llm.ChatRequest{Model: "gpt-4", BusinessID: uuid.New()})
+			require.NoError(t, err)
+			require.NoError(t, r.Close(t.Context()))
+			require.Len(t, attempts, tc.wantCalls)
+			require.NotEqual(t, uuid.Nil, attempts[0].ID)
+			for _, attempt := range attempts[1:] {
+				require.Equal(t, attempts[0], attempt)
+			}
+		})
+	}
+}
+
+func TestRouter_CloseWaitsForBilling(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	finished := false
+	writer := billingWriterFunc(func(ctx context.Context, _ *llm.UsageLog) error {
+		close(started)
+		select {
+		case <-release:
+			finished = true
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	r := llm.NewRouter(newTestRegistry(healthyEntry("gpt-4", "openai", 1, 3, 300)),
+		llm.WithProvider(makeStub("openai")), llm.WithBilling(writer))
+	req := llm.ChatRequest{Model: "gpt-4", BusinessID: uuid.New()}
+	_, err := r.Chat(t.Context(), req)
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("billing did not start")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, r.Close(ctx), context.DeadlineExceeded)
+	close(release)
+	require.NoError(t, r.Close(t.Context()))
+	require.True(t, finished)
+	_, err = r.Chat(t.Context(), req)
+	require.Error(t, err)
+}
+
 func TestRouter_Billing_LoggedAfterSuccess(t *testing.T) {
 	entry := healthyEntry("gpt-4", "openai", 1.0, 3.0, 300)
 	registry := newTestRegistry(entry)
@@ -789,18 +862,10 @@ func TestRouter_Billing_LoggedAfterSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hello", resp.Content)
 
-	year, month := time.Now().Year(), int(time.Now().Month())
-
-	assert.Eventually(t, func() bool {
-		logs, err := billing.GetMonthlyUsage(context.Background(), userID, year, month)
-		return err == nil && len(logs) == 1
-	}, 200*time.Millisecond, 5*time.Millisecond, "billing log should appear")
-
-	logs, err := billing.GetMonthlyUsage(context.Background(), userID, year, month)
-	require.NoError(t, err)
-	require.Len(t, logs, 1)
-
-	log := logs[0]
+	require.NoError(t, r.Close(t.Context()))
+	require.Equal(t, 1, billing.CallCount())
+	log := billing.LastLog()
+	assert.Equal(t, userID, log.UserID)
 	assert.Equal(t, "gpt-4", log.Model)
 	assert.Equal(t, "openai", log.Provider)
 	assert.Equal(t, 500, log.InputTokens)
@@ -849,9 +914,7 @@ func TestRouter_Billing_PersistsBusinessID(t *testing.T) {
 	assert.Equal(t, businessID, last.BusinessID)
 }
 
-// Chat() with BusinessID == uuid.Nil must NOT call the Writer at all
-// (system-level callers titler/draft_reply currently pass uuid.Nil; the
-// wiring layer retro-fits them with real BusinessIDs at call sites).
+// A chat without business attribution must not call the billing writer.
 func TestRouter_Billing_SkipsWhenBusinessIDNil(t *testing.T) {
 	entry := healthyEntry("gpt-4", "openai", 1.0, 3.0, 300)
 	registry := newTestRegistry(entry)
@@ -876,7 +939,7 @@ func TestRouter_Billing_SkipsWhenBusinessIDNil(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, r.Close(t.Context()))
 	assert.Equal(t, 0, billing.CallCount(),
 		"LogUsage must NOT be called when ChatRequest.BusinessID is uuid.Nil")
 }

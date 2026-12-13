@@ -7,9 +7,8 @@
 // It is DECOUPLED from the subscriptions table: Track-A never creates a
 // subscription row per business, so a per-subscription grant loop would miss
 // every business. Instead the service iterates active businesses and resolves
-// each one's plan through the fail-safe BusinessPlanResolver (DB error / no
-// subscription → Free), then grants that plan's monthly_credits for the current
-// UTC billing period.
+// each one's plan. A missing subscription means Free. A store failure defers
+// the grant until the next pass so the monthly grant key remains available.
 package creditgrant
 
 import (
@@ -40,10 +39,10 @@ type Granter interface {
 	GrantMonthly(ctx context.Context, businessID uuid.UUID, monthlyCredits int, period string) (bool, error)
 }
 
-// PlanResolver resolves a business's plan (fail-safe Free).
+// PlanResolver resolves a business's plan without masking store failures.
 // *planresolver.Resolver satisfies it.
 type PlanResolver interface {
-	Resolve(ctx context.Context, businessID uuid.UUID) planresolver.Plan
+	ResolveStrict(ctx context.Context, businessID uuid.UUID) (planresolver.Plan, error)
 }
 
 // CacheInvalidator drops a business's cached plan after a grant so a subsequent
@@ -79,11 +78,8 @@ func New(enum Enumerator, granter Granter, resolver PlanResolver, invalidator Ca
 
 // GrantAll runs one grant pass over every active business for the current UTC
 // billing period and returns how many businesses were newly granted (0 on a
-// re-run in the same period — the grant is idempotent). Businesses whose plan
-// has monthly_credits <= 0 (unlimited/none, or the hard Free fallback when the
-// catalog is unreadable) are skipped. A single business's grant write failing is
-// logged and skipped so one bad row never aborts the fleet-wide pass; only an
-// enumeration failure aborts.
+// re-run in the same period). Plans with no allowance are skipped. A failure
+// resolving or granting one business does not abort the rest of the pass.
 func (s *Service) GrantAll(ctx context.Context) (int, error) {
 	period := s.now().UTC().Format(periodFormat)
 
@@ -97,7 +93,12 @@ func (s *Service) GrantAll(ctx context.Context) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return granted, err
 		}
-		plan := s.resolver.Resolve(ctx, id)
+		plan, err := s.resolver.ResolveStrict(ctx, id)
+		if err != nil {
+			s.log.WarnContext(ctx, "creditgrant: plan resolution failed",
+				"business_id", id, "period", period, "error", err)
+			continue
+		}
 		if plan.MonthlyCredits <= 0 {
 			continue
 		}

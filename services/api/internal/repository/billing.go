@@ -1,22 +1,4 @@
-// Package repository — billing.go
-//
-// billingRepository implements pkg/llm.BillingRepository for Postgres
-// (production wiring). The orchestrator's Router consumes only the narrow
-// Writer slice (LogUsage) — read methods exist here for services/api
-// consumers (daily-spend rate limiter via GetDailySpend; v1.5 billing UI via
-// GetUserBalance / GetMonthlyUsage).
-//
-// Live methods:
-//   - LogUsage      — write path; rejects uuid.Nil BusinessID defense-in-depth
-//     (the DB column is also NOT NULL).
-//   - GetDailySpend — read path for the daily-spend rate limiter; filters
-//     strictly by UTC calendar day so the limiter's "did this business
-//     exceed today's cap" check is wall-clock deterministic.
-//
-// Stubbed (TODO v1.5): GetUserBalance + GetMonthlyUsage. Both return zero
-// values + nil so callers compile against the interface today; the billing
-// UI ships the implementations.
-
+// Package repository implements Postgres usage logging and business billing queries.
 package repository
 
 import (
@@ -67,9 +49,7 @@ func NewBillingRepository(pool pgxPool) llm.BillingRepository {
 //
 // Credit metering (v1.6): the usage_logs INSERT and the credit_ledger charge
 // run in ONE transaction so a usage row and its credit consumption commit
-// atomically — a metering failure rolls back the usage row too. The whole call
-// is fire-and-forget from pkg/llm/router.go (logBilling discards the returned
-// error), so a rolled-back tx never blocks the chat turn.
+// atomically. A retry with the same ID cannot meter the usage twice.
 func (r *billingRepository) LogUsage(ctx context.Context, log *llm.UsageLog) error {
 	if log == nil {
 		return fmt.Errorf("LogUsage: log is required")
@@ -103,6 +83,7 @@ func (r *billingRepository) LogUsage(ctx context.Context, log *llm.UsageLog) err
 			log.ProviderCostUSD, log.CommissionUSD,
 			log.UserTier, log.CreatedAt,
 		).
+		Suffix("ON CONFLICT (id) DO NOTHING").
 		ToSql()
 	if err != nil {
 		return fmt.Errorf("LogUsage: build sql: %w", err)
@@ -114,11 +95,14 @@ func (r *billingRepository) LogUsage(ctx context.Context, log *llm.UsageLog) err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err = tx.Exec(ctx, sql, args...); err != nil {
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
 		return fmt.Errorf("LogUsage: exec: %w", err)
 	}
-	if err = r.ledger.MeterUsage(ctx, tx, log.BusinessID, log.ID); err != nil {
-		return fmt.Errorf("LogUsage: meter: %w", err)
+	if tag.RowsAffected() > 0 {
+		if err = r.ledger.MeterUsage(ctx, tx, log.BusinessID, log.ID); err != nil {
+			return fmt.Errorf("LogUsage: meter: %w", err)
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return fmt.Errorf("LogUsage: commit: %w", err)
@@ -144,7 +128,8 @@ func (r *billingRepository) LogUsage(ctx context.Context, log *llm.UsageLog) err
 const dayWindow = 24 * time.Hour
 
 func (r *billingRepository) GetDailySpend(ctx context.Context, businessID uuid.UUID, day time.Time) (float64, error) {
-	dayUTC := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	utc := day.UTC()
+	dayUTC := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
 	next := dayUTC.Add(dayWindow)
 
 	sql, args, err := r.sb.
@@ -219,19 +204,4 @@ func (r *billingRepository) GetMonthlyUsageSummary(ctx context.Context, business
 		return llm.MonthlyUsageSummary{}, fmt.Errorf("GetMonthlyUsageSummary: exec: %w", err)
 	}
 	return summary, nil
-}
-
-// GetUserBalance — legacy user-keyed stub retained to preserve the
-// llm.BillingRepository interface assertion. The billing summary uses the
-// business-keyed GetCreditBalance instead; the daily-spend rate limiter never
-// calls this. Returns 0, nil.
-func (r *billingRepository) GetUserBalance(_ context.Context, _ uuid.UUID) (float64, error) {
-	return 0, nil
-}
-
-// GetMonthlyUsage — legacy user-keyed stub retained to preserve the
-// llm.BillingRepository interface assertion. The billing summary uses the
-// business-keyed GetMonthlyUsageSummary instead. Returns nil, nil.
-func (r *billingRepository) GetMonthlyUsage(_ context.Context, _ uuid.UUID, _, _ int) ([]llm.UsageLog, error) {
-	return nil, nil
 }

@@ -16,33 +16,18 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v4"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/audit"
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/ratelimit"
+	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
-// PasswordResetService composes a pgxpool.Pool + repository pointers.
-// Mocking the full pool surface is overkill for the service-level tests
-// — we use a postgres-backed test only for end-to-end (test/integration).
-// Instead we stub each repository call via the function-variable seam
-// declared below. This keeps the test fast and deterministic without a
-// real DB connection.
-//
-// Pattern: the service holds *repository.PasswordResetTokenRepository
-// and *repository.EmailOutboxRepository. To replace them in tests
-// without exporting fields, the test file constructs a PasswordResetService
-// alternate `psvcUnderTest` struct that wraps the service's two methods
-// (RequestReset, ConfirmReset) but with seamed deps. We achieve this by
-// reimplementing the same control flow against fake deps — the tests
-// below DO NOT exercise the real Postgres tx layer; that's the
-// integration suite's job (Task 9). Service-level tests focus on the
-// no-enumeration contract, the rate-limit, the symmetric audit row,
-// and the password-too-weak fast-path.
-//
-// This split is documented as a deviation in the SUMMARY.
+// RequestReset tests use psvcUnderTest for the email and rate-limit paths.
+// ConfirmReset tests exercise the service with a mocked Postgres transaction.
 
 // fakeUserRepo is the minimal UserRepoForReset double for service tests.
 type fakeUserRepo struct {
@@ -414,11 +399,10 @@ func TestPasswordResetService_RateLimit_SelfHealsMissingTTL(t *testing.T) {
 
 // TestPasswordResetService_WipeRefreshTokens_DeletesOnlyTargetUserKeys
 // seeds Redis with several refresh-token entries for two users, runs
-// wipeRefreshTokens for one of them, and asserts ONLY the target's keys
+// wipeRefreshTokensForUser for one of them, and asserts ONLY the target's keys
 // are removed.
 func TestPasswordResetService_WipeRefreshTokens_DeletesOnlyTargetUserKeys(t *testing.T) {
 	r := newTestRedis(t)
-	svc := &PasswordResetService{redis: r}
 	ctx := context.Background()
 
 	target := uuid.New()
@@ -431,7 +415,7 @@ func TestPasswordResetService_WipeRefreshTokens_DeletesOnlyTargetUserKeys(t *tes
 		require.NoError(t, r.Set(ctx, fmt.Sprintf("onevoice:auth:refresh_token:o-%d", i), other.String(), time.Hour).Err())
 	}
 
-	require.NoError(t, svc.wipeRefreshTokens(ctx, target))
+	require.NoError(t, wipeRefreshTokensForUser(ctx, r, target))
 
 	for i := 0; i < 3; i++ {
 		_, err := r.Get(ctx, fmt.Sprintf("onevoice:auth:refresh_token:t-%d", i)).Result()
@@ -462,4 +446,28 @@ func TestResetEmailSubject_LockedRU(t *testing.T) {
 	require.Equal(t, "Восстановление пароля — OneVoice", resetEmailSubject)
 	require.True(t, strings.Contains(buildResetEmailHTML("https://x", "X"), "Восстановление"))
 	require.True(t, strings.Contains(buildResetEmailPlainText("https://x", "X"), "Здравствуйте"))
+}
+
+func TestRefreshToken_ConfirmResetDuringRotation(t *testing.T) {
+	pool, err := pgxmock.NewPool()
+	require.NoError(t, err)
+	defer pool.Close()
+	rdb := newTestRedis(t)
+	users := newFakeUserRepo()
+	user := users.addUser(t, "user@example.com")
+	reset := &PasswordResetService{
+		pool: pool, tokenRepo: repository.NewPasswordResetTokenRepository(pool),
+		userRepo: users, redis: rdb,
+	}
+	hash := sha256.Sum256([]byte("reset-token"))
+	pool.ExpectBegin()
+	pool.ExpectQuery("WITH locked_user AS .*UPDATE password_reset_tokens").WithArgs(hash[:]).
+		WillReturnRows(pool.NewRows([]string{"user_id"}).AddRow(user.ID))
+	pool.ExpectCommit()
+
+	assertRefreshLosesRace(t, rdb, user, func() {
+		require.NoError(t, reset.ConfirmReset(context.Background(), "reset-token", "Qw8#vR2-nL5t", "1.2.3.4", "ua"))
+	})
+	require.Equal(t, user.ID, users.updateLastUser)
+	require.NoError(t, pool.ExpectationsWereMet())
 }
