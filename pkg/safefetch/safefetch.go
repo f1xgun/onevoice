@@ -39,6 +39,10 @@ const (
 
 	// DefaultMaxRedirects caps the redirect chain length.
 	DefaultMaxRedirects = 5
+
+	defaultMaxIdleConns        = 100
+	defaultMaxIdleConnsPerHost = 10
+	defaultIdleConnTimeout     = 90 * time.Second
 )
 
 // cgnatRange is RFC 6598 shared address space (100.64.0.0/10). Go's
@@ -170,6 +174,9 @@ func New(opts Options) *Fetcher {
 		network = "tcp4"
 	}
 	transport := &http.Transport{
+		MaxIdleConns:        defaultMaxIdleConns,
+		MaxIdleConnsPerHost: defaultMaxIdleConnsPerHost,
+		IdleConnTimeout:     defaultIdleConnTimeout,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, addr)
 		},

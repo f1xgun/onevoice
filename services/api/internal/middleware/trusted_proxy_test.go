@@ -21,14 +21,31 @@ func TestClientIP_RemoteAddrUntrustedIgnoresXFF(t *testing.T) {
 	assert.Equal(t, "1.2.3.4", middleware.ClientIP(r))
 }
 
-func TestClientIP_RemoteAddrTrustedReadsXFF(t *testing.T) {
+func TestClientIP_TrustedProxyChain(t *testing.T) {
 	require.NoError(t, middleware.InitTrustedProxies("10.0.0.0/8"))
-
-	r := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
-	r.RemoteAddr = "10.0.0.5:12345"
-	r.Header.Set("X-Forwarded-For", "9.9.9.9, 8.8.8.8")
-
-	assert.Equal(t, "9.9.9.9", middleware.ClientIP(r))
+	t.Cleanup(func() { _ = middleware.InitTrustedProxies("") })
+	for _, tc := range []struct {
+		name    string
+		headers []string
+		want    string
+	}{
+		{"spoofed prefix", []string{"1.2.3.4, 203.0.113.7"}, "203.0.113.7"},
+		{"trusted proxy", []string{"203.0.113.7, 10.0.0.2"}, "203.0.113.7"},
+		{"multiple lines", []string{"1.2.3.4", "203.0.113.7, 10.0.0.2"}, "203.0.113.7"},
+		{"all trusted", []string{"10.0.0.1, 10.0.0.2"}, "10.0.0.1"},
+		{"invalid last", []string{"1.2.3.4, invalid"}, "10.0.0.5"},
+		{"broken chain", []string{"1.2.3.4, invalid, 10.0.0.2"}, "10.0.0.5"},
+		{"empty hops and IPv6", []string{",2001:db8::0001, ,"}, "2001:db8::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			r.RemoteAddr = "10.0.0.5:12345"
+			for _, value := range tc.headers {
+				r.Header.Add("X-Forwarded-For", value)
+			}
+			assert.Equal(t, tc.want, middleware.ClientIP(r))
+		})
+	}
 }
 
 func TestClientIP_TrustedNoXFF_FallsBackToPeer(t *testing.T) {

@@ -213,3 +213,29 @@ func TestUnisenderSender_HTMLOptional(t *testing.T) {
 		t.Errorf("body.plaintext: want %q, got %q", "plain", parsed.Message.Body.Plaintext)
 	}
 }
+
+func TestUnisenderSender_ResponseReadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"truncated", "read response"},
+		{"oversize", "response exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				body := `{"status":"success","job_id":"abc"}`
+				if tc.name == "truncated" {
+					w.Header().Set("Content-Length", "100")
+				} else {
+					body += strings.Repeat(" ", maxUnisenderRespBytes)
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer srv.Close()
+			_, err := newTestSender(t, srv.URL).Send(t.Context(), Message{To: "test@example.com"})
+			if !errors.Is(err, ErrTransient) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want transient %s error, got %v", tc.want, err)
+			}
+		})
+	}
+}

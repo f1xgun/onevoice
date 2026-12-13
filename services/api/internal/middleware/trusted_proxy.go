@@ -9,21 +9,6 @@ import (
 	"sync"
 )
 
-// Trusted-proxy ClientIP helper.
-//
-// The default chi RealIP middleware trusts X-Forwarded-For unconditionally,
-// which lets an attacker spoof an IP and either (a) pin the lockout counter
-// to someone else's /16 to DoS them or (b) escape their own /16 to avoid
-// being rate-limited. We CANNOT remove RealIP (other middleware depends on
-// r.RemoteAddr being the upstream IP) but the lockout-key derivation MUST
-// use this stricter ClientIP() instead.
-//
-// Behavior: when the connection's peer IP (split off r.RemoteAddr) is in a
-// TRUSTED_PROXY_CIDRS-allowlisted CIDR, the leftmost X-Forwarded-For entry
-// is returned. Otherwise the peer IP is returned and any client-supplied
-// XFF header is ignored. This is the "safer-side default" — misconfigured
-// CIDR list never escalates trust.
-
 // ipv6BucketBits is the IPv6 prefix length used for the lockout bucket. /64
 // is the standard single-customer allocation, mirroring the IPv4 /16 intent.
 const (
@@ -77,17 +62,9 @@ func InitTrustedProxies(csv string) error {
 	return nil
 }
 
-// ClientIP returns the canonical client IP for lockout/captcha keying.
-//
-// Algorithm:
-//  1. Parse the peer IP out of r.RemoteAddr (strip port; handle IPv6 brackets).
-//  2. If the peer IP is in any trusted CIDR, return the leftmost
-//     X-Forwarded-For entry — the upstream LB has vouched for it.
-//  3. Otherwise return the peer IP and IGNORE X-Forwarded-For. Client-set
-//     XFF from a non-LB peer is attacker-controlled.
-//
-// Falls back to r.RemoteAddr unchanged when SplitHostPort fails or the
-// host is not a parseable IP — preserves forensic value over correctness.
+// ClientIP walks X-Forwarded-For from the socket peer toward the client.
+// Only trusted proxies can vouch for the preceding hop. A malformed hop
+// breaks the chain, so fall back to the peer rather than trusting its prefix.
 func ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -100,18 +77,37 @@ func ClientIP(r *http.Request) string {
 	trustedMu.RLock()
 	cidrs := trustedCIDRs
 	trustedMu.RUnlock()
-	for _, c := range cidrs {
-		if c.Contains(peer) {
-			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-				if idx := strings.IndexByte(xff, ','); idx > 0 {
-					return strings.TrimSpace(xff[:idx])
-				}
-				return strings.TrimSpace(xff)
+	trusted := func(ip net.IP) bool {
+		for _, c := range cidrs {
+			if c.Contains(ip) {
+				return true
 			}
-			return host
+		}
+		return false
+	}
+	if !trusted(peer) {
+		return host
+	}
+	client := host
+	values := r.Header.Values("X-Forwarded-For")
+	for i := len(values) - 1; i >= 0; i-- {
+		hops := strings.Split(values[i], ",")
+		for j := len(hops) - 1; j >= 0; j-- {
+			hop := strings.TrimSpace(hops[j])
+			if hop == "" {
+				continue
+			}
+			ip := net.ParseIP(hop)
+			if ip == nil {
+				return host
+			}
+			client = ip.String()
+			if !trusted(ip) {
+				return client
+			}
 		}
 	}
-	return host
+	return client
 }
 
 // Net16 returns the coarse network bucket used to key the account lockout

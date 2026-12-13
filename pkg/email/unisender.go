@@ -24,6 +24,8 @@ const defaultUnisenderTimeout = 10 * time.Second
 // Unisender contract drift that might echo PII into error bodies.
 const maxUnisenderBodyLogged = 200
 
+const maxUnisenderRespBytes = 1 << 20
+
 // UnisenderConfig wires NewUnisenderSender. APIKey/FromEmail/FromName
 // are required; Endpoint/Timeout/Client are optional dev/test hooks.
 type UnisenderConfig struct {
@@ -144,7 +146,13 @@ func (s *UnisenderSender) Send(ctx context.Context, msg Message) (string, error)
 		return "", fmt.Errorf("email: unisender HTTP do: %v: %w", err, ErrTransient)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxUnisenderRespBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("%w: read response: %v", ErrTransient, err)
+	}
+	if len(bodyBytes) > maxUnisenderRespBytes {
+		return "", fmt.Errorf("%w: response exceeds %d bytes", ErrTransient, maxUnisenderRespBytes)
+	}
 
 	if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
 		return "", fmt.Errorf("email: unisender %d: %s: %w", resp.StatusCode, truncate(string(bodyBytes), maxUnisenderBodyLogged), ErrTransient)

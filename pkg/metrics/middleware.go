@@ -101,9 +101,12 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 
 // Flush implements http.Flusher so SSE streaming works through metrics middleware.
 func (rw *responseWriter) Flush() {
-	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = rw.FlushError()
+}
+
+// FlushError lets ResponseController report failures from the underlying connection.
+func (rw *responseWriter) FlushError() error {
+	return http.NewResponseController(rw.ResponseWriter).Flush()
 }
 
 // HTTPMiddleware returns a chi-compatible middleware that records HTTP metrics.

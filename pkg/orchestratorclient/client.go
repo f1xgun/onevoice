@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -92,6 +93,8 @@ type DraftReplyResponse struct {
 // 1 MiB — large tool_result payloads (whole-channel review batches) must fit a single line.
 const sseScannerBufferBytes = 1 << 20
 
+const sseWriteDeadline = 30 * time.Second
+
 // maxErrorBodyBytes caps how much of a non-200 orchestrator response body is
 // read into the returned error (for logs) — the body is a tiny JSON error.
 const maxErrorBodyBytes = 512
@@ -110,8 +113,7 @@ type StreamSSERequest struct {
 // StreamSSE proxies the orchestrator's SSE response into req.Writer.
 // See docs/pkg/orchestratorclient.md.
 func (c *Client) StreamSSE(ctx context.Context, req StreamSSERequest) error {
-	flusher, ok := req.Writer.(http.Flusher)
-	if !ok {
+	if _, ok := req.Writer.(http.Flusher); !ok {
 		return fmt.Errorf("orchestratorclient: StreamSSE: writer does not implement http.Flusher")
 	}
 
@@ -167,25 +169,36 @@ func (c *Client) StreamSSE(ctx context.Context, req StreamSSERequest) error {
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, sseScannerBufferBytes), sseScannerBufferBytes)
 
-	var clientGone <-chan struct{}
-	if req.OrchCtxBudget > 0 {
-		clientGone = ctx.Done()
+	rc := http.NewResponseController(req.Writer)
+	writeLine := func(line string) error {
+		deadlineErr := rc.SetWriteDeadline(time.Now().Add(sseWriteDeadline))
+		if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+			return deadlineErr
+		}
+		if _, err := fmt.Fprintf(req.Writer, "%s\n", line); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		// Tool calls can leave the stream idle for longer than a single write budget.
+		if deadlineErr == nil {
+			return rc.SetWriteDeadline(time.Time{})
+		}
+		return nil
 	}
 
-	var doneSeen, errorSeen, pauseSeen bool
+	var doneSeen, errorSeen, pauseSeen, clientWriteFailed bool
 	for scanner.Scan() {
 		line := scanner.Text()
-		write := true
-		if clientGone != nil {
-			select {
-			case <-clientGone:
-				write = false
-			default:
+		if !clientWriteFailed && ctx.Err() == nil {
+			if err := writeLine(line); err != nil {
+				if req.OrchCtxBudget <= 0 {
+					return fmt.Errorf("orchestratorclient: write stream: %w", err)
+				}
+				// Keep draining events for persistence after the client disconnects.
+				clientWriteFailed = true
 			}
-		}
-		if write {
-			_, _ = fmt.Fprintf(req.Writer, "%s\n", line)
-			flusher.Flush()
 		}
 		if !strings.HasPrefix(line, "data: ") {
 			continue
@@ -217,11 +230,10 @@ func (c *Client) StreamSSE(ctx context.Context, req StreamSSERequest) error {
 			if req.OnEvent != nil {
 				req.OnEvent(ev)
 			}
-			if ctx.Err() == nil {
-				if _, err := fmt.Fprint(req.Writer, "\n\ndata: {\"type\":\"error\",\"code\":\"STREAM_INTERRUPTED\"}\n\n"); err != nil {
+			if !clientWriteFailed && ctx.Err() == nil {
+				if err := writeLine("\n\ndata: {\"type\":\"error\",\"code\":\"STREAM_INTERRUPTED\"}\n"); err != nil {
 					return fmt.Errorf("orchestratorclient: write stream failure: %w", err)
 				}
-				flusher.Flush()
 			}
 		}
 		return fmt.Errorf("orchestratorclient: scanner: %w", streamErr)

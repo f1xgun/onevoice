@@ -527,3 +527,82 @@ func TestGetToken_ReasonDoesNotAffectCacheKey(t *testing.T) {
 
 	assert.Equal(t, int32(1), callCount.Load(), "different reasons must still hit the same cache entry")
 }
+
+func TestGetToken_InvalidateDuringFetch(t *testing.T) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-resume
+			_, _ = w.Write([]byte(`{"access_token":"old"}`))
+			return
+		}
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer srv.Close()
+	client, err := New(srv.URL, srv.Client())
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, fetchErr := client.GetToken(t.Context(), "b", "vk", "g", "test")
+		done <- fetchErr
+	}()
+	<-started
+	client.Invalidate("b", "vk", "g")
+	close(resume)
+	require.NoError(t, <-done)
+	_, err = client.GetToken(t.Context(), "b", "vk", "g", "test")
+	require.ErrorIs(t, err, ErrTokenExpired)
+	assert.EqualValues(t, 2, calls.Load())
+}
+
+func TestGetToken_ExpiringUserToken(t *testing.T) {
+	var calls atomic.Int32
+	soon := time.Now().Add(time.Minute)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(TokenResponse{UserToken: "user", UserTokenExpires: &soon})
+	}))
+	defer srv.Close()
+	client, err := New(srv.URL, srv.Client())
+	require.NoError(t, err)
+	for range 2 {
+		_, err = client.GetToken(t.Context(), "b", "vk", "g", "test")
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 2, calls.Load())
+}
+
+func TestGetToken_MetadataIsPrivateToEachCaller(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"metadata":{"items":[{"id":"original"}]}}`))
+	}))
+	defer srv.Close()
+	client, err := New(srv.URL, srv.Client())
+	require.NoError(t, err)
+	for range 3 {
+		token, err := client.GetToken(t.Context(), "b", "vk", "g", "test")
+		require.NoError(t, err)
+		items := token.Metadata["items"].([]any)
+		item := items[0].(map[string]any)
+		require.Equal(t, "original", item["id"])
+		item["id"] = "changed"
+		items[0] = nil
+		delete(token.Metadata, "items")
+	}
+	assert.EqualValues(t, 1, calls.Load())
+}
+
+func TestGetToken_OversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"` + strings.Repeat("x", maxTokenRespBytes) + `"}`))
+	}))
+	defer srv.Close()
+	client, err := New(srv.URL, srv.Client())
+	require.NoError(t, err)
+	_, err = client.GetToken(t.Context(), "b", "vk", "g", "test")
+	require.ErrorContains(t, err, "decode response")
+}

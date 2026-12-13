@@ -256,3 +256,30 @@ func TestEncryptToken_UnmappedKMSVersionFailsClosed(t *testing.T) {
 	assert.Equal(t, int16(0), ver)
 	assert.Empty(t, fp)
 }
+
+func TestEnvelopeLegacyOnlyAndMissingKeys(t *testing.T) {
+	legacy, err := crypto.NewEncryptor(make([]byte, crypto.AES256KeyLen))
+	require.NoError(t, err)
+	env := crypto.NewEnvelope(nil, legacy, "", nil)
+	id := uuid.New()
+	ct, wrapped, version, fingerprint, err := env.EncryptToken(t.Context(), id, "vk", []byte("access"))
+	require.NoError(t, err)
+	assert.Nil(t, wrapped)
+	assert.Zero(t, version)
+	assert.Empty(t, fingerprint)
+	row := [][]byte{ct, nil, ct}
+	pts, version, err := env.DecryptForRow(t.Context(), id, "vk", row, nil)
+	require.NoError(t, err)
+	assert.Zero(t, version)
+	assert.Equal(t, [][]byte{[]byte("access"), nil, []byte("access")}, pts)
+	_, _, err = env.DecryptForRow(t.Context(), id, "vk", row, []byte("wrapped"))
+	require.ErrorContains(t, err, "KMS required")
+	_, _, err = env.DecryptToken(t.Context(), id, "vk", ct, []byte("wrapped"))
+	require.ErrorContains(t, err, "KMS required")
+
+	empty := crypto.NewEnvelope(nil, nil, "", nil)
+	_, _, err = empty.DecryptForRow(t.Context(), id, "vk", row, nil)
+	require.ErrorIs(t, err, crypto.ErrLegacyKeyNotConfigured)
+	_, _, _, _, err = empty.EncryptToken(t.Context(), id, "vk", []byte("access"))
+	require.ErrorIs(t, err, crypto.ErrLegacyKeyNotConfigured)
+}

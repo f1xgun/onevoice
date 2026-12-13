@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -29,6 +30,7 @@ type fakeYandexDoer struct {
 
 	submitCalls int
 	pollCalls   int
+	pollURI     string
 	lastSubmit  yandexGenRequest
 }
 
@@ -46,6 +48,7 @@ func (f *fakeYandexDoer) Do(req *http.Request) (*http.Response, error) {
 	}
 
 	f.pollCalls++
+	f.pollURI = req.URL.RequestURI()
 	if f.pollErr != nil {
 		return nil, f.pollErr
 	}
@@ -71,18 +74,23 @@ func jsonResponse(status int, op yandexOperation) *http.Response {
 // rawResponseDoer returns a fixed status + raw body regardless of method, for
 // the HTTP-status error-mapping tests.
 type rawResponseDoer struct {
-	status int
-	body   string
-	err    error
+	status  int
+	body    string
+	readErr error
+	err     error
 }
 
 func (d *rawResponseDoer) Do(_ *http.Request) (*http.Response, error) {
 	if d.err != nil {
 		return nil, d.err
 	}
+	var body io.Reader = strings.NewReader(d.body)
+	if d.readErr != nil {
+		body = io.MultiReader(body, iotest.ErrReader(d.readErr))
+	}
 	return &http.Response{
 		StatusCode: d.status,
-		Body:       io.NopCloser(strings.NewReader(d.body)),
+		Body:       io.NopCloser(body),
 		Header:     make(http.Header),
 	}, nil
 }
@@ -176,7 +184,7 @@ func TestYandexGenerate_Oversize_ReturnsErrResultTooLarge(t *testing.T) {
 	assert.Nil(t, res)
 }
 
-func TestYandexGenerate_HTTP4xx_IsUnsafePrompt(t *testing.T) {
+func TestYandexGenerate_HTTP400_IsUnsafePrompt(t *testing.T) {
 	doer := &rawResponseDoer{status: http.StatusBadRequest, body: `{"message":"content policy"}`}
 	gen := newYandexGen(doer, DefaultMaxBytes)
 
@@ -276,4 +284,37 @@ func TestNewYandexART_Enabled_ReturnsGenerator(t *testing.T) {
 	gen := New(Config{Enabled: true, APIKey: "k", FolderID: "f", Provider: "yandexart"})
 	require.NotNil(t, gen)
 	assert.Equal(t, "yandexart", gen.Name())
+}
+
+func TestYandexProviderFailures(t *testing.T) {
+	for _, status := range []int{429, 408, 401, 403} {
+		assert.ErrorIs(t, yandexStatusError(status, "error"), ErrProvider)
+	}
+	assert.ErrorIs(t, yandexStatusError(422, "invalid"), ErrUnsafePrompt)
+	doer := &rawResponseDoer{status: http.StatusOK, body: `{"done":true,"response":{"image":"YQ=="}}`, readErr: io.ErrUnexpectedEOF}
+	_, err := newYandexGen(doer, 1).Generate(t.Context(), Request{})
+	require.ErrorIs(t, err, ErrProvider)
+	assert.ErrorContains(t, err, io.ErrUnexpectedEOF.Error())
+
+	limit := base64.StdEncoding.EncodedLen(1) + pollResponseOverheadBytes
+	doer = &rawResponseDoer{status: http.StatusOK, body: strings.Repeat(" ", limit+1)}
+	_, err = newYandexGen(doer, 1).Generate(t.Context(), Request{})
+	require.ErrorIs(t, err, ErrResultTooLarge)
+}
+
+func TestYandexPollEscapesOperationID(t *testing.T) {
+	doer := &fakeYandexDoer{
+		submitOp: yandexOperation{ID: "a/b?x#y"},
+		pollOps:  []yandexOperation{{Done: true, Response: &yandexOpResponse{Image: "YQ=="}}},
+	}
+	_, err := newYandexGen(doer, 1).Generate(t.Context(), Request{})
+	require.NoError(t, err)
+	assert.Equal(t, "/operations/a%2Fb%3Fx%23y", doer.pollURI)
+	assert.Equal(t, defaultYandexHTTPTimeout, NewYandexARTGenerator(Config{}).doer.(*http.Client).Timeout)
+}
+
+func TestTruncateBodyPreservesUTF8(t *testing.T) {
+	prefix := strings.Repeat("a", yandexOpErrorBodyMax-1)
+	assert.Equal(t, prefix, truncateBody(prefix+"я"))
+	assert.Equal(t, prefix+"b", truncateBody(prefix+"bя"))
 }

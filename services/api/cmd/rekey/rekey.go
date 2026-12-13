@@ -182,32 +182,36 @@ func (r *Rekeyer) processBatch(ctx context.Context) (int, error) {
 
 func (r *Rekeyer) rekeyRow(ctx context.Context, tx pgx.Tx, row domain.Integration) error {
 	var plaintexts [][]byte
+	defer func() {
+		for i := range plaintexts {
+			crypto.Wipe(plaintexts[i])
+		}
+	}()
 
 	if row.WrappedDEK == nil {
 		if r.legacy == nil {
 			return fmt.Errorf("rekey: legacy rows present but ENCRYPTION_KEY not configured (row id=%s)", row.ID)
 		}
-		pts := make([][]byte, 3)
+		plaintexts = make([][]byte, 3)
 		var err error
 		if len(row.EncryptedAccessToken) > 0 {
-			pts[0], err = r.legacy.Decrypt(row.EncryptedAccessToken)
+			plaintexts[0], err = r.legacy.Decrypt(row.EncryptedAccessToken)
 			if err != nil {
 				return fmt.Errorf("rekey: legacy decrypt access id=%s: %w", row.ID, err)
 			}
 		}
 		if len(row.EncryptedRefreshToken) > 0 {
-			pts[1], err = r.legacy.Decrypt(row.EncryptedRefreshToken)
+			plaintexts[1], err = r.legacy.Decrypt(row.EncryptedRefreshToken)
 			if err != nil {
 				return fmt.Errorf("rekey: legacy decrypt refresh id=%s: %w", row.ID, err)
 			}
 		}
 		if len(row.EncryptedUserToken) > 0 {
-			pts[2], err = r.legacy.Decrypt(row.EncryptedUserToken)
+			plaintexts[2], err = r.legacy.Decrypt(row.EncryptedUserToken)
 			if err != nil {
 				return fmt.Errorf("rekey: legacy decrypt user id=%s: %w", row.ID, err)
 			}
 		}
-		plaintexts = pts
 	} else {
 		ciphertexts := [][]byte{row.EncryptedAccessToken, row.EncryptedRefreshToken, row.EncryptedUserToken}
 		pts, _, err := r.envelope.DecryptForRow(ctx, row.ID, row.Platform, ciphertexts, row.WrappedDEK)
@@ -216,12 +220,6 @@ func (r *Rekeyer) rekeyRow(ctx context.Context, tx pgx.Tx, row domain.Integratio
 		}
 		plaintexts = pts
 	}
-
-	defer func() {
-		for i := range plaintexts {
-			crypto.Wipe(plaintexts[i])
-		}
-	}()
 
 	ciphertexts, wrappedDEK, keyVersion, fingerprint, err := r.envelope.EncryptForRow(ctx, row.ID, row.Platform, plaintexts)
 	if err != nil {

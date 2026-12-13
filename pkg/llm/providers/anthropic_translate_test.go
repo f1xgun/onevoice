@@ -330,3 +330,28 @@ func TestAnthropic_CacheControlPlacement(t *testing.T) {
 		assert.Equal(t, "ephemeral", ccAny["type"])
 	})
 }
+
+func TestAnthropic_ParallelToolResultsShareUserTurn(t *testing.T) {
+	_, msgs := buildAnthropicMessagesV2(llm.ChatRequest{Messages: []llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{Role: "user", Content: "before"},
+		{Role: "tool", ToolCallID: "a", Content: "first"},
+		{Role: "tool", ToolCallID: "b", Content: "second"},
+		{Role: "user", Content: "after"},
+	}})
+	require.Len(t, msgs, 2)
+	assert.Equal(t, anthropic.MessageParamRoleUser, msgs[1].Role)
+	blocks := msgs[1].Content
+	require.Len(t, blocks, 4)
+	assert.Equal(t, anthropic.NewToolResultBlock("a", "first", false), blocks[0])
+	assert.Equal(t, anthropic.NewToolResultBlock("b", "second", false), blocks[1])
+	assert.Equal(t, anthropic.NewTextBlock("before"), blocks[2])
+	assert.Equal(t, anthropic.NewTextBlock("after"), blocks[3])
+}
+
+func TestAnthropic_JSONRequiredFields(t *testing.T) {
+	var fn llm.FunctionDefinition
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"test","parameters":{"required":["a","b"]}}`), &fn))
+	out := toolsToAnthropic([]llm.ToolDefinition{{Function: fn}})
+	assert.Equal(t, []string{"a", "b"}, out[0].OfTool.InputSchema.Required)
+}

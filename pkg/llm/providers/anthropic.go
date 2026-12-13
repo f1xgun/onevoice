@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -112,8 +113,15 @@ func toolsToAnthropic(in []llm.ToolDefinition) []anthropic.ToolUnionParam {
 		schema := anthropic.ToolInputSchemaParam{
 			Properties: t.Function.Parameters["properties"],
 		}
-		if req, ok := t.Function.Parameters["required"].([]string); ok {
+		switch req := t.Function.Parameters["required"].(type) {
+		case []string:
 			schema.Required = req
+		case []any:
+			for _, field := range req {
+				if name, ok := field.(string); ok {
+					schema.Required = append(schema.Required, name)
+				}
+			}
 		}
 		u := anthropic.ToolUnionParamOfTool(schema, t.Function.Name)
 		if t.Function.Description != "" {
@@ -162,7 +170,7 @@ func mapStopReason(sr anthropic.StopReason) string {
 //   - role:"assistant"   → MessageParam{Role:assistant, Content:[text?, tool_use*]}
 //     where each entry in m.ToolCalls becomes a tool_use ContentBlock
 //   - role:"tool"        → MessageParam{Role:user, Content:[tool_result]} —
-//     Anthropic represents tool results as user-role messages
+//     consecutive results share one user turn and precede its text blocks
 func buildAnthropicMessagesV2(req llm.ChatRequest) ([]anthropic.TextBlockParam, []anthropic.MessageParam) {
 	var systemBlocks []anthropic.TextBlockParam
 	preferSystemBlocks := len(req.SystemBlocks) > 0
@@ -177,6 +185,7 @@ func buildAnthropicMessagesV2(req llm.ChatRequest) ([]anthropic.TextBlockParam, 
 	}
 
 	msgs := make([]anthropic.MessageParam, 0, len(req.Messages))
+	resultCount := 0
 
 	for _, m := range req.Messages {
 		switch m.Role {
@@ -192,8 +201,19 @@ func buildAnthropicMessagesV2(req llm.ChatRequest) ([]anthropic.TextBlockParam, 
 				Text: m.Content,
 				Type: "text",
 			})
-		case "user":
-			msgs = append(msgs, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Content)))
+		case "user", "tool":
+			if len(msgs) == 0 || msgs[len(msgs)-1].Role != anthropic.MessageParamRoleUser {
+				msgs = append(msgs, anthropic.NewUserMessage())
+				resultCount = 0
+			}
+			user := &msgs[len(msgs)-1]
+			if m.Role == "tool" {
+				block := anthropic.NewToolResultBlock(m.ToolCallID, m.Content, false)
+				user.Content = slices.Insert(user.Content, resultCount, block)
+				resultCount++
+			} else {
+				user.Content = append(user.Content, anthropic.NewTextBlock(m.Content))
+			}
 		case "assistant":
 			blocks := make([]anthropic.ContentBlockParamUnion, 0, 1+len(m.ToolCalls))
 			if m.Content != "" {
@@ -212,10 +232,6 @@ func buildAnthropicMessagesV2(req llm.ChatRequest) ([]anthropic.TextBlockParam, 
 				blocks = append(blocks, anthropic.NewTextBlock(""))
 			}
 			msgs = append(msgs, anthropic.NewAssistantMessage(blocks...))
-		case "tool":
-			msgs = append(msgs, anthropic.NewUserMessage(
-				anthropic.NewToolResultBlock(m.ToolCallID, m.Content, false),
-			))
 		}
 	}
 	return systemBlocks, msgs

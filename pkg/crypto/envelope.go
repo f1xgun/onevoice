@@ -20,6 +20,8 @@ import (
 // wrappedDEK (legacy row) but no legacy Encryptor was provided at construction.
 var ErrLegacyKeyNotConfigured = errors.New("crypto: legacy key required to decrypt this row but not configured")
 
+var errKMSNotConfigured = errors.New("crypto: KMS required to decrypt a wrapped DEK")
+
 // unknownVersionWarned suppresses repeated log warnings for the same unknown
 // KMS version ID string. Stored values are struct{}.
 var unknownVersionWarned sync.Map
@@ -80,6 +82,16 @@ func (e *Envelope) EncryptToken(
 	platform string,
 	plaintext []byte,
 ) (ciphertext, wrappedDEK []byte, keyVersion int16, fingerprint string, err error) {
+	if e.kms == nil {
+		if e.legacy == nil {
+			return nil, nil, 0, "", ErrLegacyKeyNotConfigured
+		}
+		ct, err := e.legacy.Encrypt(plaintext)
+		if err != nil {
+			return nil, nil, 0, "", fmt.Errorf("crypto: legacy encrypt: %w", err)
+		}
+		return ct, nil, 0, "", nil
+	}
 	dek := make([]byte, AES256KeyLen)
 	if _, rerr := io.ReadFull(rand.Reader, dek); rerr != nil {
 		return nil, nil, 0, "", fmt.Errorf("crypto: dek gen: %w", rerr)
@@ -124,6 +136,9 @@ func (e *Envelope) DecryptToken(
 		return pt, 0, nil
 	}
 
+	if e.kms == nil {
+		return nil, 0, errKMSNotConfigured
+	}
 	aad := envelopeAAD(integrationID, platform)
 	dek, versionStr, kerr := e.kms.Decrypt(ctx, wrappedDEK, aad)
 	if kerr != nil {
@@ -202,7 +217,7 @@ func (e *Envelope) EncryptForRow(
 
 // DecryptForRow unwraps the shared DEK via KMS and decrypts each ciphertext
 // in ciphertexts. nil entries in ciphertexts produce nil plaintexts. The DEK
-// is Wiped before return.
+// is wiped before return. Rows without a wrapped DEK use the legacy key.
 func (e *Envelope) DecryptForRow(
 	ctx context.Context,
 	integrationID uuid.UUID,
@@ -210,6 +225,16 @@ func (e *Envelope) DecryptForRow(
 	ciphertexts [][]byte,
 	wrappedDEK []byte,
 ) (plaintexts [][]byte, keyVersion int16, err error) {
+	if wrappedDEK == nil {
+		if e.legacy == nil {
+			return nil, 0, ErrLegacyKeyNotConfigured
+		}
+		pts, err := decryptFields(ciphertexts, e.legacy.Decrypt)
+		return pts, 0, err
+	}
+	if e.kms == nil {
+		return nil, 0, errKMSNotConfigured
+	}
 	aad := envelopeAAD(integrationID, platform)
 	dek, versionStr, kerr := e.kms.Decrypt(ctx, wrappedDEK, aad)
 	if kerr != nil {
@@ -217,19 +242,31 @@ func (e *Envelope) DecryptForRow(
 	}
 	defer Wipe(dek)
 
+	pts, err := decryptFields(ciphertexts, func(ct []byte) ([]byte, error) {
+		return aeadOpen(dek, ct, aad)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return pts, e.resolveVersion(versionStr), nil
+}
+
+func decryptFields(ciphertexts [][]byte, decrypt func([]byte) ([]byte, error)) ([][]byte, error) {
 	pts := make([][]byte, len(ciphertexts))
 	for i, ct := range ciphertexts {
 		if len(ct) == 0 {
-			pts[i] = nil
 			continue
 		}
-		pt, oerr := aeadOpen(dek, ct, aad)
-		if oerr != nil {
-			return nil, 0, fmt.Errorf("crypto: aead open[%d]: %w", i, oerr)
+		pt, err := decrypt(ct)
+		if err != nil {
+			for _, previous := range pts[:i] {
+				Wipe(previous)
+			}
+			return nil, fmt.Errorf("crypto: decrypt field[%d]: %w", i, err)
 		}
 		pts[i] = pt
 	}
-	return pts, e.resolveVersion(versionStr), nil
+	return pts, nil
 }
 
 // resolveVersion maps a KMS version ID string to its persisted int16. It is the

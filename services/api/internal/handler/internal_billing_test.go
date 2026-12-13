@@ -349,3 +349,17 @@ func TestLogUsage_OversizedBody_400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Equal(t, 0, repo.callCount())
 }
+
+func TestLogUsage_InvalidCosts(t *testing.T) {
+	repo := &mockBilling{}
+	h := handler.NewInternalBillingHandler(repo, nil)
+	for _, field := range []string{"provider_cost_usd", "commission_usd", "user_cost_usd"} {
+		for _, value := range []string{"-0.01", "NaN", "Infinity", "1e999"} {
+			body := `{"business_id":"` + uuid.NewString() + `","model":"test","` + field + `":` + value + `}`
+			rec := doRequest(t, h, []byte(body))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "%s=%s", field, value)
+			assert.Contains(t, rec.Body.String(), "invalid_payload")
+		}
+	}
+	assert.Zero(t, repo.callCount())
+}

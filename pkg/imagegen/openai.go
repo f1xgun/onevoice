@@ -2,7 +2,6 @@ package imagegen
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 
@@ -88,8 +87,7 @@ func (g *OpenAIGenerator) Name() string { return imageProviderName }
 
 // Generate calls the image API forcing b64_json (durable bytes, not OpenAI's
 // ~1h ephemeral URL), decodes the first image, enforces the byte cap, and
-// stamps the static list price. A 4xx is surfaced as ErrUnsafePrompt (not
-// retryable); a 5xx/timeout/network error as ErrProvider.
+// stamps the static list price.
 func (g *OpenAIGenerator) Generate(ctx context.Context, req Request) (*Result, error) {
 	size := mapSize(req.Size)
 	if size == "" {
@@ -118,12 +116,9 @@ func (g *OpenAIGenerator) Generate(ctx context.Context, req Request) (*Result, e
 	if b64 == "" {
 		return nil, fmt.Errorf("%w: provider returned no b64_json (url-only is not durable)", ErrProvider)
 	}
-	data, decErr := base64.StdEncoding.DecodeString(b64)
-	if decErr != nil {
-		return nil, fmt.Errorf("%w: decode b64_json: %v", ErrProvider, decErr)
-	}
-	if int64(len(data)) > g.maxBytes {
-		return nil, fmt.Errorf("%w: %d bytes exceeds cap %d", ErrResultTooLarge, len(data), g.maxBytes)
+	data, err := decodeImage(b64, g.maxBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	w, h := dimsForSize(size)
@@ -139,22 +134,14 @@ func (g *OpenAIGenerator) Generate(ctx context.Context, req Request) (*Result, e
 }
 
 // classifyOpenAIErr maps a go-openai transport error onto a package sentinel.
-// A 4xx (content policy, bad request) is non-retryable → ErrUnsafePrompt; a
-// 5xx / no-status (timeout, network) is transient → ErrProvider.
 func classifyOpenAIErr(err error) error {
 	var apiErr *openai.APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.HTTPStatusCode >= 400 && apiErr.HTTPStatusCode < 500 {
-			return fmt.Errorf("%w: %v", ErrUnsafePrompt, err)
-		}
-		return fmt.Errorf("%w: %v", ErrProvider, err)
+		return fmt.Errorf("%w: %v", imageStatusError(apiErr.HTTPStatusCode), err)
 	}
 	var reqErr *openai.RequestError
 	if errors.As(err, &reqErr) {
-		if reqErr.HTTPStatusCode >= 400 && reqErr.HTTPStatusCode < 500 {
-			return fmt.Errorf("%w: %v", ErrUnsafePrompt, err)
-		}
-		return fmt.Errorf("%w: %v", ErrProvider, err)
+		return fmt.Errorf("%w: %v", imageStatusError(reqErr.HTTPStatusCode), err)
 	}
 	return fmt.Errorf("%w: %v", ErrProvider, err)
 }

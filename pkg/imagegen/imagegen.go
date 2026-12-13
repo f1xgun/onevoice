@@ -8,7 +8,10 @@ package imagegen
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"net/http"
 )
 
 // Sentinel errors. Callers use errors.Is to map a failure to a user-facing
@@ -18,7 +21,7 @@ var (
 	ErrDisabled = errors.New("imagegen: disabled")
 
 	// ErrUnsafePrompt marks a provider content-policy / bad-request rejection
-	// (HTTP 4xx). It is NOT retryable — the same prompt will fail again.
+	// (HTTP 400 or 422). It is NOT retryable — the same prompt will fail again.
 	ErrUnsafePrompt = errors.New("imagegen: prompt rejected by provider")
 
 	// ErrProvider wraps a transient provider failure (HTTP 5xx, timeout,
@@ -108,4 +111,27 @@ func New(cfg Config) Generator {
 	default:
 		return nil
 	}
+}
+
+func imageStatusError(status int) error {
+	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+		return ErrUnsafePrompt
+	}
+	return ErrProvider
+}
+
+// Bound the allocation before decoding. Padding lets different decoded
+// lengths share one encoded length, so check the actual byte count too.
+func decodeImage(encoded string, maxBytes int64) ([]byte, error) {
+	if len(encoded) > base64.StdEncoding.EncodedLen(int(maxBytes)) {
+		return nil, fmt.Errorf("%w: encoded image exceeds cap for %d bytes", ErrResultTooLarge, maxBytes)
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode image: %v", ErrProvider, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds cap %d", ErrResultTooLarge, len(data), maxBytes)
+	}
+	return data, nil
 }

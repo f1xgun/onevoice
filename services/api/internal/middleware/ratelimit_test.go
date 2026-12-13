@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -161,7 +162,7 @@ func TestRateLimit_DifferentPaths(t *testing.T) {
 }
 
 // TestRateLimit_TrustedProxyXForwardedFor verifies that when the connection
-// peer IS in a trusted-proxy CIDR, the limiter keys on the leftmost
+// peer IS in a trusted-proxy CIDR, the limiter keys on the rightmost untrusted
 // X-Forwarded-For entry — two distinct upstream peers forwarding the same
 // real client IP share one bucket.
 func TestRateLimit_TrustedProxyXForwardedFor(t *testing.T) {
@@ -181,7 +182,7 @@ func TestRateLimit_TrustedProxyXForwardedFor(t *testing.T) {
 
 	req1 := httptest.NewRequest("GET", "/api/v1/test", http.NoBody)
 	req1.RemoteAddr = "192.168.1.100:12345"
-	req1.Header.Set("X-Forwarded-For", "203.0.113.1, 198.51.100.1")
+	req1.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.1")
 
 	rr1 := httptest.NewRecorder()
 	handler.ServeHTTP(rr1, req1)
@@ -277,40 +278,30 @@ func TestRateLimit_UntrustedPeerIgnoresSpoofedXRealIP(t *testing.T) {
 		"a distinct untrusted peer must not share a bucket via a spoofed X-Real-IP")
 }
 
-func TestGetClientIP_XForwardedFor(t *testing.T) {
-	req := httptest.NewRequest("GET", "/test", http.NoBody)
-	req.RemoteAddr = "192.168.1.1:12345"
-	req.Header.Set("X-Forwarded-For", "203.0.113.1, 198.51.100.1")
-
-	ip := getClientIP(req)
-	assert.Equal(t, "203.0.113.1", ip)
-}
-
-func TestGetClientIP_XRealIP(t *testing.T) {
-	req := httptest.NewRequest("GET", "/test", http.NoBody)
-	req.RemoteAddr = "192.168.1.1:12345"
-	req.Header.Set("X-Real-IP", "203.0.113.1")
-
-	ip := getClientIP(req)
-	assert.Equal(t, "203.0.113.1", ip)
-}
-
-func TestGetClientIP_RemoteAddr(t *testing.T) {
-	req := httptest.NewRequest("GET", "/test", http.NoBody)
-	req.RemoteAddr = "192.168.1.1:12345"
-
-	ip := getClientIP(req)
-	assert.Equal(t, "192.168.1.1", ip)
-}
-
-func TestGetClientIP_Priority(t *testing.T) {
-	req := httptest.NewRequest("GET", "/test", http.NoBody)
-	req.RemoteAddr = "192.168.1.1:12345"
-	req.Header.Set("X-Forwarded-For", "203.0.113.1")
-	req.Header.Set("X-Real-IP", "198.51.100.1")
-
-	ip := getClientIP(req)
-	assert.Equal(t, "203.0.113.1", ip)
+func TestRateLimit_InvitationTokensShareRouteBucket(t *testing.T) {
+	client, mr := setupTestRedis(t)
+	defer func() { _ = client.Close() }()
+	r := chi.NewRouter()
+	r.Route("/api/v1", func(r chi.Router) {
+		r.With(RateLimit(client, 1, time.Minute)).Get("/invitations/{token}", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+	})
+	for _, tc := range []struct {
+		ip, token string
+		want      int
+	}{
+		{"203.0.113.7", "first", http.StatusOK},
+		{"203.0.113.7", "second", http.StatusTooManyRequests},
+		{"203.0.113.8", "second", http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/invitations/"+tc.token, http.NoBody)
+		req.RemoteAddr = tc.ip + ":1234"
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		assert.Equal(t, tc.want, rr.Code)
+	}
+	assert.Contains(t, mr.Keys(), "ratelimit:203.0.113.7:/api/v1/invitations/{token}")
 }
 
 func TestRateLimitByUser_WithinLimit(t *testing.T) {

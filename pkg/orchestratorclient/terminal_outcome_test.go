@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,4 +56,68 @@ func TestStreamSSE_Termination(t *testing.T) {
 			})
 		}
 	}
+}
+
+type failingStreamWriter struct {
+	*httptest.ResponseRecorder
+	failFlush bool
+	writes    int
+}
+
+func (w *failingStreamWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if !w.failFlush {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *failingStreamWriter) FlushError() error { return io.ErrClosedPipe }
+
+func TestStreamSSE_ClientWriteFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "data: {\"type\":\"text\"}\n\ndata: {\"type\":\"done\"}\n\n")
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name      string
+		failFlush bool
+		budget    time.Duration
+	}{
+		{"write failure drains", false, time.Minute},
+		{"flush failure drains", true, time.Minute},
+		{"no budget aborts", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &failingStreamWriter{ResponseRecorder: httptest.NewRecorder(), failFlush: tc.failFlush}
+			var events []string
+			err := New(server.URL, server.Client()).StreamSSE(t.Context(), StreamSSERequest{
+				ConversationID: "chat", Writer: w, OrchCtxBudget: tc.budget,
+				OnEvent: func(ev sse.Event) { events = append(events, ev.Type) },
+			})
+			assert.Equal(t, 1, w.writes)
+			if tc.budget == 0 {
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"text", "done"}, events)
+		})
+	}
+}
+
+func TestStreamSSE_FailedClientSkipsInterruptionFrame(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "data: {\"type\":\"text\"}\n\n")
+	}))
+	defer server.Close()
+	w := &failingStreamWriter{ResponseRecorder: httptest.NewRecorder()}
+	var last sse.Event
+	err := New(server.URL, server.Client()).StreamSSE(t.Context(), StreamSSERequest{
+		ConversationID: "chat", Writer: w, OrchCtxBudget: time.Minute,
+		OnEvent: func(ev sse.Event) { last = ev },
+	})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Equal(t, "STREAM_INTERRUPTED", last.Code)
+	assert.Equal(t, 1, w.writes)
 }

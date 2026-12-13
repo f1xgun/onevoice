@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"time"
 
@@ -50,7 +51,7 @@ func NewInternalBillingHandler(b BillingService, log *slog.Logger) *InternalBill
 // Status codes:
 //   - 204 No Content — success.
 //   - 400 Bad Request — invalid JSON, missing required fields, or negative
-//     token counts. Body is {"error":"invalid_payload","detail":"…"}.
+//     token counts, or invalid costs. Body is {"error":"invalid_payload","detail":"…"}.
 //   - 405 Method Not Allowed — non-POST verb.
 //   - 500 Internal Server Error — repository failure. Body is
 //     {"error":"transient"} (no internal details leaked).
@@ -84,6 +85,13 @@ func (h *InternalBillingHandler) LogUsage(w http.ResponseWriter, r *http.Request
 		log.CacheReadTokens < 0 || log.CacheCreationTokens < 0 {
 		writeBillingError(w, http.StatusBadRequest, "invalid_payload", "token counts must be >= 0")
 		return
+	}
+
+	for _, cost := range []float64{log.ProviderCostUSD, log.CommissionUSD, log.UserCostUSD} {
+		if cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+			writeBillingError(w, http.StatusBadRequest, "invalid_payload", "costs must be finite and non-negative")
+			return
+		}
 	}
 
 	if err := h.billing.LogUsage(r.Context(), &log); err != nil {
