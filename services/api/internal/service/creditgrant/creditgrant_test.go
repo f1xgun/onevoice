@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/services/api/internal/service/planresolver"
 )
 
@@ -48,15 +49,48 @@ func (f *fakeGranter) GrantMonthly(_ context.Context, id uuid.UUID, credits int,
 }
 
 type fakeResolver struct {
-	plans map[uuid.UUID]planresolver.Plan
-	def   planresolver.Plan
+	def planresolver.Plan
 }
 
-func (f fakeResolver) Resolve(_ context.Context, id uuid.UUID) planresolver.Plan {
-	if p, ok := f.plans[id]; ok {
-		return p
+func (f fakeResolver) ResolveStrict(context.Context, uuid.UUID) (planresolver.Plan, error) {
+	return f.def, nil
+}
+
+type grantPlanStore struct {
+	paid uuid.UUID
+	err  error
+}
+
+func (s *grantPlanStore) ActivePlanForBusiness(_ context.Context, id uuid.UUID) (planresolver.Plan, error) {
+	if id == s.paid {
+		return planresolver.Plan{Code: "pro", MonthlyCredits: 2000}, s.err
 	}
-	return f.def
+	return planresolver.Plan{}, domain.ErrSubscriptionNotFound
+}
+
+func (*grantPlanStore) FreePlan(context.Context) (planresolver.Plan, error) {
+	return planresolver.Plan{Code: "free", MonthlyCredits: 100}, nil
+}
+
+func TestGrantAll_DefersUnresolvedPlanAndGrantsConfirmedFree(t *testing.T) {
+	paid, free := uuid.New(), uuid.New()
+	store := &grantPlanStore{paid: paid, err: errors.New("db down")}
+	resolver := planresolver.New(store, time.Minute)
+	granter := &fakeGranter{defaultGranted: true}
+	s := New(fakeEnum{ids: []uuid.UUID{paid, free}}, granter, resolver, resolver, testLogger())
+	withFixedNow(s, time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
+
+	n, err := s.GrantAll(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Equal(t, []grantCall{{free, 100, "2026-07"}}, granter.calls)
+
+	store.err = nil
+	granter.granted = map[uuid.UUID]bool{free: false}
+	n, err = s.GrantAll(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Contains(t, granter.calls, grantCall{paid, 2000, "2026-07"})
 }
 
 type fakeInvalidator struct{ ids []uuid.UUID }

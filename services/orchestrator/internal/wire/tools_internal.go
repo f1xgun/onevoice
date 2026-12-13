@@ -262,13 +262,14 @@ func newGenerateImageExecutor(
 			return nil, mapGenError(err)
 		}
 
+		// Generation incurred the provider cost even if storage fails.
+		recordImageUsage(ctx, billing, cfg, gen.Name(), bizUUID, res)
+
 		key := "generated/" + businessID + "/" + uuid.NewString() + extForContentType(res.ContentType)
 		if upErr := store.Upload(ctx, key, bytes.NewReader(res.Data), int64(len(res.Data)), res.ContentType); upErr != nil {
 			slog.ErrorContext(ctx, "generate_image: upload failed", "error", upErr, "business_id", businessID)
 			return nil, fmt.Errorf("generate_image: could not store the generated image, try again")
 		}
-
-		recordImageUsage(ctx, billing, cfg, gen.Name(), bizUUID, res)
 
 		return map[string]any{
 			"photo_url": store.PublicURL(key),
@@ -313,7 +314,10 @@ func recordImageUsage(
 	if billing == nil {
 		return
 	}
-	tier := cfg.LLMTier
+	tier := a2a.TierFromContext(ctx)
+	if tier == "" {
+		tier = cfg.LLMTier
+	}
 	commission := llm.CalculateCommission(res.CostUSD, imageCommissionMode, tier)
 
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), imageBillingTimeout)

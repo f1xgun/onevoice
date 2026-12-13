@@ -195,6 +195,7 @@ func (o *Orchestrator) resumeGoroutine(ctx context.Context, batch *domain.Pendin
 
 	ctx = a2a.WithBusinessID(ctx, batch.BusinessID)
 	ctx = a2a.WithConversationID(ctx, batch.ConversationID)
+	ctx = a2a.WithTier(ctx, state.Tier)
 	ctx = imagegen.WithTurnBudgetUsed(ctx, snap.ImageGenUsed)
 
 	o.dispatchApprovedCalls(ctx, batch, req, state, out)

@@ -36,8 +36,8 @@ func (noopGranter) GrantMonthly(context.Context, uuid.UUID, int, string) (bool, 
 
 type freeGrantResolver struct{}
 
-func (freeGrantResolver) Resolve(context.Context, uuid.UUID) planresolver.Plan {
-	return planresolver.Plan{MonthlyCredits: 100}
+func (freeGrantResolver) ResolveStrict(context.Context, uuid.UUID) (planresolver.Plan, error) {
+	return planresolver.Plan{MonthlyCredits: 100}, nil
 }
 func (freeGrantResolver) Invalidate(uuid.UUID) {}
 

@@ -89,18 +89,10 @@ type Writer interface {
 type BillingRepository interface {
 	Writer
 
-	// GetUserBalance returns the user's current balance in USD. v1.5 — stubbed
-	// in PostgresBillingRepository until the billing UI lands.
-	GetUserBalance(ctx context.Context, userID uuid.UUID) (float64, error)
-
 	// GetDailySpend returns the SUM(provider_cost_usd + commission_usd) for the
 	// supplied business on the UTC calendar day containing `day`. The daily-spend
 	// rate limiter consumes this as its gate.
 	GetDailySpend(ctx context.Context, businessID uuid.UUID, day time.Time) (float64, error)
-
-	// GetMonthlyUsage returns all usage logs for a given month. v1.5 — stubbed
-	// in PostgresBillingRepository until the billing UI lands.
-	GetMonthlyUsage(ctx context.Context, userID uuid.UUID, year, month int) ([]UsageLog, error)
 
 	// GetCreditBalance returns the business's current credit balance — the
 	// latest credit_ledger.balance_after, or 0 when the business has no ledger

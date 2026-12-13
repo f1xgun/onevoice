@@ -110,6 +110,25 @@ func TestBillingRepository_LogUsage_Success(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestBillingRepository_LogUsage_DuplicateDoesNotMeterAgain(t *testing.T) {
+	mock, repo := newBillingRepoMock(t)
+	log := fullLog()
+	args := anyArgs(usageLogsColumnCount)
+	args[0] = log.ID
+	for _, inserted := range []int64{1, 0} {
+		mock.ExpectBegin()
+		mock.ExpectExec(`INSERT INTO usage_logs .* ON CONFLICT \(id\) DO NOTHING`).
+			WithArgs(args...).
+			WillReturnResult(pgxmock.NewResult("INSERT", inserted))
+		if inserted == 1 {
+			expectMetering(mock, 100)
+		}
+		mock.ExpectCommit()
+		require.NoError(t, repo.LogUsage(context.Background(), log))
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // Test 2 — Repository rejects uuid.Nil BusinessID at the application layer
 // before opening a transaction. NO Begin/Exec called.
 func TestBillingRepository_LogUsage_RejectsNilBusinessID(t *testing.T) {
@@ -250,14 +269,13 @@ func TestBillingRepository_GetDailySpend_FiltersByUTCDay(t *testing.T) {
 	mock, repo := newBillingRepoMock(t)
 	businessID := uuid.New()
 
-	loc, err := time.LoadLocation("Europe/Moscow")
+	day, err := time.Parse(time.RFC3339, "2026-05-31T01:00:00+03:00")
 	require.NoError(t, err)
-	day := time.Date(2026, 5, 30, 14, 0, 0, 0, loc)
 
 	expectedLower := time.Date(2026, 5, 30, 0, 0, 0, 0, time.UTC)
 	expectedUpper := time.Date(2026, 5, 31, 0, 0, 0, 0, time.UTC)
 
-	mock.ExpectQuery(`SELECT COALESCE\(SUM\(provider_cost_usd \+ commission_usd\), 0\) FROM usage_logs WHERE`).
+	mock.ExpectQuery(regexp.QuoteMeta("FROM usage_logs WHERE business_id = $1 AND created_at >= $2 AND created_at < $3")).
 		WithArgs(businessID.String(), expectedLower, expectedUpper).
 		WillReturnRows(pgxmock.NewRows([]string{"sum"}).AddRow(0.0))
 
@@ -318,25 +336,6 @@ func TestBillingRepository_GetMonthlyUsageSummary_Success(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
-}
-
-// GetUserBalance is a legacy user-keyed stub retained for the interface
-// assertion; it returns (0, nil).
-func TestBillingRepository_GetUserBalance_StubReturnsZero(t *testing.T) {
-	_, repo := newBillingRepoMock(t)
-
-	balance, err := repo.GetUserBalance(context.Background(), uuid.New())
-	require.NoError(t, err)
-	require.Equal(t, 0.0, balance)
-}
-
-// GetMonthlyUsage is a legacy user-keyed stub; it returns (nil, nil).
-func TestBillingRepository_GetMonthlyUsage_StubReturnsEmpty(t *testing.T) {
-	_, repo := newBillingRepoMock(t)
-
-	rows, err := repo.GetMonthlyUsage(context.Background(), uuid.New(), 2026, 5)
-	require.NoError(t, err)
-	require.Nil(t, rows)
 }
 
 // --- DB error paths ---

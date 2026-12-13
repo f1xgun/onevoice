@@ -35,15 +35,16 @@ func (s *stubGenerator) Name() string { return "openai-image" }
 
 // stubStore records uploads and returns a fixed public URL.
 type stubStore struct {
-	uploads int
-	lastKey string
-	url     string
+	uploadErr error
+	uploads   int
+	lastKey   string
+	url       string
 }
 
 func (s *stubStore) Upload(_ context.Context, key string, _ io.Reader, _ int64, _ string) error {
 	s.uploads++
 	s.lastKey = key
-	return nil
+	return s.uploadErr
 }
 func (s *stubStore) PublicURL(_ string) string { return s.url }
 
@@ -127,11 +128,27 @@ func TestGenerateImageExecutor_WritesUsageLog(t *testing.T) {
 
 	require.Len(t, billing.logs, 1)
 	log := billing.logs[0]
+	assert.Equal(t, "free", log.UserTier)
 	assert.Equal(t, "openai-image", log.Provider)
 	assert.Equal(t, "dall-e-3", log.Model)
 	assert.Equal(t, bizID, log.BusinessID)
 	assert.Greater(t, log.ProviderCostUSD, 0.0, "billing row must record non-zero provider cost")
 	assert.Greater(t, log.CommissionUSD, 0.0)
+}
+
+func TestGenerateImageExecutor_BillsTurnTierEvenWhenUploadFails(t *testing.T) {
+	gen := &stubGenerator{res: okResult()}
+	store := &stubStore{uploadErr: io.ErrUnexpectedEOF}
+	billing := &stubWriter{}
+	exec := newGenerateImageExecutor(gen, store, billing, testCfg())
+	ctx := a2a.WithTier(a2a.WithBusinessID(t.Context(), uuid.NewString()), "pro")
+
+	_, err := exec(ctx, map[string]interface{}{"prompt": "a cat"})
+	require.ErrorContains(t, err, "could not store")
+	require.Equal(t, 1, store.uploads)
+	require.Len(t, billing.logs, 1)
+	assert.Equal(t, "pro", billing.logs[0].UserTier)
+	assert.Equal(t, gen.res.CostUSD, billing.logs[0].ProviderCostUSD)
 }
 
 // TestGenerateImageExecutor_MissingBusinessID refuses to store an unattributed

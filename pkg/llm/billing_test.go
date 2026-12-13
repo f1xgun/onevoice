@@ -124,7 +124,6 @@ func TestBillingRepository_Interface(t *testing.T) {
 // populated by logBilling under the async goroutine.
 type MockBillingRepository struct {
 	mu   sync.Mutex
-	logs []llm.UsageLog
 	Logs []*llm.UsageLog // appended in order of LogUsage calls; read via LastLog()
 	// DailySpendByBusiness lets tests preload return values for GetDailySpend;
 	// unset entries default to 0.
@@ -134,7 +133,6 @@ type MockBillingRepository struct {
 func (m *MockBillingRepository) LogUsage(_ context.Context, log *llm.UsageLog) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.logs = append(m.logs, *log)
 	cp := *log
 	m.Logs = append(m.Logs, &cp)
 	return nil
@@ -159,10 +157,6 @@ func (m *MockBillingRepository) CallCount() int {
 	return len(m.Logs)
 }
 
-func (m *MockBillingRepository) GetUserBalance(_ context.Context, _ uuid.UUID) (float64, error) {
-	return 10.0, nil
-}
-
 // GetDailySpend returns the preloaded value from DailySpendByBusiness, or
 // sums the captured logs by business when the map is nil. Falls back to 0
 // when neither is populated.
@@ -173,24 +167,12 @@ func (m *MockBillingRepository) GetDailySpend(_ context.Context, businessID uuid
 		return m.DailySpendByBusiness[businessID], nil
 	}
 	total := 0.0
-	for _, log := range m.logs {
+	for _, log := range m.Logs {
 		if log.BusinessID == businessID {
 			total += log.UserCostUSD
 		}
 	}
 	return total, nil
-}
-
-func (m *MockBillingRepository) GetMonthlyUsage(_ context.Context, userID uuid.UUID, year, month int) ([]llm.UsageLog, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var result []llm.UsageLog
-	for _, log := range m.logs {
-		if log.UserID == userID && log.CreatedAt.Year() == year && int(log.CreatedAt.Month()) == month {
-			result = append(result, log)
-		}
-	}
-	return result, nil
 }
 
 func (m *MockBillingRepository) GetCreditBalance(_ context.Context, _ uuid.UUID) (int, error) {
@@ -222,8 +204,4 @@ func TestMockBillingRepository(t *testing.T) {
 	spend, err := repo.GetDailySpend(ctx, businessID, time.Now())
 	assert.NoError(t, err)
 	assert.Equal(t, 0.05, spend)
-
-	balance, err := repo.GetUserBalance(ctx, userID)
-	assert.NoError(t, err)
-	assert.Equal(t, 10.0, balance)
 }

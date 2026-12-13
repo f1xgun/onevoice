@@ -383,7 +383,7 @@ func TestRateLimiter_DailySpend_SkippedNilBusiness(t *testing.T) {
 // gate, so a budget-blown business is blocked. This is the anchor for the
 // bypass fix: before it, checkRateLimit short-circuited on the Nil user.
 func TestRateLimiter_NilUser_RunsDailySpendGate(t *testing.T) {
-	_, rdb := freshRedis(t)
+	mr, rdb := freshRedis(t)
 	spender := &fakeDailySpender{spend: 5.0}
 
 	rl := llm.NewRateLimiter(rdb, freeTierWithCap(1.0), llm.WithDailySpender(spender))
@@ -393,6 +393,7 @@ func TestRateLimiter_NilUser_RunsDailySpendGate(t *testing.T) {
 	assert.True(t, errors.Is(err, llm.ErrDailySpendExceeded), "got %v", err)
 	assert.False(t, allowed)
 	assert.True(t, spender.called, "daily-spend gate must run for a business-attributed nil-user call")
+	assert.Empty(t, mr.Keys(), "blocked system calls must not reserve user buckets")
 }
 
 // TestRateLimiter_NilUser_SkipsPerUserBuckets — a Nil user passes the gates
@@ -412,9 +413,7 @@ func TestRateLimiter_NilUser_SkipsPerUserBuckets(t *testing.T) {
 	}
 }
 
-// TestRateLimiter_NilUser_UnknownTierPasses — a system caller's ungated
-// background tier is absent from the limits table; a Nil user passes rather than
-// erroring, preserving the titler ungated behavior.
+// System callers with an unknown tier have no configured limits.
 func TestRateLimiter_NilUser_UnknownTierPasses(t *testing.T) {
 	_, rdb := freshRedis(t)
 

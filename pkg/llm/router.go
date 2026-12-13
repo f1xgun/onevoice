@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -49,12 +50,16 @@ type TokenRecorder interface {
 // one-shot sibling retry, delegating provider choice to a Selector.
 // See docs/pkg/llm.md.
 type Router struct {
-	registry    *Registry
-	selector    Selector
-	rateLimiter RateLimitChecker
-	billing     Writer
-	providers   map[string]Provider
-	commission  CommissionConfig
+	registry       *Registry
+	selector       Selector
+	rateLimiter    RateLimitChecker
+	billing        Writer
+	billingWG      sync.WaitGroup
+	billingBackoff [billingMaxAttempts - 1]time.Duration
+	billingMu      sync.Mutex
+	billingClosed  bool
+	providers      map[string]Provider
+	commission     CommissionConfig
 }
 
 // RouterOption is a functional option for Router construction.
@@ -74,6 +79,11 @@ func WithRateLimitChecker(rlc RateLimitChecker) RouterOption {
 // production can pass a Writer-only HTTP adapter (pkg/billingclient).
 func WithBilling(w Writer) RouterOption {
 	return func(r *Router) { r.billing = w }
+}
+
+// WithBillingBackoff sets the delays before the second and third usage writes.
+func WithBillingBackoff(first, second time.Duration) RouterOption {
+	return func(r *Router) { r.billingBackoff = [billingMaxAttempts - 1]time.Duration{first, second} }
 }
 
 // WithProvider registers a Provider implementation by name.
@@ -102,8 +112,9 @@ func WithSelector(s Selector) RouterOption {
 // If no Selector is injected via WithSelector, a defaultSelector is constructed.
 func NewRouter(registry *Registry, opts ...RouterOption) *Router {
 	r := &Router{
-		registry:  registry,
-		providers: make(map[string]Provider),
+		registry:       registry,
+		billingBackoff: [billingMaxAttempts - 1]time.Duration{billingFirstBackoff, billingSecondBackoff},
+		providers:      make(map[string]Provider),
 	}
 	for _, o := range opts {
 		o(r)
@@ -204,6 +215,20 @@ const maxChatAttempts = 2
 // Chat performs a blocking LLM chat request with a one-shot sibling retry on
 // transient errors. See docs/pkg/llm.md and docs/llm-router-retry.md.
 func (r *Router) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	billable := r.billing != nil && req.BusinessID != uuid.Nil
+	if billable {
+		// Detached title requests may still be waiting on the provider at shutdown.
+		// Enroll before calling it so Close cannot race the first billing write.
+		r.billingMu.Lock()
+		if r.billingClosed {
+			r.billingMu.Unlock()
+			return nil, errors.New("router: billing closed")
+		}
+		r.billingWG.Add(1)
+		r.billingMu.Unlock()
+		defer r.billingWG.Done()
+	}
+
 	if err := r.checkRateLimit(ctx, req); err != nil {
 		return nil, err
 	}
@@ -238,8 +263,13 @@ func (r *Router) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, erro
 		if callErr == nil {
 			metrics.LLMRouterRetry.WithLabelValues("success", retryLabel(attempt)).Inc()
 			resp.Provider = cand.Entry.Provider
-			if r.billing != nil && req.BusinessID != uuid.Nil {
-				go r.logBilling(context.Background(), req, cand.Entry, resp)
+			if billable {
+				usage := resp.Usage
+				r.billingWG.Add(1)
+				go func() {
+					defer r.billingWG.Done()
+					r.logBilling(context.Background(), req, cand.Entry, usage)
+				}()
 			}
 			r.reconcileTokens(req, resp)
 			return resp, nil
@@ -302,27 +332,50 @@ const cachePricingMultiplierRead = 0.1
 // cachePricingMultiplierCreation is Anthropic's cache-write rate as a fraction of input rate (1.25×).
 const cachePricingMultiplierCreation = 1.25
 
-// billingPostTimeout bounds the per-call deadline applied inside logBilling so
-// a hung downstream billing endpoint cannot accumulate goroutines forever.
-const billingPostTimeout = 5 * time.Second
+const (
+	billingMaxAttempts   = 3
+	billingFirstBackoff  = 200 * time.Millisecond
+	billingSecondBackoff = 500 * time.Millisecond
+	billingPostTimeout   = 5 * time.Second // total budget including backoff
+)
+
+// Close stops new billable chats and waits for outstanding billing writes.
+// A caller may wait again with a fresh context after a timeout.
+func (r *Router) Close(ctx context.Context) error {
+	r.billingMu.Lock()
+	r.billingClosed = true
+	r.billingMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.billingWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // logBilling computes the cache-aware provider cost and forwards a UsageLog
 // entry to the configured Writer. See docs/pkg/llm.md.
-func (r *Router) logBilling(ctx context.Context, req ChatRequest, entry *ModelProviderEntry, resp *ChatResponse) {
+func (r *Router) logBilling(ctx context.Context, req ChatRequest, entry *ModelProviderEntry, usage TokenUsage) {
 	ctx, cancel := context.WithTimeout(ctx, billingPostTimeout)
 	defer cancel()
 
-	billableInput := float64(resp.Usage.InputTokens) +
-		float64(resp.Usage.CacheReadTokens)*cachePricingMultiplierRead +
-		float64(resp.Usage.CacheCreationTokens)*cachePricingMultiplierCreation
+	billableInput := float64(usage.InputTokens) +
+		float64(usage.CacheReadTokens)*cachePricingMultiplierRead +
+		float64(usage.CacheCreationTokens)*cachePricingMultiplierCreation
 	inputCostUSD := billableInput * entry.InputCostPer1MTok / tokensPerMillion
-	outputCostUSD := float64(resp.Usage.OutputTokens) * entry.OutputCostPer1MTok / tokensPerMillion
+	outputCostUSD := float64(usage.OutputTokens) * entry.OutputCostPer1MTok / tokensPerMillion
 	providerCost := inputCostUSD + outputCostUSD
 
 	tier := tierFromRequest(req)
 	commission := CalculateCommission(providerCost, r.commission.Mode, tier)
 
-	_ = r.billing.LogUsage(ctx, &UsageLog{
+	usageLog := &UsageLog{
 		ID:                  uuid.New(),
 		BusinessID:          req.BusinessID,
 		UserID:              req.UserID,
@@ -330,14 +383,35 @@ func (r *Router) logBilling(ctx context.Context, req ChatRequest, entry *ModelPr
 		RequestID:           req.RequestID,
 		Model:               req.Model,
 		Provider:            entry.Provider,
-		InputTokens:         resp.Usage.InputTokens,
-		OutputTokens:        resp.Usage.OutputTokens,
-		CacheReadTokens:     resp.Usage.CacheReadTokens,
-		CacheCreationTokens: resp.Usage.CacheCreationTokens,
+		InputTokens:         usage.InputTokens,
+		OutputTokens:        usage.OutputTokens,
+		CacheReadTokens:     usage.CacheReadTokens,
+		CacheCreationTokens: usage.CacheCreationTokens,
 		ProviderCostUSD:     providerCost,
 		CommissionUSD:       commission,
 		UserCostUSD:         providerCost + commission,
 		UserTier:            tier,
 		CreatedAt:           time.Now(),
-	})
+	}
+
+	var err error
+retry:
+	for attempt := 0; attempt < billingMaxAttempts; attempt++ {
+		err = r.billing.LogUsage(ctx, usageLog)
+		if err == nil {
+			return
+		}
+		var permanent interface{ Permanent() bool }
+		if attempt == billingMaxAttempts-1 || (errors.As(err, &permanent) && permanent.Permanent()) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break retry
+		case <-time.After(r.billingBackoff[attempt]):
+		}
+	}
+	slog.ErrorContext(ctx, "billing: usage write failed",
+		"business_id", usageLog.BusinessID, "usage_log_id", usageLog.ID,
+		"model", usageLog.Model, "provider", usageLog.Provider, "error", err)
 }
