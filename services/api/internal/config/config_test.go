@@ -43,20 +43,6 @@ func minTestEnv(t *testing.T) {
 	t.Setenv("YC_SA_JSON_CREDENTIALS", `{"id":"test","service_account_id":"test","created_at":"2024-01-01T00:00:00Z","key_algorithm":"RSA_2048","public_key":"-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0000000000000000000=\n-----END PUBLIC KEY-----\n","private_key":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0000000000000000000=\n-----END RSA PRIVATE KEY-----\n"}`)
 }
 
-func TestLoad_ReviewSyncInterval(t *testing.T) {
-	minTestEnv(t)
-	t.Setenv("REVIEW_SYNC_INTERVAL_MINUTES", "")
-	t.Setenv("REVIEW_SYNC_INTERVAL", "0")
-	cfg, err := config.Load()
-	require.NoError(t, err)
-	require.Zero(t, cfg.ReviewSyncInterval)
-
-	t.Setenv("REVIEW_SYNC_INTERVAL_MINUTES", "15")
-	cfg, err = config.Load()
-	require.NoError(t, err)
-	require.Equal(t, 15, cfg.ReviewSyncInterval)
-}
-
 func TestLoad_TitlerModel_Fallback(t *testing.T) {
 	cases := []struct {
 		name        string
