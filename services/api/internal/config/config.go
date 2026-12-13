@@ -390,7 +390,7 @@ func Load() (*Config, error) {
 		OrchestratorURL:            getEnv("ORCHESTRATOR_URL", defaultOrchestratorURL),
 		OrchestratorInternalSecret: os.Getenv("ORCHESTRATOR_INTERNAL_SECRET"),
 		NATSUrl:                    os.Getenv("NATS_URL"),
-		ReviewSyncInterval:         getEnvInt("REVIEW_SYNC_INTERVAL_MINUTES", 30), //nolint:mnd // env-driven default
+		ReviewSyncInterval:         getEnvInt("REVIEW_SYNC_INTERVAL_MINUTES", getEnvInt("REVIEW_SYNC_INTERVAL", 30)), //nolint:mnd // env-driven default
 
 		ReviewDraftEnabled:     getEnv("REVIEW_DRAFT_ENABLED", "false") == envBoolTrue,
 		ReviewDraftMaxExamples: getEnvInt("REVIEW_DRAFT_MAX_EXAMPLES", 5), //nolint:mnd // env-driven default

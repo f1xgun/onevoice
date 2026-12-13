@@ -116,7 +116,7 @@ func (r *syncStateRepository) ListByBusinessID(ctx context.Context, businessID u
 	})
 }
 
-func (r *syncStateRepository) MarkChecked(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt time.Time) error {
+func (r *syncStateRepository) MarkChecked(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) error {
 	if snapshot == nil {
 		snapshot = map[string]string{}
 	}
@@ -135,25 +135,31 @@ func (r *syncStateRepository) MarkChecked(ctx context.Context, id uuid.UUID, sna
 		    consecutive_failures = 0,
 		    last_error = '',
 		    last_checked_at = $5,
-		    next_check_at = $6,
+		    next_check_at = CASE
+		      WHEN $7 > '0001-01-01 00:00:00+00'::timestamptz AND updated_at > $7
+		      THEN LEAST(next_check_at, $6)
+		      ELSE $6 END,
 		    updated_at = now()
 		WHERE id = $1`
-	if _, err := r.pool.Exec(ctx, q, id, snapshotRaw, len(driftFields) > 0, driftFields, checkedAt, nextCheckAt); err != nil {
+	if _, err := r.pool.Exec(ctx, q, id, snapshotRaw, len(driftFields) > 0, driftFields, checkedAt, nextCheckAt, expectedUpdatedAt); err != nil {
 		return fmt.Errorf("mark sync_state checked: %w", err)
 	}
 	return nil
 }
 
-func (r *syncStateRepository) MarkFailure(ctx context.Context, id uuid.UUID, lastError string, checkedAt, nextCheckAt time.Time) error {
+func (r *syncStateRepository) MarkFailure(ctx context.Context, id uuid.UUID, lastError string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) error {
 	const q = `
 		UPDATE sync_state
 		SET consecutive_failures = consecutive_failures + 1,
 		    last_error = $2,
 		    last_checked_at = $3,
-		    next_check_at = $4,
+		    next_check_at = CASE
+		      WHEN $5 > '0001-01-01 00:00:00+00'::timestamptz AND updated_at > $5
+		      THEN LEAST(next_check_at, $4)
+		      ELSE $4 END,
 		    updated_at = now()
 		WHERE id = $1`
-	if _, err := r.pool.Exec(ctx, q, id, lastError, checkedAt, nextCheckAt); err != nil {
+	if _, err := r.pool.Exec(ctx, q, id, lastError, checkedAt, nextCheckAt, expectedUpdatedAt); err != nil {
 		return fmt.Errorf("mark sync_state failure: %w", err)
 	}
 	return nil
@@ -192,30 +198,12 @@ func prefixColumns(alias string) string {
 // WithReconcileLock holds a transaction-scoped advisory lock on one pinned
 // connection for the complete pass. false means another process owns the pass.
 func (r *syncStateRepository) WithReconcileLock(ctx context.Context, fn func() error) (bool, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return false, fmt.Errorf("begin reconcile lock: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	var locked bool
-	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtext('onevoice.sync-reconcile'))").Scan(&locked); err != nil {
-		return false, fmt.Errorf("acquire reconcile lock: %w", err)
-	}
-	if !locked {
-		return false, nil
-	}
-	if err := fn(); err != nil {
-		return true, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return true, fmt.Errorf("commit reconcile lock: %w", err)
-	}
-	return true, nil
+	return NewAdvisoryLocker(r.pool, "onevoice.sync-reconcile").WithLock(ctx, fn)
 }
 
 // MarkCheckedEpisode atomically records the snapshot and creates one episode
 // on a false-to-true transition. A matching snapshot clears the episode.
-func (r *syncStateRepository) MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt time.Time) (domain.DriftAlertEpisode, error) {
+func (r *syncStateRepository) MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) (domain.DriftAlertEpisode, error) {
 	if snapshot == nil {
 		snapshot = map[string]string{}
 	}
@@ -231,7 +219,10 @@ func (r *syncStateRepository) MarkCheckedEpisode(ctx context.Context, id uuid.UU
 		UPDATE sync_state
 		SET last_remote_snapshot=$2, drift_detected=$3, drift_fields=$4,
 		    consecutive_failures=0, last_error='', last_checked_at=$5,
-		    next_check_at=$6, updated_at=now(),
+		    next_check_at = CASE
+		      WHEN $8 > '0001-01-01 00:00:00+00'::timestamptz AND updated_at > $8
+		      THEN LEAST(next_check_at, $6)
+		      ELSE $6 END, updated_at=now(),
 		    drift_episode_id=CASE
 		      WHEN NOT $3 THEN NULL
 		      WHEN NOT drift_detected OR drift_episode_id IS NULL THEN $7
@@ -258,7 +249,7 @@ func (r *syncStateRepository) MarkCheckedEpisode(ctx context.Context, id uuid.UU
 		          COALESCE(drift_episode_id, '00000000-0000-0000-0000-000000000000'::uuid),
 		          drift_task_created_at,drift_dm_settled_at,drift_alert_retry_at,drift_alert_retry_count`
 	var out domain.DriftAlertEpisode
-	err = r.pool.QueryRow(ctx, q, id, raw, len(driftFields) > 0, driftFields, checkedAt, nextCheckAt, candidate).Scan(
+	err = r.pool.QueryRow(ctx, q, id, raw, len(driftFields) > 0, driftFields, checkedAt, nextCheckAt, candidate, expectedUpdatedAt).Scan(
 		&out.SyncStateID, &out.BusinessID, &out.Platform, &out.ExternalID, &out.Fields, &out.EpisodeID,
 		&out.TaskCreatedAt, &out.DMSettledAt, &out.RetryAt, &out.RetryCount)
 	if err != nil {

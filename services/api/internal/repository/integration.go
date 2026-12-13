@@ -321,9 +321,27 @@ func (r *integrationRepository) SetMetadataKeys(ctx context.Context, id uuid.UUI
 		expr,
 	)
 
+	// Both the checker and legacy nudge cleanup send a single health patch.
+	// Compare the probe timestamps in the UPDATE, after any competing writer.
+	_, health := keys["connection_health"]
+	guardHealth := health && len(keys) == 1
+	if guardHealth {
+		sql += ` AND COALESCE((metadata->'connection_health'->>'checked_at')::timestamptz, '-infinity'::timestamptz)
+			<= COALESCE(($2::jsonb->>'checked_at')::timestamptz, '-infinity'::timestamptz)`
+	}
+
 	cmdTag, err := r.pool.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("set integration metadata keys: %w", err)
+	}
+	if guardHealth && cmdTag.RowsAffected() == 0 {
+		var exists bool
+		if err := r.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM integrations WHERE id = $1 AND deleted_at IS NULL)", id).Scan(&exists); err != nil {
+			return fmt.Errorf("check stale integration health: %w", err)
+		}
+		if exists {
+			return nil
+		}
 	}
 	if cmdTag.RowsAffected() == 0 {
 		return domain.ErrIntegrationNotFound

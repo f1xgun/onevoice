@@ -18,8 +18,10 @@ import (
 )
 
 const verificationReadTimeout = 90 * time.Second
-const verificationStaleAfter = 2 * time.Hour
-const verificationRecoveryInterval = 10 * time.Minute
+const verificationPendingStaleAfter = 2 * time.Minute
+const verificationRunningStaleAfter = 5 * time.Minute
+const verificationRecoveryInterval = time.Minute
+const verificationMaxAttempts = 3
 
 var (
 	ErrVerificationBusy        = errors.New("task verification already queued or running")
@@ -42,7 +44,6 @@ type TaskVerification struct {
 	nc           natsRequester
 	hub          *taskhub.Hub
 	jobs         chan verificationJob
-	lifecycle    context.Context
 	mu           sync.Mutex
 	accepting    bool
 }
@@ -55,15 +56,10 @@ func NewTaskVerification(repo domain.AgentTaskRepository, businesses domain.Busi
 }
 
 func (v *TaskVerification) Start(ctx context.Context, workers int, wg *sync.WaitGroup) {
-	v.lifecycle = ctx
 	v.mu.Lock()
 	v.accepting = true
 	v.mu.Unlock()
-	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	if err := v.repo.RecoverStaleVerifications(recoveryCtx, time.Now().Add(-verificationStaleAfter)); err != nil {
-		slog.ErrorContext(recoveryCtx, "task verification: initial stale recovery failed", "error", err)
-	}
-	cancel()
+	v.recoverAndEnqueue(ctx, time.Time{})
 	if workers <= 0 {
 		workers = 2
 	}
@@ -76,24 +72,37 @@ func (v *TaskVerification) Start(ctx context.Context, workers int, wg *sync.Wait
 }
 
 func (v *TaskVerification) Enqueue(businessID, taskID string, attempt int64) error {
-	job := verificationJob{businessID: businessID, taskID: taskID, attempt: attempt}
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	if !v.accepting {
-		v.mu.Unlock()
-		v.recoverJob(job, "scheduler_stopped")
 		return ErrVerificationQueueFull
 	}
-	var enqueueErr error
 	select {
-	case v.jobs <- job:
+	case v.jobs <- verificationJob{businessID: businessID, taskID: taskID, attempt: attempt}:
+		return nil
 	default:
-		enqueueErr = ErrVerificationQueueFull
+		// MongoDB retains the pending verification for the next recovery pass.
+		return ErrVerificationQueueFull
 	}
-	v.mu.Unlock()
-	if enqueueErr != nil {
-		v.recoverJob(job, "queue_full")
+}
+
+func (v *TaskVerification) recoverAndEnqueue(ctx context.Context, pendingBefore time.Time) {
+	available := cap(v.jobs) - len(v.jobs)
+	if available == 0 || ctx.Err() != nil {
+		return
 	}
-	return enqueueErr
+	recoveryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tasks, err := v.repo.ClaimRecoverableVerifications(recoveryCtx, pendingBefore, time.Now().Add(-verificationRunningStaleAfter), verificationMaxAttempts, available)
+	if err != nil && ctx.Err() == nil {
+		slog.ErrorContext(ctx, "task verification: recovery failed", "error", err)
+	}
+	// A later claim may have failed after earlier ones already succeeded.
+	for _, task := range tasks {
+		if err := v.Enqueue(task.BusinessID, task.ID, task.VerificationAttempt); err != nil {
+			return
+		}
+	}
 }
 
 func (v *TaskVerification) maintain(ctx context.Context) {
@@ -102,59 +111,20 @@ func (v *TaskVerification) maintain(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			if err := v.repo.RecoverStaleVerifications(recoveryCtx, time.Now().Add(-verificationStaleAfter)); err != nil {
-				slog.ErrorContext(recoveryCtx, "task verification: periodic stale recovery failed", "error", err)
-			}
-			cancel()
+			v.recoverAndEnqueue(ctx, time.Now().Add(-verificationPendingStaleAfter))
 		case <-ctx.Done():
 			v.mu.Lock()
 			v.accepting = false
-			queued := make([]verificationJob, 0, len(v.jobs))
+			v.mu.Unlock()
 			for {
 				select {
-				case job := <-v.jobs:
-					queued = append(queued, job)
+				case <-v.jobs:
 				default:
-					v.mu.Unlock()
-					recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					for _, job := range queued {
-						v.recoverJobContext(recoveryCtx, job, "scheduler_stopped")
-					}
-					cancel()
 					return
 				}
 			}
 		}
 	}
-}
-
-func (v *TaskVerification) recoverJob(job verificationJob, code string) {
-	base := context.Background()
-	if v.lifecycle != nil {
-		base = context.WithoutCancel(v.lifecycle)
-	}
-	ctx, cancel := context.WithTimeout(base, 3*time.Second)
-	defer cancel()
-	v.recoverJobContext(ctx, job, code)
-}
-
-func (v *TaskVerification) recoverJobContext(ctx context.Context, job verificationJob, code string) {
-	task, err := v.repo.GetByID(ctx, job.businessID, job.taskID)
-	if err != nil {
-		if !errors.Is(err, domain.ErrAgentTaskNotFound) {
-			slog.ErrorContext(ctx, "task verification: failed to load queued task for recovery", "business_id", job.businessID, "task_id", job.taskID, "error", err)
-		}
-		return
-	}
-	now := time.Now()
-	if err := v.repo.UpdateVerification(ctx, job.businessID, job.taskID, domain.AgentTaskVerificationUpdate{ExpectedStatus: domain.VerificationPending, Attempt: job.attempt, Status: domain.VerificationError, Fields: sortedVerificationKeys(task.VerificationExpected), ErrorCode: code, CheckedAt: &now}); err != nil {
-		if !errors.Is(err, domain.ErrAgentTaskNotFound) {
-			slog.ErrorContext(ctx, "task verification: failed to persist queued task recovery", "business_id", job.businessID, "task_id", job.taskID, "error", err)
-		}
-		return
-	}
-	v.publish(ctx, job.businessID, job.taskID)
 }
 
 func (v *TaskVerification) worker(ctx context.Context) {
@@ -164,8 +134,7 @@ func (v *TaskVerification) worker(ctx context.Context) {
 			return
 		case job := <-v.jobs:
 			if ctx.Err() != nil {
-				v.recoverJob(job, "scheduler_stopped")
-				continue
+				return
 			}
 			v.verify(ctx, job)
 		}
@@ -175,9 +144,6 @@ func (v *TaskVerification) worker(ctx context.Context) {
 func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 	task, err := v.repo.GetByID(parent, job.businessID, job.taskID)
 	if err != nil {
-		if parent.Err() != nil {
-			v.recoverJob(job, "interrupted")
-		}
 		return
 	}
 	if task.VerificationAttempt != job.attempt {
@@ -185,9 +151,6 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 	}
 	fields := sortedVerificationKeys(task.VerificationExpected)
 	if err := v.repo.UpdateVerification(parent, job.businessID, job.taskID, domain.AgentTaskVerificationUpdate{ExpectedStatus: domain.VerificationPending, Attempt: job.attempt, Status: domain.VerificationRunning, Fields: fields}); err != nil {
-		if parent.Err() != nil {
-			v.recoverJob(job, "interrupted")
-		}
 		return
 	}
 	v.publish(parent, job.businessID, job.taskID)
@@ -236,14 +199,17 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 			}
 		}
 	}
-	if parent.Err() != nil {
-		status, code = domain.VerificationError, "interrupted"
-	}
 	now := time.Now()
+	checkedAt := &now
+	if parent.Err() != nil {
+		// Release an interrupted readback immediately. A crash before this
+		// write is covered by the stale-running recovery path.
+		status, mismatches, code, checkedAt = domain.VerificationPending, nil, "", nil
+	}
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 	defer persistCancel()
-	if err := v.repo.UpdateVerification(persistCtx, job.businessID, job.taskID, domain.AgentTaskVerificationUpdate{ExpectedStatus: domain.VerificationRunning, Attempt: job.attempt, Status: status, Fields: fields, Mismatches: mismatches, ErrorCode: code, CheckedAt: &now}); err != nil {
-		slog.ErrorContext(persistCtx, "task verification: failed to persist terminal result", "business_id", job.businessID, "task_id", job.taskID, "status", status, "error", err)
+	if err := v.repo.UpdateVerification(persistCtx, job.businessID, job.taskID, domain.AgentTaskVerificationUpdate{ExpectedStatus: domain.VerificationRunning, Attempt: job.attempt, Status: status, Fields: fields, Mismatches: mismatches, ErrorCode: code, CheckedAt: checkedAt}); err != nil {
+		slog.ErrorContext(persistCtx, "task verification: failed to persist readback result", "business_id", job.businessID, "task_id", job.taskID, "status", status, "error", err)
 		return
 	}
 	v.publish(persistCtx, job.businessID, job.taskID)

@@ -137,6 +137,20 @@ func TestCheckIntegration_FailSoftKeepsPriorActive(t *testing.T) {
 	}
 }
 
+func TestCheckIntegration_SkipsOlderVerdictWithinSameSecond(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	fresh := Result{Status: StatusActive, CheckedAt: now.Add(900 * time.Millisecond)}
+	integ := domain.Integration{ID: uuid.New(), Platform: a2a.AgentTelegram, Metadata: HealthPatch(nil, fresh)}
+	store := newFakeStore(integ)
+	probe := &fakeProbe{tg: Result{Status: StatusBroken, CheckedAt: now.Add(100 * time.Millisecond)}}
+
+	got, patch, err := NewChecker(probe, nil, store, nil).CheckIntegration(context.Background(), integ)
+	require.NoError(t, err)
+	require.Equal(t, fresh, got)
+	require.Nil(t, patch)
+	require.Empty(t, store.updated)
+}
+
 func TestProbeYandex_BranchTarget(t *testing.T) {
 	var req a2a.ToolRequest
 	dispatch := &fakeDispatcher{

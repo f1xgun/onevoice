@@ -106,3 +106,23 @@ func TestIntegrationRepository_SetMetadataKeys_NotFound(t *testing.T) {
 		map[string]interface{}{"connection_health": map[string]interface{}{"status": "active"}})
 	require.ErrorIs(t, err, domain.ErrIntegrationNotFound)
 }
+
+func TestIntegrationRepository_StaleHealthWriteIsIgnored(t *testing.T) {
+	pool, repo := integrationMetadataPool(t)
+	ctx := context.Background()
+	id := uuid.New()
+	_, err := pool.Exec(ctx, "INSERT INTO integrations (id, business_id) VALUES ($1, $2)", id, uuid.New())
+	require.NoError(t, err)
+	write := func(status, checkedAt string) {
+		t.Helper()
+		require.NoError(t, repo.SetMetadataKeys(ctx, id, map[string]interface{}{
+			"connection_health": map[string]interface{}{"status": status, "checked_at": checkedAt},
+		}))
+	}
+	write("unknown", "2026-01-01T12:00:00Z")
+	write("active", "2026-01-01T12:00:00.900Z")
+	write("broken", "2026-01-01T12:00:00.100Z")
+	var status string
+	require.NoError(t, pool.QueryRow(ctx, "SELECT metadata->'connection_health'->>'status' FROM integrations WHERE id = $1", id).Scan(&status))
+	require.Equal(t, "active", status)
+}

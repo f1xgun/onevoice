@@ -23,15 +23,17 @@ import (
 // --- fakes ---------------------------------------------------------------
 
 type markCheckedCall struct {
-	id          uuid.UUID
-	driftFields []string
-	nextCheckAt time.Time
+	id                uuid.UUID
+	driftFields       []string
+	nextCheckAt       time.Time
+	expectedUpdatedAt time.Time
 }
 
 type markFailureCall struct {
-	id          uuid.UUID
-	lastError   string
-	nextCheckAt time.Time
+	id                uuid.UUID
+	lastError         string
+	nextCheckAt       time.Time
+	expectedUpdatedAt time.Time
 }
 
 type fakeSyncStateRepo struct {
@@ -60,15 +62,15 @@ func (f *fakeSyncStateRepo) ListDue(_ context.Context, _ time.Time, _ int) ([]do
 	return f.due, nil
 }
 
-func (f *fakeSyncStateRepo) MarkChecked(_ context.Context, id uuid.UUID, _ map[string]string, driftFields []string, _, nextCheckAt time.Time) error {
+func (f *fakeSyncStateRepo) MarkChecked(_ context.Context, id uuid.UUID, _ map[string]string, driftFields []string, _, nextCheckAt, expectedUpdatedAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.checked = append(f.checked, markCheckedCall{id: id, driftFields: driftFields, nextCheckAt: nextCheckAt})
+	f.checked = append(f.checked, markCheckedCall{id: id, driftFields: driftFields, nextCheckAt: nextCheckAt, expectedUpdatedAt: expectedUpdatedAt})
 	return nil
 }
 
-func (f *fakeSyncStateRepo) MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt time.Time) (domain.DriftAlertEpisode, error) {
-	err := f.MarkChecked(ctx, id, snapshot, driftFields, checkedAt, nextCheckAt)
+func (f *fakeSyncStateRepo) MarkCheckedEpisode(ctx context.Context, id uuid.UUID, snapshot map[string]string, driftFields []string, checkedAt, nextCheckAt, expectedUpdatedAt time.Time) (domain.DriftAlertEpisode, error) {
+	err := f.MarkChecked(ctx, id, snapshot, driftFields, checkedAt, nextCheckAt, expectedUpdatedAt)
 	return domain.DriftAlertEpisode{SyncStateID: id, EpisodeID: uuid.New(), Fields: driftFields}, err
 }
 
@@ -96,10 +98,10 @@ func (f *fakeSyncStateRepo) ScheduleDriftAlertRetry(ctx context.Context, _, _ uu
 	return nil
 }
 
-func (f *fakeSyncStateRepo) MarkFailure(_ context.Context, id uuid.UUID, lastError string, _, nextCheckAt time.Time) error {
+func (f *fakeSyncStateRepo) MarkFailure(_ context.Context, id uuid.UUID, lastError string, _, nextCheckAt, expectedUpdatedAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.failures = append(f.failures, markFailureCall{id: id, lastError: lastError, nextCheckAt: nextCheckAt})
+	f.failures = append(f.failures, markFailureCall{id: id, lastError: lastError, nextCheckAt: nextCheckAt, expectedUpdatedAt: expectedUpdatedAt})
 	return nil
 }
 
@@ -245,7 +247,9 @@ func TestReconcileOne_DriftDetected(t *testing.T) {
 
 	before := testutil.ToFloat64(metrics.GetReconcileCheckCounter().WithLabelValues(a2a.AgentTelegram, metrics.ReconcileResultDrift))
 
-	drifted, err := svc.reconcileOne(context.Background(), telegramRow(bizID, 0))
+	row := telegramRow(bizID, 0)
+	row.UpdatedAt = time.Now().Add(-time.Hour)
+	drifted, err := svc.reconcileOne(context.Background(), row)
 	if err != nil {
 		t.Fatalf("reconcileOne error: %v", err)
 	}
@@ -254,6 +258,9 @@ func TestReconcileOne_DriftDetected(t *testing.T) {
 	}
 	if len(ss.checked) != 1 || len(ss.checked[0].driftFields) != 1 || ss.checked[0].driftFields[0] != platform.FieldTitle {
 		t.Fatalf("expected MarkChecked with driftFields=[title], got %+v", ss.checked)
+	}
+	if !ss.checked[0].expectedUpdatedAt.Equal(row.UpdatedAt) {
+		t.Fatal("completion must preserve the row version from before the fetch")
 	}
 	after := testutil.ToFloat64(metrics.GetReconcileCheckCounter().WithLabelValues(a2a.AgentTelegram, metrics.ReconcileResultDrift))
 	if after <= before {
@@ -276,7 +283,9 @@ func TestReconcileOne_FetchErrorBacksOff(t *testing.T) {
 		map[string]platform.RemoteFetcher{a2a.AgentTelegram: fakeFetcher{err: errors.New("dial tcp: timeout")}},
 		nil, now)
 
-	drifted, err := svc.reconcileOne(context.Background(), telegramRow(bizID, 1))
+	row := telegramRow(bizID, 1)
+	row.UpdatedAt = time.Now().Add(-time.Hour)
+	drifted, err := svc.reconcileOne(context.Background(), row)
 	if err != nil || drifted {
 		t.Fatalf("fetch error must be a benign backoff, got drifted=%v err=%v", drifted, err)
 	}
@@ -285,6 +294,9 @@ func TestReconcileOne_FetchErrorBacksOff(t *testing.T) {
 	}
 	if len(ss.failures) != 1 {
 		t.Fatalf("expected one MarkFailure, got %+v", ss.failures)
+	}
+	if !ss.failures[0].expectedUpdatedAt.Equal(row.UpdatedAt) {
+		t.Fatal("completion must preserve the row version from before the fetch")
 	}
 	// ConsecutiveFailures=1 → backoff = base<<1 = 48h.
 	wantNext := now.Add(48 * time.Hour)
@@ -449,7 +461,7 @@ func TestDriftDMDisabledDespiteLegacyEnabledAndRecipientFailure(t *testing.T) {
 				"enabled": true, "locale": "ru",
 			}},
 		}},
-		nc: &stubYandexInfoRequester{}, driftDMEnabled: true, now: func() time.Time { return time.Unix(1000, 0) },
+		nc: &stubYandexInfoRequester{}, now: func() time.Time { return time.Unix(1000, 0) },
 	}
 	if err := svc.deliverOrScheduleDriftAlert(context.Background(), episode); err != nil {
 		t.Fatal(err)

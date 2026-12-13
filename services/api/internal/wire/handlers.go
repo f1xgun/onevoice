@@ -17,6 +17,7 @@ import (
 	"github.com/f1xgun/onevoice/services/api/internal/handler"
 	"github.com/f1xgun/onevoice/services/api/internal/handler/connect"
 	"github.com/f1xgun/onevoice/services/api/internal/handler/oauth"
+	"github.com/f1xgun/onevoice/services/api/internal/repository"
 	"github.com/f1xgun/onevoice/services/api/internal/router"
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 	"github.com/f1xgun/onevoice/services/api/internal/service/chatturn"
@@ -162,6 +163,9 @@ func Handlers(cfg *config.Config, svcs *Services, repos *Repos, h *DBHandles) (*
 	integrationHandler.SetHealthChecker(connHealthChecker)
 	if svcs.AgentTaskPublisher != nil {
 		svcs.ConnectionHealth = connhealth.NewWorker(repos.Integration, connHealthChecker, h.NATS)
+		if h.PG != nil {
+			svcs.ConnectionHealth.SetPassLocker(repository.NewAdvisoryLocker(h.PG, "onevoice.connection-health"))
+		}
 	}
 	reviewHandler, err := handler.NewReviewHandler(svcs.Review)
 	if err != nil {

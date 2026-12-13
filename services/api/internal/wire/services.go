@@ -490,6 +490,9 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		}
 		syncInterval := time.Duration(cfg.ReviewSyncInterval) * time.Minute
 		s.ReviewSyncer = service.NewReviewSyncer(h.NATS, repos.Integration, repos.Review, passiveDrafter, syncInterval)
+		if h.PG != nil {
+			s.ReviewSyncer.SetPassLocker(repository.NewAdvisoryLocker(h.PG, "onevoice.review-sync"))
+		}
 	}
 
 	// Product-metrics gauge collector — the North-Star is derived from the
@@ -563,7 +566,7 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		remoteFetchers,
 		s.PlanResolver,
 	)
-	s.Reconciler.SetDriftAlerts(repos.AgentTask, cfg.DriftAlertDeliveryEnabled, cfg.PublicURL)
+	s.Reconciler.SetDriftAlerts(repos.AgentTask)
 	s.Reconciler.SetScheduleAudit(s.AuditLogger)
 
 	s.WeeklyValueRecap = service.NewWeeklyValueRecapService(repos.WeeklyValueRecap, repos.WeeklyValueRecapSource)

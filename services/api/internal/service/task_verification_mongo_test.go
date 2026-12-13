@@ -8,16 +8,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/platform"
 	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
-func TestTaskVerificationShutdownRejectsAndTerminalizesPendingMongoJob(t *testing.T) {
+func TestTaskVerificationRestartRecoversDeferredAndStaleMongoJobs(t *testing.T) {
 	uri := os.Getenv("MONGODB_TEST_URI")
 	if uri == "" {
 		t.Skip("requires explicit MONGODB_TEST_URI")
@@ -30,29 +30,51 @@ func TestTaskVerificationShutdownRejectsAndTerminalizesPendingMongoJob(t *testin
 	db := client.Database("ov_verification_shutdown_" + uuid.NewString())
 	defer func() { _ = db.Drop(context.Background()) }()
 	repo := repository.NewAgentTaskRepository(db)
-	task := &domain.AgentTask{BusinessID: "biz-shutdown", Type: "sync_title", Status: "done", Platform: "telegram", VerificationStatus: domain.VerificationPending, VerificationExpected: map[string]string{"title": "Cafe"}, VerificationTarget: "channel", VerificationAttempt: 1, VerificationUpdatedAt: ptrVerificationTime(time.Now())}
-	require.NoError(t, repo.Create(ctx, task))
-	runner := NewTaskVerification(repo, nil, nil, nil, nil, nil, 1)
-	lifecycle, cancel := context.WithCancel(context.Background())
+	runner, fixture, reader, _ := verificationFixture(platform.RemoteSnapshot{Fields: map[string]string{platform.FieldTitle: "Frozen name"}}, nil)
+	runner.repo = repo
+	runner.jobs = make(chan verificationJob, 3)
+	queued := fixture.task
+	deferred := queued
+	deferred.ID = "deferred"
+	stale := queued
+	stale.ID = "stale"
+	stale.VerificationStatus = domain.VerificationRunning
+	old := time.Now().Add(-time.Hour)
+	stale.VerificationUpdatedAt = &old
+	for _, task := range []*domain.AgentTask{&queued, &deferred, &stale} {
+		require.NoError(t, repo.Create(ctx, task))
+	}
+
+	previous := NewTaskVerification(repo, nil, nil, nil, nil, nil, 1)
+	previous.accepting = true
+	require.NoError(t, previous.Enqueue(queued.BusinessID, queued.ID, 1))
+	require.ErrorIs(t, previous.Enqueue(deferred.BusinessID, deferred.ID, 1), ErrVerificationQueueFull)
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	previous.maintain(stopped)
+	require.Empty(t, previous.jobs)
+	require.ErrorIs(t, previous.Enqueue(queued.BusinessID, queued.ID, 1), ErrVerificationQueueFull)
+	for _, id := range []string{queued.ID, deferred.ID} {
+		task, err := repo.GetByID(ctx, queued.BusinessID, id)
+		require.NoError(t, err)
+		require.Equal(t, domain.VerificationPending, task.VerificationStatus)
+		require.Empty(t, task.VerificationErrorCode)
+	}
+
+	lifecycle, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	runner.Start(lifecycle, 1, &wg)
+	defer func() { cancel(); wg.Wait() }()
+	require.Eventually(t, func() bool {
+		for _, id := range []string{queued.ID, deferred.ID, stale.ID} {
+			task, err := repo.GetByID(ctx, queued.BusinessID, id)
+			if err != nil || task.VerificationStatus != domain.VerificationVerified || task.VerificationAttempt != 2 {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
 	cancel()
 	wg.Wait()
-	require.ErrorIs(t, runner.Enqueue(task.BusinessID, task.ID, 1), ErrVerificationQueueFull)
-	fetched, err := repo.GetByID(context.Background(), task.BusinessID, task.ID)
-	require.NoError(t, err)
-	assert.Equal(t, domain.VerificationError, fetched.VerificationStatus)
-	assert.Equal(t, "scheduler_stopped", fetched.VerificationErrorCode)
-
-	dequeued := &domain.AgentTask{BusinessID: "biz-dequeued", Type: "sync_title", Status: "done", Platform: "telegram", VerificationStatus: domain.VerificationPending, VerificationExpected: map[string]string{"title": "Cafe"}, VerificationTarget: "channel", VerificationAttempt: 1, VerificationUpdatedAt: ptrVerificationTime(time.Now())}
-	require.NoError(t, repo.Create(context.Background(), dequeued))
-	canceled, cancelNow := context.WithCancel(context.Background())
-	cancelNow()
-	runner.verify(canceled, verificationJob{businessID: dequeued.BusinessID, taskID: dequeued.ID, attempt: 1})
-	gotDequeued, err := repo.GetByID(context.Background(), dequeued.BusinessID, dequeued.ID)
-	require.NoError(t, err)
-	assert.Equal(t, domain.VerificationError, gotDequeued.VerificationStatus)
-	assert.Equal(t, "interrupted", gotDequeued.VerificationErrorCode)
+	require.Equal(t, 3, reader.calls)
 }
-
-func ptrVerificationTime(value time.Time) *time.Time { return &value }

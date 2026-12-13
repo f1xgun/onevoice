@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	natslib "github.com/nats-io/nats.go"
@@ -281,4 +282,28 @@ func TestReviewSyncer_HandlesNullAndMalformedReviewsPayloads(t *testing.T) {
 
 	s.nc = rawResultRequester{"reviews": "not-a-list"}
 	require.Error(t, s.syncOne(t.Context(), biz, a2a.AgentYandexBusiness, "org-invalid"))
+}
+
+type reviewPassLocker struct{ calls int }
+
+func (l *reviewPassLocker) WithLock(context.Context, func() error) (bool, error) {
+	l.calls++
+	return false, nil
+}
+
+func TestReviewSyncerDisabledSkipsBootButAllowsManualSync(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Minute} {
+		s := NewReviewSyncer(nil, nil, nil, nil, interval)
+		s.Start(context.Background()) // Any fleet enumeration would dereference the nil repo.
+		s.integRepo = &fakeReconcileIntegRepo{}
+		require.NoError(t, s.SyncAll(context.Background()))
+	}
+}
+
+func TestReviewSyncerContendedPassSkipsFleet(t *testing.T) {
+	s := NewReviewSyncer(nil, nil, nil, nil, time.Minute)
+	locker := &reviewPassLocker{}
+	s.SetPassLocker(locker)
+	s.runOnce(context.Background())
+	require.Equal(t, 1, locker.calls)
 }
