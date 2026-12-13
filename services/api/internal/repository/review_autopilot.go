@@ -11,7 +11,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/domain"
 )
 
-// SetAutoReplyDeferred marks only a newly prepared reply that hit the hourly cap.
+// SetAutoReplyDeferred marks only a newly prepared reply blocked by the hourly cap or an unavailable counter.
 // Existing ready drafts never acquire this marker just because autopilot starts.
 func (r *reviewRepository) SetAutoReplyDeferred(ctx context.Context, businessID, id string, deferred bool) error {
 	update := bson.M{"$set": bson.M{"auto_reply_deferred": true}}

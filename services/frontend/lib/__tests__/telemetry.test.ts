@@ -92,7 +92,7 @@ describe('telemetry — page-hide flush (AN-7)', () => {
     const mutationBusinessId = h.businessId;
     const tele = await import('../telemetry');
     h.businessId = 'org-b';
-    tele.trackEvent('activation', 'channel_demand_saved', { businessId: mutationBusinessId });
+    tele.trackEvent('activation', 'profile_saved', { businessId: mutationBusinessId });
     await tele.flushTelemetry();
     expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/businesses/org-a/telemetry');
   });

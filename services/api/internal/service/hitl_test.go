@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -25,14 +26,12 @@ import (
 // used by HITLService tests. Tests preload Batches and inspect post-state
 // via the exported fields.
 type stubPendingRepo struct {
-	mu                 sync.Mutex
-	Batches            map[string]*domain.PendingToolCallBatch
-	ResolvingCounter   int
-	ResetCounter       int
-	RecordedBatchID    string
-	RecordedDecisions  []domain.PendingCall
-	AtomicTransitionFn func(ctx context.Context, batchID string) (*domain.PendingToolCallBatch, error)
-	RecordDecisionsFn  func(ctx context.Context, batchID string, calls []domain.PendingCall) error
+	mu                sync.Mutex
+	Batches           map[string]*domain.PendingToolCallBatch
+	ResolvingCounter  int
+	RecordedBatchID   string
+	RecordedDecisions []domain.PendingCall
+	AtomicResolveFn   func(ctx context.Context, batchID string, calls []domain.PendingCall) error
 }
 
 func newStubPendingRepo() *stubPendingRepo {
@@ -56,9 +55,11 @@ func (s *stubPendingRepo) GetByBatchID(_ context.Context, batchID string) (*doma
 func (s *stubPendingRepo) ListPendingByConversation(_ context.Context, _ string) ([]*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
-func (s *stubPendingRepo) AtomicTransitionToResolving(ctx context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
-	if s.AtomicTransitionFn != nil {
-		return s.AtomicTransitionFn(ctx, batchID)
+func (s *stubPendingRepo) AtomicResolve(ctx context.Context, batchID string, calls []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
+	if s.AtomicResolveFn != nil {
+		if err := s.AtomicResolveFn(ctx, batchID, calls); err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,7 +72,12 @@ func (s *stubPendingRepo) AtomicTransitionToResolving(ctx context.Context, batch
 	}
 	b.Status = "resolving"
 	s.ResolvingCounter++
-	return b, nil
+	b.Calls = append([]domain.PendingCall(nil), calls...)
+	b.ResolvedAt = time.Now().UTC()
+	s.RecordedBatchID = batchID
+	s.RecordedDecisions = calls
+	snapshot := *b
+	return &snapshot, nil
 }
 func (s *stubPendingRepo) AtomicTransitionResolvingToResuming(_ context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
 	s.mu.Lock()
@@ -85,39 +91,6 @@ func (s *stubPendingRepo) AtomicTransitionResolvingToResuming(_ context.Context,
 	}
 	b.Status = "resuming"
 	return b, nil
-}
-func (s *stubPendingRepo) RecordDecisions(ctx context.Context, batchID string, calls []domain.PendingCall) error {
-	if s.RecordDecisionsFn != nil {
-		if err := s.RecordDecisionsFn(ctx, batchID, calls); err != nil {
-			return err
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.RecordedBatchID = batchID
-	s.RecordedDecisions = calls
-	if b, ok := s.Batches[batchID]; ok {
-		copyCalls := make([]domain.PendingCall, len(calls))
-		copy(copyCalls, calls)
-		b.Calls = copyCalls
-	}
-	return nil
-}
-func (s *stubPendingRepo) ResetResolvingToPending(_ context.Context, batchID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ResetCounter++
-	b, ok := s.Batches[batchID]
-	if !ok || b.Status != "resolving" {
-		return nil
-	}
-	for _, c := range b.Calls {
-		if c.Verdict == "approve" || c.Verdict == "edit" || c.Verdict == "reject" {
-			return nil
-		}
-	}
-	b.Status = "pending"
-	return nil
 }
 func (s *stubPendingRepo) AtomicTransitionResumingToResolving(_ context.Context, batchID string) error {
 	s.mu.Lock()
@@ -152,8 +125,9 @@ func (s *stubPendingRepo) DeleteByBusinessID(_ context.Context, _ string) (int64
 
 // stubBusinessRepo returns a preconfigured Business (with optional settings).
 type stubBusinessRepo struct {
-	mu       sync.Mutex
-	Business *domain.Business
+	mu        sync.Mutex
+	Business  *domain.Business
+	lookupErr error
 }
 
 func (s *stubBusinessRepo) Create(_ context.Context, _ *domain.Business) error { return nil }
@@ -163,6 +137,9 @@ func (s *stubBusinessRepo) CreateInTx(_ context.Context, _ pgx.Tx, _ *domain.Bus
 func (s *stubBusinessRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.Business, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
 	if s.Business == nil {
 		return nil, domain.ErrBusinessNotFound
 	}
@@ -187,14 +164,18 @@ func (s *stubBusinessRepo) UpdateToolApprovals(_ context.Context, _ uuid.UUID, _
 
 // stubProjectRepo returns a preconfigured Project.
 type stubProjectRepo struct {
-	mu      sync.Mutex
-	Project *domain.Project
+	mu        sync.Mutex
+	Project   *domain.Project
+	lookupErr error
 }
 
 func (s *stubProjectRepo) Create(_ context.Context, _ *domain.Project) error { return nil }
 func (s *stubProjectRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
 	if s.Project == nil {
 		return nil, domain.ErrProjectNotFound
 	}
@@ -300,20 +281,11 @@ func TestHITLService_Resolve_Happy(t *testing.T) {
 		t.Errorf("decisions = %v", res.Decisions)
 	}
 	if pr.RecordedBatchID != "batch-1" {
-		t.Errorf("RecordDecisions not called with batch-1, got %q", pr.RecordedBatchID)
+		t.Errorf("AtomicResolve not called with batch-1, got %q", pr.RecordedBatchID)
 	}
 }
 
-// TestHITLService_Resolve_RecordDecisionsFailure_RollsBackAndRetrySucceeds is
-// the recovery guard. AtomicTransitionToResolving wins, then RecordDecisions
-// fails (transient Mongo blip / request-context deadline). Without the
-// compensating reset the batch is stranded in status="resolving" with empty
-// verdicts: a retried resolve only matches status="pending" so it 409s forever
-// (until the 24h TTL), and resume's fail-closed path silently turns the user's
-// explicit approve into a reject. The fix must (a) roll the batch back to
-// pending and surface the error, and (b) let a second resolve win the
-// transition again and record the approve verdict.
-func TestHITLService_Resolve_RecordDecisionsFailure_RollsBackAndRetrySucceeds(t *testing.T) {
+func TestResolveAtomicWriteFailureLeavesPendingAndRetrySucceeds(t *testing.T) {
 	bizID := uuid.New().String()
 	pr := newStubPendingRepo()
 	seedBatch(pr, "batch-1", "conv-1", bizID, []domain.PendingCall{
@@ -323,7 +295,7 @@ func TestHITLService_Resolve_RecordDecisionsFailure_RollsBackAndRetrySucceeds(t 
 
 	injected := errors.New("mongo: transient write blip")
 	var failOnce bool
-	pr.RecordDecisionsFn = func(_ context.Context, _ string, _ []domain.PendingCall) error {
+	pr.AtomicResolveFn = func(_ context.Context, _ string, _ []domain.PendingCall) error {
 		if !failOnce {
 			failOnce = true
 			return injected
@@ -341,19 +313,17 @@ func TestHITLService_Resolve_RecordDecisionsFailure_RollsBackAndRetrySucceeds(t 
 
 	_, err := svc.Resolve(context.Background(), in)
 	if !errors.Is(err, injected) {
-		t.Fatalf("first Resolve: want injected RecordDecisions error, got %v", err)
+		t.Fatalf("first Resolve: want injected AtomicResolve error, got %v", err)
 	}
-	if pr.ResetCounter == 0 {
-		t.Fatalf("compensating ResetResolvingToPending was never called")
-	}
+	require.Zero(t, pr.ResolvingCounter)
 	rolledBack, _ := pr.GetByBatchID(context.Background(), "batch-1")
 	if rolledBack.Status != "pending" {
-		t.Fatalf("batch not rolled back: status = %q, want pending", rolledBack.Status)
+		t.Fatalf("batch changed after failed write: status = %q, want pending", rolledBack.Status)
 	}
 
 	res, err := svc.Resolve(context.Background(), in)
 	if err != nil {
-		t.Fatalf("second Resolve: want success after rollback, got %v", err)
+		t.Fatalf("second Resolve: want success after failed write, got %v", err)
 	}
 	if len(res.Decisions) != 1 || res.Decisions[0].Action != "approve" {
 		t.Fatalf("second Resolve decisions = %v, want one approve", res.Decisions)
@@ -568,7 +538,7 @@ func TestHITLService_Resolve_InvalidAction_Returns400(t *testing.T) {
 		t.Errorf("batch transitioned %d times; invalid action must not consume the batch", pr.ResolvingCounter)
 	}
 	if pr.RecordedDecisions != nil {
-		t.Errorf("RecordDecisions called with %v; invalid action must not record decisions", pr.RecordedDecisions)
+		t.Errorf("AtomicResolve called with %v; invalid action must not record decisions", pr.RecordedDecisions)
 	}
 }
 
@@ -923,4 +893,61 @@ func TestHITLScheduledTimeChangeRequiresEditAction(t *testing.T) {
 	if pending.ResolvingCounter != 0 {
 		t.Fatal("invalid schedule edit claimed the approval")
 	}
+}
+
+func TestResolveRejectsDuplicateAndExtraDecisions(t *testing.T) {
+	for _, extra := range []string{"a", "unknown"} {
+		t.Run(extra, func(t *testing.T) {
+			biz := uuid.New()
+			pr := newStubPendingRepo()
+			batch := seedBatch(pr, "b", "conv", biz.String(), []domain.PendingCall{{CallID: "a", ToolName: tools.TelegramSendChannelPost}})
+			svc := newSvc(t, pr, &stubBusinessRepo{Business: &domain.Business{ID: biz}}, &stubProjectRepo{})
+			_, err := svc.Resolve(context.Background(), service.ResolveInput{BatchID: "b", ConversationID: "conv", ActorBusinessID: biz.String(), Decisions: []service.DecisionInput{{ID: "a", Action: "approve"}, {ID: extra, Action: "reject"}}})
+			var shape *service.ErrHITLDecisionsShape
+			require.ErrorAs(t, err, &shape)
+			require.Empty(t, shape.Missing)
+			require.Equal(t, "pending", batch.Status)
+		})
+	}
+}
+
+func TestResolveLoadsPolicyBeforeClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, projectID         string
+		businessErr, projectErr error
+	}{
+		{"business", "", context.DeadlineExceeded, nil},
+		{"project", uuid.NewString(), nil, context.DeadlineExceeded},
+		{"invalid project", "bad", nil, nil},
+		{"deleted project", uuid.NewString(), nil, domain.ErrProjectNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			biz := uuid.New()
+			pr := newStubPendingRepo()
+			batch := seedBatch(pr, "b", "conv", biz.String(), []domain.PendingCall{{CallID: "a", ToolName: tools.TelegramSendChannelPost}})
+			batch.ProjectID = tc.projectID
+			svc := newSvc(t, pr, &stubBusinessRepo{Business: &domain.Business{ID: biz}, lookupErr: tc.businessErr}, &stubProjectRepo{lookupErr: tc.projectErr})
+			_, err := svc.Resolve(context.Background(), service.ResolveInput{BatchID: "b", ConversationID: "conv", ActorBusinessID: biz.String(), Decisions: []service.DecisionInput{{ID: "a", Action: "approve"}}})
+			if errors.Is(tc.projectErr, domain.ErrProjectNotFound) {
+				require.NoError(t, err)
+				require.Equal(t, "resolving", batch.Status)
+				require.Equal(t, "approve", batch.Calls[0].Verdict)
+				return
+			}
+			require.Error(t, err)
+			require.Zero(t, pr.ResolvingCounter)
+			require.Equal(t, "pending", batch.Status)
+		})
+	}
+}
+
+func TestEditableFieldsRefreshColdAndExpiredCache(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"name":"telegram__send_channel_post","editableFields":["text"]}]`))
+	}))
+	defer srv.Close()
+	cache := service.NewToolsRegistryCache(srv.URL, srv.Client(), time.Nanosecond)
+	require.Equal(t, []string{"text"}, cache.EditableFieldsForContext(context.Background(), tools.TelegramSendChannelPost))
+	cache.Seed([]service.ToolsRegistryEntry{{Name: tools.TelegramSendChannelPost, EditableFields: []string{"stale"}}})
+	require.Equal(t, []string{"text"}, cache.EditableFieldsForContext(context.Background(), tools.TelegramSendChannelPost))
 }

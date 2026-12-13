@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,6 +19,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/orchestratorclient"
 	"github.com/f1xgun/onevoice/pkg/ratelimit"
+	"github.com/f1xgun/onevoice/pkg/security"
 	"github.com/f1xgun/onevoice/pkg/tools"
 	apiplatform "github.com/f1xgun/onevoice/services/api/internal/platform"
 )
@@ -78,6 +82,7 @@ type AutoPublisher interface {
 type ReviewDrafter struct {
 	reviewRepo   domain.ReviewRepository
 	businessRepo domain.BusinessRepository
+	planResolver PlanResolver
 	orch         DraftReplyClient
 	maxExamples  int
 	perPassLimit int
@@ -95,6 +100,11 @@ type ReviewDrafter struct {
 type deferredAutoReplyRepository interface {
 	SetAutoReplyDeferred(context.Context, string, string, bool) error
 	ListDeferredAutoReplies(context.Context, string, string, int) ([]domain.Review, error)
+}
+
+// SetPlanResolver enables per-business rate limits for draft requests.
+func (d *ReviewDrafter) SetPlanResolver(r PlanResolver) {
+	d.planResolver = r
 }
 
 // SetAutoPublishRedis supplies the shared hourly RPA counter. Without Redis,
@@ -147,8 +157,8 @@ func NewReviewDrafter(
 
 // GenerateForBusiness drafts replies for every pending review of the given
 // (businessID, platform) that doesn't yet have a draft. Errors on individual
-// reviews are logged and persisted as draft_status="failed" so the next pass
-// can retry; the function returns nil unless the whole pass setup fails.
+// reviews are recorded as failed. Permanent failures wait for manual
+// regeneration. Only errors setting up the pass fail the whole operation.
 func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid.UUID, platform string) error {
 	pending, err := d.reviewRepo.ListPendingWithoutDraft(ctx, businessID.String(), platform, d.perPassLimit)
 	if err != nil {
@@ -173,7 +183,7 @@ func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid
 	}
 	for i := range deferred {
 		review := &deferred[i]
-		if !autopilotShouldPublish(apiplatform.ReviewAutopilotFromSettings(business.Settings), review, review.DraftReply, review.NeedsReview) {
+		if !autopilotShouldPublish(apiplatform.ReviewAutopilotFromSettings(business.Settings), review, review.DraftReply, review.NeedsReview, business.Phone) {
 			if err := d.reviewRepo.(deferredAutoReplyRepository).SetAutoReplyDeferred(ctx, businessID.String(), review.ID, false); err != nil {
 				return fmt.Errorf("clear ineligible auto-reply deferral: %w", err)
 			}
@@ -197,7 +207,7 @@ func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid
 
 	for i := range pending {
 		review := &pending[i]
-		if err := d.generateOne(ctx, business, review, examples); err != nil {
+		if err := d.generateOne(ctx, business, review, examples, true); err != nil {
 			slog.Warn("review draft: per-review generation failed",
 				"review_id", review.ID,
 				"business_id", businessID,
@@ -222,7 +232,7 @@ func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid
 // review another pass is already drafting returns nil without a second LLM
 // call, so a batch never double-meters a review the sync ticker is mid-drafting.
 func (d *ReviewDrafter) DraftReviewByID(ctx context.Context, business *domain.Business, review *domain.Review, examples []domain.Review) error {
-	return d.generateOne(ctx, business, review, examples)
+	return d.generateOne(ctx, business, review, examples, false)
 }
 
 // generateOne claims a single review row, calls the orchestrator, and
@@ -234,8 +244,9 @@ func (d *ReviewDrafter) DraftReviewByID(ctx context.Context, business *domain.Bu
 // pending row before either writes "generating". ClaimDraftForGenerating only
 // wins for one of them; the loser observes claimed=false and returns without
 // calling the orchestrator, so the LLM never drafts the same review twice.
-func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Business, review *domain.Review, examples []domain.Review) error {
-	if platformCfg := apiplatform.ReviewAutopilotFromSettings(business.Settings); platformCfg.IgnoreFourStar && review.ReplyStatus == domain.ReviewReplyStatusPending && review.Rating == apiplatform.ReviewAutopilotMinRatingFloor {
+func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Business, review *domain.Review, examples []domain.Review, allowAutopilot bool) error {
+	cfg := apiplatform.ReviewAutopilotFromSettings(business.Settings)
+	if allowAutopilot && cfg.IgnoreFourStar && review.ReplyStatus == domain.ReviewReplyStatusPending && review.Rating == apiplatform.ReviewAutopilotMinRatingFloor {
 		repo, ok := d.reviewRepo.(interface {
 			SkipPending(context.Context, string, string) error
 		})
@@ -252,13 +263,12 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 		return nil
 	}
 
-	cfg := apiplatform.ReviewAutopilotFromSettings(business.Settings)
-	if cfg.AutoAnswerFacts {
+	if allowAutopilot && cfg.AutoAnswerFacts {
 		if reply, ok := factualCommentReply(business, review); ok {
 			if err := d.reviewRepo.UpdateDraft(ctx, review.ID, reply, domain.ReviewDraftStatusReady, "", false); err != nil {
 				return fmt.Errorf("persist factual draft: %w", err)
 			}
-			d.publishAutomaticReply(ctx, business, review, reply)
+			d.publishAutomaticReply(ctx, business.ID, review, reply, false, true)
 			return nil
 		}
 	}
@@ -266,6 +276,7 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 	reqBody := orchestratorclient.DraftReplyRequest{
 		BusinessID:          business.ID.String(),
 		BusinessName:        business.Name,
+		BusinessPhone:       business.Phone,
 		BusinessCategory:    business.Category,
 		BusinessDescription: business.Description,
 		VoiceProfile:        apiplatform.VoiceInstructionsFromSettings(business.Settings),
@@ -276,9 +287,20 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 		Examples:            buildExamples(examples, review.ID),
 	}
 
+	if d.planResolver != nil {
+		reqBody.Tier = d.planResolver.Resolve(ctx, business.ID).RateLimitTier
+	}
 	draft, err := d.callOrchestrator(ctx, reqBody)
 	if err != nil {
-		if updErr := d.reviewRepo.UpdateDraft(ctx, review.ID, "", domain.ReviewDraftStatusFailed, err.Error(), false); updErr != nil {
+		var status *orchestratorclient.HTTPStatusError
+		var updErr error
+		if errors.As(err, &status) && status.StatusCode >= http.StatusBadRequest &&
+			status.StatusCode < http.StatusInternalServerError && status.StatusCode != http.StatusTooManyRequests {
+			updErr = d.reviewRepo.FailDraftPermanently(ctx, review.ID, err.Error())
+		} else {
+			updErr = d.reviewRepo.UpdateDraft(ctx, review.ID, "", domain.ReviewDraftStatusFailed, err.Error(), false)
+		}
+		if updErr != nil {
 			slog.Warn("review draft: failed to persist failure status",
 				"review_id", review.ID,
 				"original_error", err,
@@ -294,7 +316,9 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 		return fmt.Errorf("persist draft: %w", err)
 	}
 
-	d.maybeAutoPublish(ctx, business, review, draft, needsReview)
+	if allowAutopilot {
+		d.maybeAutoPublish(ctx, business, review, draft, needsReview)
+	}
 	return nil
 }
 
@@ -311,19 +335,33 @@ func (d *ReviewDrafter) maybeAutoPublish(ctx context.Context, business *domain.B
 		return
 	}
 	cfg := apiplatform.ReviewAutopilotFromSettings(business.Settings)
-	if !autopilotShouldPublish(cfg, review, draft, needsReview) {
+	if !autopilotShouldPublish(cfg, review, draft, needsReview, business.Phone) {
 		return
 	}
 
-	d.publishAutomaticReply(ctx, business, review, draft)
+	d.publishAutomaticReply(ctx, business.ID, review, draft, needsReview, false)
 }
 
-func (d *ReviewDrafter) publishAutomaticReply(ctx context.Context, business *domain.Business, review *domain.Review, draft string) {
+func (d *ReviewDrafter) publishAutomaticReply(ctx context.Context, businessID uuid.UUID, review *domain.Review, draft string, needsReview, factual bool) {
 	if d.autoPublisher == nil {
 		return
 	}
 	tool := replyToolForPlatform(review.Platform)
 	if tool == "" {
+		return
+	}
+	business, err := d.businessRepo.GetByID(ctx, businessID)
+	if err != nil || business == nil {
+		slog.WarnContext(ctx, "review autopilot: cannot refresh business", "business_id", businessID, "error", err)
+		return
+	}
+	cfg := apiplatform.ReviewAutopilotFromSettings(business.Settings)
+	if factual {
+		current, ok := factualCommentReply(business, review)
+		if !cfg.AutoAnswerFacts || !ok || current != draft {
+			return
+		}
+	} else if !autopilotShouldPublish(cfg, review, draft, needsReview, business.Phone) {
 		return
 	}
 	if floor, explicit := business.ToolApprovals()[tool]; explicit && floor != domain.ToolFloorAuto {
@@ -336,9 +374,8 @@ func (d *ReviewDrafter) publishAutomaticReply(ctx context.Context, business *dom
 		count, err := ratelimit.IncrWithHeal(ctx, d.autoPublishRedis, "reviews:auto:yandex:"+business.ID.String(), time.Hour)
 		if err != nil {
 			slog.WarnContext(ctx, "review autopilot: hourly counter unavailable", "business_id", business.ID, "error", err)
-			return
 		}
-		if count > yandexAutoRepliesPerHour {
+		if err != nil || count > yandexAutoRepliesPerHour {
 			if repo, ok := d.reviewRepo.(deferredAutoReplyRepository); ok {
 				if err := repo.SetAutoReplyDeferred(ctx, business.ID.String(), review.ID, true); err != nil {
 					slog.WarnContext(ctx, "review autopilot: could not defer reply", "review_id", review.ID, "error", err)
@@ -375,11 +412,11 @@ func (d *ReviewDrafter) publishAutomaticReply(ctx context.Context, business *dom
 //
 // draft and needsReview are the values just persisted, so the gate reads the
 // exact stored draft rather than re-loading the row.
-func autopilotShouldPublish(cfg apiplatform.ReviewAutopilotConfig, review *domain.Review, draft string, needsReview bool) bool {
+func autopilotShouldPublish(cfg apiplatform.ReviewAutopilotConfig, review *domain.Review, draft string, needsReview bool, businessPhone string) bool {
 	if cfg.IgnoreFourStar && review.Rating == apiplatform.ReviewAutopilotMinRatingFloor {
 		return false
 	}
-	if !cfg.Enabled || review.Rating > 5 {
+	if !cfg.Enabled || review.Rating > 5 || strings.Contains(review.Text, "?") {
 		return false
 	}
 	gate := *review
@@ -389,13 +426,16 @@ func autopilotShouldPublish(cfg apiplatform.ReviewAutopilotConfig, review *domai
 	if !isPositiveDraftReady(&gate) {
 		return false
 	}
-	if !isDraftSafeForAutoPublish(draft) {
+	if !isDraftSafeForAutoPublish(draft, businessPhone) {
 		return false
 	}
 	if review.Rating < cfg.MinRating {
 		return false
 	}
 	if review.Platform == a2a.AgentYandexBusiness {
+		if strings.HasPrefix(review.ExternalID, "yreview-") {
+			return false
+		}
 		value, _ := review.PlatformMeta[apiplatform.YandexReviewPublishedAtKey].(string)
 		published, err := time.Parse(time.RFC3339, value)
 		age := time.Since(published)
@@ -419,23 +459,31 @@ const (
 	markdownLinkOpen   = "]("
 )
 
+// Use Unicode boundaries so Cyrillic domains, shorteners, and .рф are covered too.
+var bareDomain = regexp.MustCompile(`(?i)[\pL0-9-]+\.(?:ru|com|rf|рф|net|org|io|me|cc|ly|co|su|gl|be|pro|app|site|shop|store|online)(?:$|[^\pL0-9-])`)
+
 // isDraftSafeForAutoPublish reports whether a drafted reply is safe to publish
 // WITHOUT a human in the loop. It rejects drafts that carry a link / external
 // call-to-action or that are suspiciously long — an autopilot reply is a short,
 // link-free acknowledgement by construction. A rejected draft is not lost: it
 // stays ready for the owner to approve by hand, so the guard only declines to
 // send automatically.
-func isDraftSafeForAutoPublish(draft string) bool {
+func isDraftSafeForAutoPublish(draft, businessPhone string) bool {
 	if utf8.RuneCountInString(draft) > autoPublishMaxRunes {
 		return false
 	}
 	lower := strings.ToLower(draft)
 	if strings.Contains(lower, urlSchemeSeparator) ||
 		strings.Contains(lower, bareDomainPrefix) ||
-		strings.Contains(draft, markdownLinkOpen) {
+		strings.Contains(draft, markdownLinkOpen) ||
+		strings.Contains(lower, "[скрыто]") || bareDomain.MatchString(draft) {
 		return false
 	}
-	return true
+	var allow []string
+	if phone := strings.TrimSpace(businessPhone); phone != "" && !strings.Contains(phone, "@") {
+		allow = []string{phone}
+	}
+	return security.RedactPIIExcept(draft, allow) == draft
 }
 
 // replyToolForPlatform maps a platform to the canonical reply tool name recorded

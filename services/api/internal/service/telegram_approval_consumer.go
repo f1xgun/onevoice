@@ -58,6 +58,7 @@ type ownerTelegramResolver interface {
 // service logic (never the HTTP handler). See docs/services/telegram-approval.md.
 type TelegramApprovalConsumer struct {
 	hitl    *HITLService
+	plans   chatturn.PlanResolver
 	resumer chatResumer
 	owners  ownerTelegramResolver
 	audit   audit.Logger
@@ -274,6 +275,9 @@ func ownerTelegramUserID(metadata map[string]interface{}) (int64, bool) {
 	}
 }
 
+// SetPlanResolver matches the tier used by in-app approvals.
+func (c *TelegramApprovalConsumer) SetPlanResolver(plans chatturn.PlanResolver) { c.plans = plans }
+
 // driveResume executes the approved tools by driving the shared resume core
 // against a discard SSE sink (there is no client stream off-app). The approved
 // publish/reply STILL dispatches through the orchestrator resume stream and the
@@ -283,46 +287,20 @@ func ownerTelegramUserID(metadata map[string]interface{}) (int64, bool) {
 func (c *TelegramApprovalConsumer) driveResume(parentCtx context.Context, batch *domain.PendingToolCallBatch) {
 	ctx, cancel := context.WithTimeout(parentCtx, approvalResumeTimeout)
 	defer cancel()
-	body := c.resumeBody(ctx, batch)
+	business, project, err := c.hitl.approvalPolicy(ctx, batch)
+	if err != nil {
+		slog.ErrorContext(ctx, "telegram approval consumer: resume policy unavailable", "error", err)
+		return
+	}
+	body, err := chatturn.ResumePayload(ctx, business, project, c.activeIntegrations(ctx, batch.BusinessID), c.plans)
+	if err != nil {
+		slog.ErrorContext(ctx, "telegram approval consumer: encode resume payload", "error", err)
+		return
+	}
 	if _, err := c.resumer.ResumeApproved(ctx, newDiscardSSEWriter(), batch.ConversationID, batch.ID, body); err != nil {
 		slog.WarnContext(ctx, "telegram approval consumer: resume stream ended with error (verdict recorded; in-app self-heal will retry)",
 			"error", err, "batch_id", batch.ID, "conversation_id", batch.ConversationID)
 	}
-}
-
-// resumeBody assembles the resume request body so the post-approval LLM
-// continuation keeps the business's platform tools available, mirroring the HTTP
-// resume handler's body. Any lookup failure degrades the field to empty rather
-// than failing the resume.
-func (c *TelegramApprovalConsumer) resumeBody(ctx context.Context, batch *domain.PendingToolCallBatch) []byte {
-	var bizApprovals map[string]domain.ToolFloor
-	if bizUUID, err := uuid.Parse(batch.BusinessID); err == nil {
-		if business, err := c.hitl.BusinessRepo().GetByID(ctx, bizUUID); err == nil && business != nil {
-			bizApprovals = business.ToolApprovals()
-		}
-	}
-
-	var projectOverrides map[string]domain.ToolFloor
-	var whitelistMode string
-	var allowedTools []string
-	if batch.ProjectID != "" {
-		if projUUID, err := uuid.Parse(batch.ProjectID); err == nil {
-			if proj, err := c.hitl.ProjectRepo().GetByID(ctx, projUUID); err == nil && proj != nil {
-				projectOverrides = proj.ApprovalOverrides
-				whitelistMode = string(proj.WhitelistMode)
-				allowedTools = proj.AllowedTools
-			}
-		}
-	}
-
-	raw, _ := json.Marshal(map[string]interface{}{
-		"business_approvals":         bizApprovals,
-		"project_approval_overrides": projectOverrides,
-		"active_integrations":        c.activeIntegrations(ctx, batch.BusinessID),
-		"whitelist_mode":             whitelistMode,
-		"allowed_tools":              allowedTools,
-	})
-	return raw
 }
 
 // activeIntegrations returns the distinct active platforms for the business,

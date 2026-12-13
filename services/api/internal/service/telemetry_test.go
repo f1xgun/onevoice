@@ -198,7 +198,7 @@ func TestTelemetryService_Ingest_DropsUnknownAndReservedTypesFromMixedBatch(t *t
 	require.NoError(t, svc.Ingest(context.Background(), uid, []TelemetryEvent{
 		{EventType: "unknown_from_extension", Action: "private"},
 		{EventType: "approval_server", Action: "decision_recorded"},
-		{EventType: "owner_brief", Action: "generated"},
+		{EventType: "unknown_report", Action: "generated"},
 		{EventType: "page_view", Action: "/businesses/dynamic-path"},
 		{EventType: "button_click", Action: "future_dynamic_action"},
 	}))
@@ -220,7 +220,7 @@ func TestTelemetryService_Ingest_AllInvalidDoesNotInsert(t *testing.T) {
 		{EventType: "", Action: "missing_type"},
 		{EventType: "unknown", Action: "anything"},
 		{EventType: "approval_server", Action: "send_result"},
-		{EventType: "owner_brief", Action: "generated"},
+		{EventType: "unknown_report", Action: "generated"},
 		{EventType: "approval", Action: "send_result"},
 	}))
 	assert.Zero(t, repo.calls)

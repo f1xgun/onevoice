@@ -55,7 +55,7 @@ type BrowserPool interface {
 
 // SharedSession abstracts resolution of the shared representative session.
 // Satisfied by agentbase.SharedSessionResolver. Nil disables the delegated
-// path — getBrowser then returns a clear "not configured" error for any
+// path — getBrowserForExternalID then returns a clear "not configured" error for any
 // integration that resolves with an empty per-business credential.
 type SharedSession interface {
 	GetSharedSession(ctx context.Context, platform, reason string) (string, error)
@@ -181,32 +181,17 @@ func classifyYandexError(err error) error {
 // retry.
 var ErrDelegatedNotConfigured = errors.New("delegated access not configured")
 
-// getBrowser resolves the credential for req.BusinessID and returns a browser
-// bound to it. It branches on the resolved credential:
-//
-//   - AccessToken != "" → per-business credential (cookie-paste / OAuth legacy
-//     path) → ForBusiness, entirely UNCHANGED.
-//   - AccessToken == "" → delegated-representative access: the integration row
-//     carries only a permalink (ExternalID) and no credential, so the SHARED
-//     representative session is resolved and bound via ForSharedBusiness. The
-//     permalink comes exclusively from the resolved integration row
-//     (info.ExternalID), never from LLM/task args — the multi-tenant isolation
-//     invariant.
-//
-// When the delegated branch is taken but no shared session is provisioned it
-// fails closed with ErrDelegatedNotConfigured.
-func (h *Handler) getBrowser(ctx context.Context, req a2a.ToolRequest) (YandexBrowser, error) {
-	return h.getBrowserForExternalID(ctx, req, "")
+func requestedExternalID(args map[string]interface{}) string {
+	if id, _ := args["external_id"].(string); id != "" {
+		return id
+	}
+	permalink, _ := args["permalink"].(string)
+	return permalink
 }
 
-// getBrowserForExternalID resolves the credential using resolveExternalID as the
-// token-resolution key. An empty resolveExternalID means "first active
-// integration for the platform" (the default every non-verify tool uses). A
-// non-empty value is used ONLY to pick a specific delegated row when a business
-// has more than one delegated org — it cannot broaden isolation because the
-// token client resolves an EXACT external_id match against a real integration
-// row owned by req.BusinessID, and the bound permalink is always the resolved
-// row's authoritative info.ExternalID, never the raw hint.
+// getBrowserForExternalID uses the hint only to select an integration owned
+// by this business. An empty hint selects the first active row. Both personal
+// and shared sessions navigate using the permalink returned by FetchToken.
 func (h *Handler) getBrowserForExternalID(ctx context.Context, req a2a.ToolRequest, resolveExternalID string) (YandexBrowser, error) {
 	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentYandexBusiness, resolveExternalID, req.Tool)
 	if err != nil {
@@ -237,8 +222,7 @@ func (h *Handler) sharedBrowser(ctx context.Context, req a2a.ToolRequest, permal
 }
 
 func (h *Handler) getInfo(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	externalID, _ := req.Args["external_id"].(string)
-	browser, err := h.getBrowserForExternalID(ctx, req, externalID)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +274,7 @@ func (h *Handler) listCompanies(ctx context.Context, req a2a.ToolRequest) (*a2a.
 		}
 		return a2a.OK(req, map[string]any{"companies": companies}), nil
 	}
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, "")
 	if err != nil {
 		return nil, err
 	}
@@ -302,16 +286,10 @@ func (h *Handler) listCompanies(ctx context.Context, req a2a.ToolRequest) (*a2a.
 	return a2a.OK(req, map[string]any{"companies": companies}), nil
 }
 
-// verifyAccess confirms the shared representative session can reach the org
-// bound to this business's integration row. The permalink is resolved from the
-// integration row inside getBrowser (never from task args), so the isolation
-// assertion on navigation is sound. It always uses the delegated shared path —
-// the API dispatches it only for delegated integrations — and getBrowser fails
-// closed with the delegated-not-configured error when the shared plane is
-// unprovisioned.
+// verifyAccess confirms the shared representative session can reach the
+// organization selected by the business's delegated integration.
 func (h *Handler) verifyAccess(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	permalink, _ := req.Args["permalink"].(string)
-	browser, err := h.getBrowserForExternalID(ctx, req, permalink)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +305,7 @@ func (h *Handler) updateHours(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 	if raw, exists := req.Args["special_dates"]; exists {
 		return h.updateSpecialDates(ctx, req, raw)
 	}
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +318,7 @@ func (h *Handler) updateHours(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 }
 
 func (h *Handler) updateInfo(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +336,7 @@ func (h *Handler) updateInfo(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 }
 
 func (h *Handler) createPost(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +349,7 @@ func (h *Handler) createPost(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 }
 
 func (h *Handler) uploadPhoto(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +366,7 @@ func (h *Handler) uploadPhoto(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 }
 
 func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +388,7 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 }
 
 func (h *Handler) replyReview(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-	browser, err := h.getBrowser(ctx, req)
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}

@@ -38,7 +38,7 @@ tags:
 - name: auth
   description: Authentication, password reset, email verification, locale.
 - name: business
-  description: Business CRUD + schedule + voice-tone + logo + tool-approvals + description-template.
+  description: Business CRUD + schedule + voice-tone + logo + tool-approvals.
 - name: integrations
   description: Per-business integration list + connect helpers (Telegram, VK).
 - name: oauth
@@ -162,14 +162,10 @@ paths:
     $ref: paths/business.yaml#/~1businesses~1{id}~1logo
   /businesses/{id}/tool-approvals:
     $ref: paths/business.yaml#/~1businesses~1{id}~1tool-approvals
-  /businesses/{id}/description-template:
-    $ref: paths/business.yaml#/~1businesses~1{id}~1description-template
   /businesses/{id}/voice-profile:
     $ref: paths/business.yaml#/~1businesses~1{id}~1voice-profile
   /businesses/{id}/review-autopilot:
     $ref: paths/business.yaml#/~1businesses~1{id}~1review-autopilot
-  /businesses/{id}/owner-brief:
-    $ref: paths/business.yaml#/~1businesses~1{id}~1owner-brief
   /businesses/{id}/drift-alerts:
     $ref: paths/business.yaml#/~1businesses~1{id}~1drift-alerts
   /businesses/{id}/integrations/vk/auth-url:
@@ -302,8 +298,6 @@ paths:
     $ref: paths/reviews.yaml#/~1businesses~1{id}~1reviews~1sla
   /businesses/{id}/delegation-metrics:
     $ref: paths/reviews.yaml#/~1businesses~1{id}~1delegation-metrics
-  /businesses/{id}/presence-health:
-    $ref: paths/presence_health.yaml#/~1businesses~1{id}~1presence-health
   /businesses/{id}/recap/latest:
     $ref: paths/weekly_value_recap.yaml#/~1businesses~1{id}~1recap~1latest
   /businesses/{id}/reviews/{reviewID}:
@@ -324,8 +318,6 @@ paths:
     $ref: paths/tasks.yaml#/~1businesses~1{id}~1tasks~1{taskId}~1rerun
   /businesses/{id}/search:
     $ref: paths/search.yaml#/~1businesses~1{id}~1search
-  /businesses/{id}/channel-requests:
-    $ref: paths/business.yaml#/~1businesses~1{id}~1channel-requests
   /internal/draft-reply:
     $ref: paths/internal.yaml#/~1internal~1draft-reply
   /internal/tools:
@@ -1031,31 +1023,6 @@ components:
           type: array
           items:
             type: string
-    UpdateDescriptionTemplateRequest:
-      type: object
-      properties:
-        descriptionTemplate:
-          type: string
-          maxLength: 1024
-          description: |
-            Free-text template with single-brace placeholders drawn from the
-            allowed set (name, category, address, phone, website, hours,
-            description). A non-empty value fully replaces the platform
-            description; an empty string clears the override.
-    DescriptionTemplateResponse:
-      type: object
-      required:
-      - descriptionTemplate
-      - placeholders
-      properties:
-        descriptionTemplate:
-          type: string
-          description: Stored template override; empty string when unset.
-        placeholders:
-          type: array
-          description: Allowed placeholder names the template may reference.
-          items:
-            type: string
     UpdateVoiceProfileRequest:
       type: object
       properties:
@@ -1130,51 +1097,6 @@ components:
           description: |
             The minimum star rating that may be auto-published (default 5 when
             unset; always at least 4).
-    OwnerBriefResponse:
-      type: object
-      required:
-      - enabled
-      - weekday
-      - hour
-      properties:
-        enabled:
-          type: boolean
-          description: |
-            Whether the proactive weekly owner-brief DM is enabled. Default-on:
-            true when the business never set a preference.
-        weekday:
-          type: integer
-          minimum: 0
-          maximum: 6
-          description: Weekday the brief fires on (0=Sunday .. 6=Saturday).
-        hour:
-          type: integer
-          minimum: 0
-          maximum: 23
-          description: Hour-of-day (0-23) the brief fires at.
-        lastSent:
-          type: string
-          description: |
-            ISO year-week ("<year>-W<week>") of the last successful send; absent
-            when a brief has never been sent.
-    UpdateOwnerBriefRequest:
-      type: object
-      properties:
-        enabled:
-          type: boolean
-          description: |
-            Enable or disable the weekly owner-brief DM. Setting false is the
-            one-tap opt-out. Absent leaves the enabled flag unchanged.
-        weekday:
-          type: integer
-          minimum: 0
-          maximum: 6
-          description: Weekday the brief fires on (0=Sunday .. 6=Saturday).
-        hour:
-          type: integer
-          minimum: 0
-          maximum: 23
-          description: Hour-of-day (0-23) the brief fires at.
     DriftAlertSettings:
       type: object
       required: [enabled, locale]
@@ -1540,7 +1462,7 @@ components:
       type: object
       description: >-
         Per-integration connection-liveness verdict computed synchronously by the
-        verify endpoint. Distinct from the composite presence-health score.
+        verify endpoint.
       required:
       - platform
       - externalId
@@ -2922,6 +2844,7 @@ components:
           type: string
           enum:
           - pending
+          - publishing
           - skipped
           - replied
           - error
@@ -3079,119 +3002,6 @@ components:
           type: number
         measuredResponses:
           type: integer
-    PresenceSubScores:
-      type: object
-      description: >-
-        The four normalized 0-100 presence-health dimensions. rating, sla, and
-        coverage are null in the empty state (no reviews); sync is null when the
-        business has no connected-channel sync signal (the sync dimension is
-        dropped and the other weights renormalize).
-      required:
-      - ratingScore
-      - slaScore
-      - coverageScore
-      - syncScore
-      properties:
-        ratingScore:
-          type: integer
-          nullable: true
-          description: Average star rating normalized to 0-100. Null when no rated reviews.
-        slaScore:
-          type: integer
-          nullable: true
-          description: Percent answered within target normalized to 0-100. Null when no measurable responses.
-        coverageScore:
-          type: integer
-          nullable: true
-          description: Answered share (replied / total) as 0-100. Null when no reviews.
-        syncScore:
-          type: integer
-          nullable: true
-          description: Connected-channel sync health as 0-100. Null when no sync signal exists.
-    PresenceWeights:
-      type: object
-      description: >-
-        The weight set the composite was computed under. When the sync dimension
-        is dropped the other three renormalize over 0.90, so these fractions
-        reflect the mix actually used rather than the nominal weights.
-      required:
-      - rating
-      - sla
-      - coverage
-      - sync
-      properties:
-        rating:
-          type: number
-          description: Weight applied to ratingScore.
-        sla:
-          type: number
-          description: Weight applied to slaScore.
-        coverage:
-          type: number
-          description: Weight applied to coverageScore.
-        sync:
-          type: number
-          description: Weight applied to syncScore (0 when the sync dimension was dropped).
-    PresenceRecommendation:
-      type: object
-      description: >-
-        The single next-action nudge — the weakest present sub-score area, a
-        localized message key the client resolves, and the composite points
-        recovering that area to 100 would add.
-      required:
-      - area
-      - message
-      - potentialGain
-      properties:
-        area:
-          type: string
-          enum: [rating, sla, coverage, sync]
-          description: The composite dimension this recommendation targets.
-        message:
-          type: string
-          description: i18n message key the client resolves to a localized fix suggestion.
-        potentialGain:
-          type: integer
-          description: >-
-            Composite points recovering this area to 100 would add
-            (round(weight_of_area * (100 - subScore))).
-    PresenceHealthResponse:
-      type: object
-      description: >-
-        Read-only composite presence-health score. Aggregate-only: no author,
-        review text, or reply text is carried — numbers only. composite and
-        trendDelta are null when there is not yet enough data.
-      required:
-      - composite
-      - trendDelta
-      - subScores
-      - weights
-      - topRecommendation
-      - computedAt
-      properties:
-        composite:
-          type: integer
-          nullable: true
-          description: The weighted 0-100 composite. Null in the empty state (no reviews).
-        trendDelta:
-          type: integer
-          nullable: true
-          description: >-
-            composite minus the most-recent prior-week snapshot's composite.
-            Null when no prior-week snapshot exists.
-        subScores:
-          $ref: '#/components/schemas/PresenceSubScores'
-        weights:
-          $ref: '#/components/schemas/PresenceWeights'
-        topRecommendation:
-          nullable: true
-          allOf:
-          - $ref: '#/components/schemas/PresenceRecommendation'
-          description: The single next-action nudge. Null in the empty state.
-        computedAt:
-          type: string
-          format: date-time
-          description: When the score was computed.
     ReplyToReviewRequest:
       type: object
       required:
@@ -3462,6 +3272,10 @@ components:
           type: string
         businessDescription:
           type: string
+        businessPhone:
+          type: string
+        tier:
+          type: string
         platform:
           type: string
         reviewText:
@@ -3700,55 +3514,6 @@ components:
             type: string
         floor:
           $ref: '#/components/schemas/ToolFloor'
-    ChannelRequestChannel:
-      type: string
-      description: |
-        A not-yet-supported channel a business is expressing demand for.
-        Backs a fake-door affordance so pull is measured before the channel
-        is built.
-      enum:
-      - avito
-      - wildberries
-      - ozon
-      - 2gis
-      - other
-    CreateChannelRequestRequest:
-      type: object
-      required:
-      - channel
-      properties:
-        channel:
-          type: string
-          description: |
-            A not-yet-supported channel a business is expressing demand for.
-          enum:
-          - avito
-          - wildberries
-          - ozon
-          - 2gis
-          - other
-        note:
-          type: string
-          maxLength: 280
-    ChannelDemandCount:
-      type: object
-      required:
-      - channel
-      - count
-      properties:
-        channel:
-          $ref: '#/components/schemas/ChannelRequestChannel'
-        count:
-          type: integer
-    ChannelDemandSummary:
-      type: object
-      required:
-      - channels
-      properties:
-        channels:
-          type: array
-          items:
-            $ref: '#/components/schemas/ChannelDemandCount'
     LandingEventRequest:
       type: object
       required: [cta, path]
@@ -3819,8 +3584,7 @@ components:
       description: |
         Public fake-door vote for a not-yet-supported channel, cast from the
         marketing landing by an unauthenticated visitor. Measures anonymous
-        top-of-funnel demand; distinct from the business-scoped
-        CreateChannelRequestRequest.
+        top-of-funnel demand.
       required:
       - channel
       properties:

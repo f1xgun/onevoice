@@ -7,12 +7,14 @@ package platform
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/pkg/tools"
 	"github.com/f1xgun/onevoice/services/api/internal/taskhub"
 )
 
@@ -319,7 +321,7 @@ func (s *Syncer) dispatchSchedule(ctx context.Context, b *domain.Business, integ
 func (s *Syncer) runWithTask(ctx context.Context, b *domain.Business, integ domain.Integration, dispatch capabilityDispatch) {
 	started := time.Now()
 	input := dispatch.input(nil)
-	expected, target, verificationStatus := verificationIntent(integ.Platform, dispatch.taskType, input)
+	expected, target, verificationStatus := VerificationIntent(integ.Platform, dispatch.taskType, input)
 	task := &domain.AgentTask{BusinessID: b.ID.String(), Type: dispatch.taskType, DisplayName: dispatch.displayName, DisplayNameKey: dispatch.displayNameKey, Status: "running", Platform: integ.Platform, Input: input, StartedAt: &started, VerificationExpected: expected, VerificationTarget: target}
 	if verificationStatus != domain.VerificationPending {
 		task.VerificationStatus = verificationStatus
@@ -366,26 +368,63 @@ func (s *Syncer) runWithTask(ctx context.Context, b *domain.Business, integ doma
 	}
 }
 
-func verificationIntent(platformID, taskType string, input map[string]string) (expected map[string]string, target, status string) {
+// VerificationIntent captures the fields to read back after a sync or a tool retry.
+// Keep nonempty VK phones even though the remote API cannot read them back.
+func VerificationIntent(platformID, taskType string, input interface{}) (expected map[string]string, target, status string) {
+	var str func(string) (string, bool)
+	switch args := input.(type) {
+	case map[string]string:
+		// Full syncs historically send zero values for missing required fields.
+		// Website is optional, and a blank phone is filtered below.
+		str = func(key string) (string, bool) {
+			value, ok := args[key]
+			return value, ok || (strings.HasPrefix(taskType, "sync_") && key != "website")
+		}
+	case map[string]interface{}:
+		str = func(key string) (string, bool) { value, ok := args[key].(string); return value, ok }
+	case nil:
+		return nil, "", domain.VerificationUnsupported
+	default:
+		return nil, "", domain.VerificationUnverifiable
+	}
 	switch platformID + "__" + taskType {
 	case "telegram__sync_title":
-		return map[string]string{FieldTitle: input["name"]}, input["channel_id"], domain.VerificationPending
+		target, ok1 := str("channel_id")
+		value, ok2 := str("name")
+		if ok1 && ok2 {
+			return map[string]string{FieldTitle: value}, target, domain.VerificationPending
+		}
 	case "telegram__sync_description":
-		return map[string]string{FieldDescription: input["description"]}, input["channel_id"], domain.VerificationPending
-	case "vk__sync_info":
-		expected := map[string]string{FieldTitle: input["title"], FieldDescription: input["description"]}
-		if website, ok := input["website"]; ok {
-			expected[FieldWebsite] = website
+		target, ok1 := str("channel_id")
+		value, ok2 := str("description")
+		if ok1 && ok2 {
+			return map[string]string{FieldDescription: value}, target, domain.VerificationPending
 		}
-		if input["phone"] != "" {
-			expected[FieldPhone] = input["phone"]
+	case tools.VKUpdateGroupInfo, "vk__sync_info":
+		target, ok := str("group_id")
+		if !ok {
+			break
 		}
-		return expected, input["group_id"], domain.VerificationPending
-	case "yandex_business__sync_hours":
-		return map[string]string{FieldSchedule: input["hours"]}, input["permalink"], domain.VerificationPending
-	default:
-		return nil, "", domain.VerificationUnsupported
+		expected := map[string]string{}
+		for key, field := range map[string]string{"title": FieldTitle, "description": FieldDescription, "website": FieldWebsite} {
+			if value, found := str(key); found {
+				expected[field] = value
+			}
+		}
+		if phone, found := str("phone"); found && phone != "" {
+			expected[FieldPhone] = phone
+		}
+		if len(expected) > 0 {
+			return expected, target, domain.VerificationPending
+		}
+	case tools.YandexBusinessUpdateHours, "yandex_business__sync_hours":
+		target, ok1 := str("permalink")
+		hours, ok2 := str("hours")
+		if ok1 && ok2 {
+			return map[string]string{FieldSchedule: hours}, target, domain.VerificationPending
+		}
 	}
+	return nil, "", domain.VerificationUnsupported
 }
 
 // vkInfoInput builds the AgentTask input map for VK groups.edit. Kept here

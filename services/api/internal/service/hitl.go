@@ -9,7 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
+
 	"net/http"
 	"sync"
 	"time"
@@ -146,12 +146,6 @@ func NewHITLService(
 // PendingRepo exposes the pending-tool-call repo for the resume-path handler's pre-flight status check.
 func (s *HITLService) PendingRepo() domain.PendingToolCallRepository { return s.pendingRepo }
 
-// BusinessRepo exposes the business repo so the resume handler can re-fetch fresh tool_approvals.
-func (s *HITLService) BusinessRepo() domain.BusinessRepository { return s.businessRepo }
-
-// ProjectRepo exposes the project repo for the same fresh-fetch reason.
-func (s *HITLService) ProjectRepo() domain.ProjectRepository { return s.projectRepo }
-
 // ToolsCache exposes the shared tools-registry cache used by tools/approvals handlers.
 func (s *HITLService) ToolsCache() *ToolsRegistryCache { return s.toolsCache }
 
@@ -211,13 +205,18 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 		return nil, ErrHITLBatchExpired
 	}
 
-	if missing := missingCallIDs(batch.Calls, in.Decisions); len(missing) > 0 {
-		return nil, &ErrHITLDecisionsShape{Missing: missing}
-	}
-
 	decisionByID := make(map[string]DecisionInput, len(in.Decisions))
 	for _, d := range in.Decisions {
 		decisionByID[d.ID] = d
+	}
+	missing := make([]string, 0)
+	for _, call := range batch.Calls {
+		if _, ok := decisionByID[call.CallID]; !ok {
+			missing = append(missing, call.CallID)
+		}
+	}
+	if len(missing) > 0 || len(decisionByID) != len(in.Decisions) || len(decisionByID) != len(batch.Calls) {
+		return nil, &ErrHITLDecisionsShape{Missing: missing}
 	}
 
 	for _, c := range batch.Calls {
@@ -234,7 +233,7 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 		switch d.Action {
 		case actionApprove:
 		case actionEdit:
-			editable := s.toolsCache.EditableFields(c.ToolName)
+			editable := s.toolsCache.EditableFieldsForContext(ctx, c.ToolName)
 			if err := tools.ValidateEditArgs(c.ToolName, d.EditedArgs, editable); err != nil {
 				return nil, err
 			}
@@ -258,36 +257,20 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 		}
 	}
 
-	if _, err := s.pendingRepo.AtomicTransitionToResolving(ctx, in.BatchID); err != nil {
-		if errors.Is(err, domain.ErrBatchNotPending) {
-			return nil, ErrHITLBatchAlreadyResolving
-		}
-		if errors.Is(err, domain.ErrBatchNotFound) {
-			return nil, ErrHITLBatchNotFound
-		}
-		return nil, fmt.Errorf("atomic transition to resolving: %w", err)
+	business, project, err := s.approvalPolicy(ctx, batch)
+	if err != nil {
+		return nil, err
 	}
-
-	business, err := s.businessRepo.GetByID(ctx, parseUUIDSafe(batch.BusinessID))
-	businessApprovals := map[string]domain.ToolFloor{}
-	if err == nil && business != nil {
-		businessApprovals = business.ToolApprovals()
-	}
-
+	businessApprovals := business.ToolApprovals()
 	var projectOverrides map[string]domain.ToolFloor
-	if batch.ProjectID != "" {
-		if projUUID, perr := parseUUIDStrict(batch.ProjectID); perr == nil {
-			if proj, perr := s.projectRepo.GetByID(ctx, projUUID); perr == nil && proj != nil {
-				projectOverrides = proj.ApprovalOverrides
-			}
-		}
+	if project != nil {
+		projectOverrides = project.ApprovalOverrides
 	}
 
 	finalized := make([]domain.PendingCall, len(batch.Calls))
 	result := &ResolveResult{
-		BatchID:    in.BatchID,
-		ResolvedAt: time.Now().UTC(),
-		Decisions:  make([]ResolvedCall, 0, len(batch.Calls)),
+		BatchID:   in.BatchID,
+		Decisions: make([]ResolvedCall, 0, len(batch.Calls)),
 	}
 
 	for i, c := range batch.Calls {
@@ -317,10 +300,17 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 		})
 	}
 
-	if err := s.pendingRepo.RecordDecisions(ctx, in.BatchID, finalized); err != nil {
-		s.compensateResolving(in.BatchID)
-		return nil, fmt.Errorf("record decisions: %w", err)
+	resolved, err := s.pendingRepo.AtomicResolve(ctx, in.BatchID, finalized)
+	if err != nil {
+		if errors.Is(err, domain.ErrBatchNotPending) {
+			return nil, ErrHITLBatchAlreadyResolving
+		}
+		if errors.Is(err, domain.ErrBatchNotFound) {
+			return nil, ErrHITLBatchNotFound
+		}
+		return nil, fmt.Errorf("resolve batch: %w", err)
 	}
+	result.ResolvedAt = resolved.ResolvedAt
 
 	telemetryEvents := make([]approvaltelemetry.Event, 0, len(finalized))
 	for _, fc := range finalized {
@@ -341,42 +331,46 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 	return result, nil
 }
 
-// resolveCompensationTimeout bounds the compensating reset issued when
-// RecordDecisions fails after a successful transition. It runs on a fresh
-// context so a deadline-exceeded request can still roll the batch back.
-const resolveCompensationTimeout = 5 * time.Second
-
-// compensateResolving rolls a batch back resolving→pending after a
-// RecordDecisions failure so a retried resolve can win the transition again.
-// It runs detached from the request context — the failure may itself be a
-// request-context deadline — and is best-effort: a residual orphan is healed
-// at startup by ReconcileOrphanResolving.
-func (s *HITLService) compensateResolving(batchID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), resolveCompensationTimeout)
-	defer cancel()
-	if err := s.pendingRepo.ResetResolvingToPending(ctx, batchID); err != nil {
-		slog.ErrorContext(ctx, "hitl: compensating reset of resolving batch failed",
-			"batch_id", batchID, "error", err)
+// approvalPolicy loads fresh policy before a resolve or off-app resume.
+func (s *HITLService) approvalPolicy(ctx context.Context, batch *domain.PendingToolCallBatch) (*domain.Business, *domain.Project, error) {
+	id, err := parseUUIDStrict(batch.BusinessID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse approval business: %w", err)
 	}
+	business, err := s.businessRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load approval business: %w", err)
+	}
+	if business == nil || business.ID != id {
+		return nil, nil, domain.ErrBusinessNotFound
+	}
+	project, err := s.ApprovalProject(ctx, batch)
+	if err != nil {
+		return nil, nil, err
+	}
+	return business, project, nil
 }
 
-// missingCallIDs returns the call_ids in the batch not covered by decisions.
-// See docs/services/hitl.md for the strict-shape / pigeonhole rationale.
-func missingCallIDs(calls []domain.PendingCall, decisions []DecisionInput) []string {
-	have := make(map[string]struct{}, len(decisions))
-	for _, d := range decisions {
-		have[d.ID] = struct{}{}
+// ApprovalProject permits a deleted project only on an explicit not-found.
+func (s *HITLService) ApprovalProject(ctx context.Context, batch *domain.PendingToolCallBatch) (*domain.Project, error) {
+	if batch.ProjectID == "" {
+		return nil, nil
 	}
-	missing := make([]string, 0)
-	for _, c := range calls {
-		if _, ok := have[c.CallID]; !ok {
-			missing = append(missing, c.CallID)
-		}
+	id, err := parseUUIDStrict(batch.ProjectID)
+	if err != nil {
+		return nil, fmt.Errorf("parse approval project: %w", err)
 	}
-	if len(missing) == 0 && len(decisions) != len(calls) {
-		return nil
+	project, err := s.projectRepo.GetByID(ctx, id)
+	if errors.Is(err, domain.ErrProjectNotFound) {
+		return nil, nil
 	}
-	return missing
+	if err != nil {
+		return nil, fmt.Errorf("load approval project: %w", err)
+	}
+	if project == nil || project.BusinessID.String() != batch.BusinessID {
+		return nil, ErrHITLForbidden
+	}
+	return project, nil
 }
 
 // ToolsRegistryCache is a concurrent-safe in-memory cache over the
@@ -477,6 +471,12 @@ func (c *ToolsRegistryCache) Floor(toolName string) domain.ToolFloor {
 		}
 	}
 	return domain.ToolFloorForbidden
+}
+
+// EditableFieldsForContext refreshes cold or expired snapshots before validating an edit.
+func (c *ToolsRegistryCache) EditableFieldsForContext(ctx context.Context, toolName string) []string {
+	c.List(ctx)
+	return c.EditableFields(toolName)
 }
 
 // EditableFields returns the per-tool edit allowlist or nil for unknown tools.

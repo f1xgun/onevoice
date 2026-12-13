@@ -24,15 +24,17 @@ import (
 
 // fakeTokenFetcher records the last call and returns a preset token.
 type fakeTokenFetcher struct {
-	token        string
-	err          error
-	lastBizID    string
-	lastPlatform string
+	token          string
+	err            error
+	lastBizID      string
+	lastPlatform   string
+	lastExternalID string
 }
 
-func (f *fakeTokenFetcher) GetToken(_ context.Context, businessID, platform, _, _ string) (agent.TokenInfo, error) {
+func (f *fakeTokenFetcher) GetToken(_ context.Context, businessID, platform, externalID, _ string) (agent.TokenInfo, error) {
 	f.lastBizID = businessID
 	f.lastPlatform = platform
+	f.lastExternalID = externalID
 	if f.err != nil {
 		return agent.TokenInfo{}, f.err
 	}
@@ -496,10 +498,12 @@ func (s *specialDateBrowser) UpdateSpecialDates(_ context.Context, change domain
 
 func TestHandler_UpdateHoursSpecialDates(t *testing.T) {
 	browser := &specialDateBrowser{}
-	h := agent.NewHandler(&fakeTokenFetcher{token: "cookies"}, &stubPool{browser: browser}, nil)
-	req := a2a.ToolRequest{TaskID: "dates", BusinessID: "biz", Tool: tools.YandexBusinessUpdateHours, Args: map[string]interface{}{"special_dates": `{"previous":[{"date":"2026-11-04","closed":true}],"current":[]}`}}
+	fetcher := &fakeTokenFetcher{token: "cookies"}
+	h := agent.NewHandler(fetcher, &stubPool{browser: browser}, nil)
+	req := a2a.ToolRequest{TaskID: "dates", BusinessID: "biz", Tool: tools.YandexBusinessUpdateHours, Args: map[string]interface{}{"permalink": "second", "special_dates": `{"previous":[{"date":"2026-11-04","closed":true}],"current":[]}`}}
 	_, err := h.Handle(context.Background(), req)
 	require.NoError(t, err)
+	require.Equal(t, "second", fetcher.lastExternalID)
 	require.NotNil(t, browser.change)
 	require.Len(t, browser.change.Previous, 1)
 	require.Empty(t, browser.change.Current)
@@ -512,4 +516,26 @@ func TestHandler_UpdateHoursSpecialDates(t *testing.T) {
 	req.Args["hours"] = `{"monday":"09:00-18:00"}`
 	_, err = h.Handle(context.Background(), req)
 	require.Error(t, err)
+}
+
+func TestBranchToolsResolveRequestedIntegration(t *testing.T) {
+	for _, tool := range []string{
+		tools.YandexBusinessGetInfo, tools.YandexBusinessVerifyAccess,
+		tools.YandexBusinessUpdateHours, tools.YandexBusinessUpdateInfo,
+		tools.YandexBusinessGetReviews, tools.YandexBusinessReplyReview,
+		tools.YandexBusinessCreatePost, tools.YandexBusinessUploadPhoto,
+	} {
+		t.Run(tool, func(t *testing.T) {
+			fetcher := &fakeTokenFetcher{token: "cookies"}
+			pool := &stubPool{browser: &stubBrowser{}}
+			h := agent.NewHandler(fetcher, pool, nil)
+			_, err := h.Handle(context.Background(), a2a.ToolRequest{
+				TaskID: "branch", BusinessID: "biz", Tool: tool,
+				Args: map[string]interface{}{"external_id": "second", "permalink": "first"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, "second", fetcher.lastExternalID)
+			require.Equal(t, "12345", pool.lastPermalink, "navigation must use the resolved row")
+		})
+	}
 }

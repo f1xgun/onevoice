@@ -50,6 +50,26 @@ func newMockLocator() *mockLocator {
 	}
 }
 
+func (m *mockLocator) AllTextContents() ([]string, error) {
+	if m.waitErr != nil {
+		return nil, nil
+	}
+	return []string{m.textContent}, m.textErr
+}
+
+func (m *mockLocator) IsVisible(...playwright.LocatorIsVisibleOptions) (bool, error) {
+	return m.waitErr == nil, nil
+}
+
+func (m *mockLocator) Count() (int, error) { return len(m.allItems), nil }
+
+func (m *mockLocator) Nth(i int) playwright.Locator {
+	if i >= len(m.allItems) {
+		return &mockLocator{waitErr: fmt.Errorf("missing element %d", i)}
+	}
+	return m.allItems[i]
+}
+
 func (m *mockLocator) TextContent(_ ...playwright.LocatorTextContentOptions) (string, error) {
 	return m.textContent, m.textErr
 }

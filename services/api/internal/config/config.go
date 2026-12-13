@@ -278,34 +278,6 @@ type Config struct {
 	LLMTier     string
 	TitlerModel string
 
-	// OwnerBriefEnabled gates the weekly owner-brief worker that composes and
-	// dispatches a proactive weekly summary DM to each eligible business owner.
-	// Defaults ON: the brief is the whole point of the feature (weekly AI-actioned
-	// presence value without the owner opening the dashboard), and per-business
-	// opt-out lives in businesses.settings.ownerBrief.enabled, so a fleet-wide
-	// off-switch is only for an operational emergency.
-	OwnerBriefEnabled bool
-	// OwnerBriefPollInterval is how often the worker re-checks the fleet for due
-	// briefs. The per-week idempotency stamp makes each poll cheap; the interval
-	// only bounds how tightly the weekday/hour window is hit. Default 1h.
-	OwnerBriefPollInterval time.Duration
-	// OwnerBriefModel is the LLM model the brief composer meters through the
-	// shared titler Router. Defaults to TITLER_MODEL (which itself falls back to
-	// LLM_MODEL), so the cheap background model is reused unless overridden.
-	OwnerBriefModel string
-
-	// PresenceHealthSnapshotEnabled gates the weekly presence-health snapshot
-	// worker that stamps each active business's composite score per ISO-week.
-	// Defaults ON: the snapshot is what the read-only presence-health trend reads
-	// a prior week from, and the per-week UNIQUE + upsert makes the pass cheap and
-	// idempotent, so a fleet-wide off-switch is only for an operational emergency.
-	PresenceHealthSnapshotEnabled bool
-	// PresenceHealthSnapshotPollInterval is how often the worker re-checks the
-	// fleet. The snapshot is idempotent per (business, week), so a poll only
-	// bounds how promptly a fresh deploy or a new week's first point lands.
-	// Default 24h.
-	PresenceHealthSnapshotPollInterval time.Duration
-
 	// WeeklyValueRecapEnabled gates the counts-only recap sweep. It ships dark
 	// until operators explicitly enable the additional weekly Mongo reads.
 	WeeklyValueRecapEnabled      bool
@@ -431,13 +403,8 @@ func Load() (*Config, error) {
 		CreditGrantEnabled:      getEnv("CREDIT_GRANT_ENABLED", envBoolTrue) == envBoolTrue,
 		CreditGrantPollInterval: getEnvDuration("CREDIT_GRANT_POLL_INTERVAL", time.Hour),
 
-		OwnerBriefEnabled:      getEnv("OWNER_BRIEF_ENABLED", envBoolTrue) == envBoolTrue,
-		OwnerBriefPollInterval: getEnvDuration("OWNER_BRIEF_POLL_INTERVAL", time.Hour),
-
-		PresenceHealthSnapshotEnabled:      getEnv("PRESENCE_HEALTH_SNAPSHOT_ENABLED", envBoolTrue) == envBoolTrue,
-		PresenceHealthSnapshotPollInterval: getEnvDuration("PRESENCE_HEALTH_SNAPSHOT_POLL_INTERVAL", 24*time.Hour), //nolint:mnd // env-driven default
-		WeeklyValueRecapEnabled:            getEnv("WEEKLY_VALUE_RECAP_ENABLED", "false") == envBoolTrue,
-		WeeklyValueRecapPollInterval:       getEnvDuration("WEEKLY_VALUE_RECAP_POLL_INTERVAL", 24*time.Hour), //nolint:mnd // env-driven default
+		WeeklyValueRecapEnabled:      getEnv("WEEKLY_VALUE_RECAP_ENABLED", "false") == envBoolTrue,
+		WeeklyValueRecapPollInterval: getEnvDuration("WEEKLY_VALUE_RECAP_POLL_INTERVAL", 24*time.Hour), //nolint:mnd // env-driven default
 
 		ConnectionHealthEnabled:      getEnv("CONNECTION_HEALTH_ENABLED", envBoolTrue) == envBoolTrue,
 		ConnectionHealthPollInterval: getEnvDuration("CONNECTION_HEALTH_POLL_INTERVAL", 6*time.Hour), //nolint:mnd // env-driven default
@@ -532,10 +499,6 @@ func Load() (*Config, error) {
 	cfg.TitlerModel = os.Getenv("TITLER_MODEL")
 	if cfg.TitlerModel == "" {
 		cfg.TitlerModel = cfg.LLMModel
-	}
-	cfg.OwnerBriefModel = os.Getenv("OWNER_BRIEF_MODEL")
-	if cfg.OwnerBriefModel == "" {
-		cfg.OwnerBriefModel = cfg.TitlerModel
 	}
 	cfg.OpenRouterAPIKey = os.Getenv("OPENROUTER_API_KEY")
 	cfg.OpenAIAPIKey = os.Getenv("OPENAI_API_KEY")

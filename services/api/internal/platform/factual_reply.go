@@ -11,6 +11,10 @@ import (
 // FactualBusinessReply recognizes only closed, exact questions and renders recorded facts.
 // Other wording (including complaints, menu items and prices) has no automatic answer.
 func FactualBusinessReply(business *domain.Business, question string) (string, bool) {
+	return factualBusinessReplyAt(business, question, time.Now())
+}
+
+func factualBusinessReplyAt(business *domain.Business, question string, now time.Time) (string, bool) {
 	normalized := strings.TrimSuffix(strings.ToLower(strings.Join(strings.Fields(question), " ")), "?")
 	english := false
 	switch normalized {
@@ -28,6 +32,22 @@ func FactualBusinessReply(business *domain.Business, question string) (string, b
 		english = true
 	default:
 		return "", false
+	}
+	if overrides, exists := business.Settings["specialDates"]; exists {
+		raw, err := json.Marshal(overrides)
+		if err != nil {
+			return "", false
+		}
+		dates, err := domain.ParseSpecialDateHours(raw)
+		if err != nil {
+			return "", false
+		}
+		today, through := now.Format(time.DateOnly), now.AddDate(0, 0, 2).Format(time.DateOnly)
+		for _, date := range dates {
+			if date.Date >= today && date.Date <= through {
+				return "", false
+			}
+		}
 	}
 	raw, err := json.Marshal(business.Settings["schedule"])
 	if err != nil {

@@ -52,11 +52,17 @@ type Deps struct {
 	// orchestrator. Optional: a nil resolver preserves the legacy empty-tier
 	// behavior. Wired in production via Turn.SetPlanResolver.
 	PlanResolver PlanResolver
+	ToolsCache   EditableFieldsProvider
 
 	// HistoryLimit caps how many prior messages are loaded into the LLM
 	// context per turn. A non-positive value falls back to
 	// defaultHistoryLimit so a struct-literal construction (tests) stays safe.
 	HistoryLimit int
+}
+
+// EditableFieldsProvider supplies current edit permissions when replaying a pause.
+type EditableFieldsProvider interface {
+	EditableFieldsForContext(ctx context.Context, toolName string) []string
 }
 
 type VerificationQueue interface {
@@ -85,6 +91,8 @@ type Turn struct {
 func (t *Turn) SetPlanResolver(r PlanResolver) {
 	t.deps.PlanResolver = r
 }
+
+func (t *Turn) SetToolsCache(c EditableFieldsProvider) { t.deps.ToolsCache = c }
 
 func (t *Turn) SetVerification(v VerificationQueue) { t.deps.Verification = v }
 
@@ -153,7 +161,7 @@ func (t *Turn) Run(
 	case gateRejoinResume:
 		return t.streamResume(ctx, w, req.ConversationID, activeMsg, batchID)
 	case gateReemitApproval:
-		t.reemitApprovalEvent(w, batch)
+		t.reemitApprovalEvent(ctx, w, batch)
 		return OutcomeReemittedApproval, nil
 	case gateRejectInProgress:
 		// A fresh turn is already streaming (RECENT in_progress placeholder).
@@ -191,10 +199,12 @@ func (t *Turn) Run(
 	}
 	defer cancelTaskOps()
 
-	body, _ := json.Marshal(t.buildOrchestratorRequest(ctx, req, enriched))
+	body, _ := json.Marshal(t.buildOrchestratorRequest(ctx, req, enriched, streamStartID))
 	streamErr := t.streamOrchestrator(ctx, taskOpsCtx, w, req.ConversationID, body, nil, enriched.business.ID.String(), req.UserID.String(), state, emit)
 	if streamErr != nil && state.pauseEvent == nil && state.streamErrCode == "" &&
 		!errors.Is(streamErr, context.Canceled) && strings.Contains(streamErr.Error(), "stream chat") {
+		state.streamErrCode = "ORCHESTRATOR_UNAVAILABLE"
+		t.persistAfterStream(ctx, req, enriched, streamStartID, streamStartAt, state)
 		return OutcomeOrchestratorUnavailable, streamErr
 	}
 
@@ -249,21 +259,16 @@ func (t *Turn) reserveAssistantPlaceholder(parentCtx context.Context, conversati
 // its ID. The ownership predicate mirrors ConversationService exactly (compare
 // the persisted user_id / business_id against the caller).
 //
-// Returns true (proceed) when the conversation does NOT exist yet — the first
-// turn on a brand-new conversation ID legitimately precedes its row, so a
-// not-found must NOT be rejected. A lookup error other than not-found is also
-// treated as proceed-with-warn so a transient datastore blip degrades to the
-// pre-existing behavior rather than a spurious 404. Returns false only when the
-// conversation is FOUND and the owner mismatches.
+// Only an explicit not-found allows the first turn before its conversation exists.
 func (t *Turn) ownsConversation(ctx context.Context, conversationID, userID, businessID string) bool {
 	conv, err := t.deps.Conversations.GetByID(ctx, conversationID)
 	switch {
 	case errors.Is(err, domain.ErrConversationNotFound):
 		return true
-	case err != nil:
-		slog.WarnContext(ctx, "chatturn: ownership gate: conversation lookup failed, proceeding",
+	case err != nil || conv == nil:
+		slog.WarnContext(ctx, "chatturn: ownership gate: conversation lookup failed",
 			"conversation_id", conversationID, "error", err)
-		return true
+		return false
 	}
 	if conv.UserID != userID || conv.BusinessID != businessID {
 		slog.WarnContext(ctx, "chatturn: ownership gate: conversation owner mismatch, rejecting as not-found",

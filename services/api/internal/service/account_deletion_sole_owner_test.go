@@ -21,14 +21,14 @@ import (
 const ownerRoleID = "00000000-0000-0000-0000-000000000001"
 
 // noMongoConversations satisfies domain.ConversationRepository while stubbing
-// out the only method the sweeper calls post-commit (MongoConversationsCleanup),
+// out the only method the sweeper calls during cleanup (MongoConversationsCleanup),
 // so these Postgres-backed tests need no Mongo. The embedded nil interface is
 // never dereferenced because the sweeper touches nothing else.
 type noMongoConversations struct {
 	domain.ConversationRepository
 }
 
-func (noMongoConversations) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (noMongoConversations) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 
@@ -174,4 +174,52 @@ func TestHardDeleteSweeper_IsolatesTriggerAbortPerUser(t *testing.T) {
 	var bStillThere bool
 	require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, ownerB).Scan(&bStillThere))
 	assert.True(t, bStillThere, "the trigger-blocked owner survives its rolled-back sub-tx")
+}
+
+func TestSoleOwnerIgnoresDeletedBusiness(t *testing.T) {
+	ctx, pool, svc := soleOwnerHarness(t)
+	biz := uuid.New()
+	_, err := pool.Exec(ctx, "INSERT INTO businesses (id, name, deleted_at) VALUES ($1, 'Deleted', now())", biz)
+	require.NoError(t, err)
+	id := seedOwner(ctx, t, pool, biz)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM businesses WHERE id = $1", biz)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	})
+	found, err := svc.EnumerateSoleOwnerBusinesses(ctx, id)
+	require.NoError(t, err)
+	require.Empty(t, found)
+	require.NoError(t, svc.RequestDeletion(ctx, id, "", "", "", "consent_withdrawn"))
+}
+
+func TestSoleOwnerSerializesCoOwnerRequests(t *testing.T) {
+	ctx, pool, svc := soleOwnerHarness(t)
+	biz := uuid.New()
+	_, err := pool.Exec(ctx, "INSERT INTO businesses (id, name) VALUES ($1, 'Concurrent')", biz)
+	require.NoError(t, err)
+	a, b := seedOwner(ctx, t, pool, biz), seedOwner(ctx, t, pool, biz)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM businesses WHERE id = $1", biz)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id IN ($1, $2)", a, b)
+	})
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	require.NoError(t, svc.RequestDeletionInTx(ctx, tx, a, "", "consent_withdrawn"))
+	// While the first request is uncommitted, a second owner must wait on
+	// the shared business row rather than observing two effective owners.
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- svc.RequestDeletion(waitCtx, b, "", "", "", "consent_withdrawn") }()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := pool.QueryRow(waitCtx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))", int32(tx.Conn().PgConn().PID())).Scan(&blocked)
+		return err == nil && blocked
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, tx.Commit(ctx))
+	var sole *ErrSoleOwnerBusinesses
+	require.ErrorAs(t, <-result, &sole)
+	require.Equal(t, biz, sole.Businesses[0].ID)
 }

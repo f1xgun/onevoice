@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/playwright-community/playwright-go"
@@ -35,6 +36,50 @@ func validateReviewID(reviewID string) error {
 // rides above that worst-case while keeping the tool from hanging on a silent
 // failure.
 const replyConfirmTimeoutMs = 10000
+const replyConfirmPollInterval = 200 * time.Millisecond
+const maxReplyLoadMorePages = 10
+
+var ownerResponseSelectors = []string{
+	"[data-testid='owner-response']",
+	".Review-OwnerComment",
+	"[class*='OwnerComment']",
+	"[class*='OwnerResponse']",
+	"[class*='owner-response']",
+	"[class*='BusinessReply']",
+}
+
+// Wait for the next card after each click, so a stalled list stops the search.
+func findReviewCard(ctx context.Context, page playwright.Page, card playwright.Locator) bool {
+	if visible, err := card.IsVisible(); err == nil && visible {
+		return true
+	}
+	cards := page.Locator("[data-review-id]")
+	if err := cards.First().WaitFor(playwright.LocatorWaitForOptions{
+		Timeout: playwright.Float(listItemTimeoutMs),
+	}); err != nil {
+		return false
+	}
+	for i := 0; ctx.Err() == nil; i++ {
+		if visible, err := card.IsVisible(); err == nil && visible {
+			return true
+		}
+		if i >= maxReplyLoadMorePages {
+			break
+		}
+		before, err := cards.Count()
+		if err != nil || !clickLoadMoreReviews(page) {
+			break
+		}
+		if err := cards.Nth(before).WaitFor(playwright.LocatorWaitForOptions{
+			Timeout: playwright.Float(uiPollTimeoutMs),
+			State:   playwright.WaitForSelectorStateAttached,
+		}); err != nil {
+			visible, err := card.IsVisible()
+			return err == nil && visible
+		}
+	}
+	return false
+}
 
 // ReplyReview posts a reply to a Yandex.Business review via RPA.
 func (bb *BusinessBrowser) ReplyReview(ctx context.Context, reviewID, text string) error {
@@ -64,9 +109,7 @@ func (bb *BusinessBrowser) ReplyReview(ctx context.Context, reviewID, text strin
 		humanDelay()
 
 		reviewCard := page.Locator(fmt.Sprintf("[data-review-id='%s']", reviewID)).First()
-		if err := reviewCard.WaitFor(playwright.LocatorWaitForOptions{
-			Timeout: playwright.Float(listItemTimeoutMs),
-		}); err != nil {
+		if !findReviewCard(ctx, page, reviewCard) {
 			return a2a.NewNonRetryableError(fmt.Errorf("review not found: %s", reviewID))
 		}
 
@@ -143,7 +186,7 @@ func (bb *BusinessBrowser) ReplyReview(ctx context.Context, reviewID, text strin
 		}
 		humanDelay()
 
-		if err := confirmReplyPosted(reviewCard, text); err != nil {
+		if err := confirmReplyPosted(ctx, reviewCard, text); err != nil {
 			debugScreenshot(page, "reply_not_confirmed")
 			return a2a.NewNonRetryableError(err)
 		}
@@ -156,31 +199,26 @@ func (bb *BusinessBrowser) ReplyReview(ctx context.Context, reviewID, text strin
 // posted answer after the submit round-trip, so a click alone is not proof the
 // reply was accepted. We poll the owner-response region until it contains the
 // submitted text or the bounded wait elapses.
-func confirmReplyPosted(reviewCard playwright.Locator, text string) error {
-	ownerResponseSelectors := []string{
-		"[data-testid='owner-response']",
-		".Review-OwnerComment",
-		"[class*='OwnerComment']",
-		"[class*='OwnerResponse']",
-		"[class*='owner-response']",
-		"[class*='BusinessReply']",
-	}
-	for _, sel := range ownerResponseSelectors {
-		response := reviewCard.Locator(sel).First()
-		if err := response.WaitFor(playwright.LocatorWaitForOptions{
-			Timeout: playwright.Float(replyConfirmTimeoutMs),
-			State:   playwright.WaitForSelectorStateVisible,
-		}); err != nil {
-			continue
+func confirmReplyPosted(ctx context.Context, reviewCard playwright.Locator, text string) error {
+	ctx, cancel := context.WithTimeout(ctx, replyConfirmTimeoutMs*time.Millisecond)
+	defer cancel()
+	responses := reviewCard.Locator(strings.Join(ownerResponseSelectors, ":visible, ") + ":visible")
+	ticker := time.NewTicker(replyConfirmPollInterval)
+	defer ticker.Stop()
+	for {
+		if texts, err := responses.AllTextContents(); err == nil {
+			for _, posted := range texts {
+				if replyTextMatches(posted, text) {
+					return nil
+				}
+			}
 		}
-		posted, err := response.TextContent(playwright.LocatorTextContentOptions{
-			Timeout: playwright.Float(uiPollTimeoutMs),
-		})
-		if err == nil && replyTextMatches(posted, text) {
-			return nil
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("reply not confirmed posted: %w", ctx.Err())
+		case <-ticker.C:
 		}
 	}
-	return fmt.Errorf("reply not confirmed posted — owner response did not appear under review card")
 }
 
 // replyTextMatches reports whether the owner-response text scraped from the

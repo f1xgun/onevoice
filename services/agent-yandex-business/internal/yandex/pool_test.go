@@ -482,3 +482,51 @@ func TestBrowserPool_Metrics_ContextsGauge_TracksCount(t *testing.T) {
 		t.Fatalf("gauge after EvictContext = %v, want 2", got)
 	}
 }
+
+type recoveryBrowser struct {
+	playwright.Browser
+	connected bool
+	closed    bool
+}
+
+func (b *recoveryBrowser) IsConnected() bool { return b.connected }
+func (b *recoveryBrowser) Close(...playwright.BrowserCloseOptions) error {
+	b.closed = true
+	return nil
+}
+
+func TestBrowserPoolReconnectDiscardsBothCaches(t *testing.T) {
+	p := NewBrowserPoolWithCap(2)
+	defer p.Close()
+	dead, fresh := &recoveryBrowser{}, &recoveryBrowser{connected: true}
+	p.browser = dead
+	business, shared := &mockBrowserContext{}, &mockBrowserContext{}
+	p.contextsTest().Store("biz", &pooledContext{ctx: business})
+	p.liveCount.Store(1)
+	p.sharedPool = []*sharedSlot{{ctx: shared}}
+	p.sharedCredHash = "old"
+	metrics.BrowserPoolContexts.Add(2)
+	launches := 0
+	p.launchFn = func() (playwright.Browser, error) {
+		launches++
+		return fresh, nil
+	}
+	// A second business starts building just before the disconnect. Even
+	// if the old driver returns a context, it must never be published.
+	inFlight := &clearCookiesMockContext{}
+	p.newContextFn = func() (playwright.BrowserContext, error) {
+		return inFlight, p.ensureBrowser()
+	}
+	if _, err := acquire(t, p, "building"); err == nil || inFlight.closeCalled.Load() != 1 {
+		t.Fatal("expected the old in-flight context to be discarded")
+	}
+	if err := p.ensureBrowser(); err != nil {
+		t.Fatal(err)
+	}
+	if launches != 1 || p.browser != fresh || !dead.closed || !business.closeCalled || !shared.closeCalled {
+		t.Fatal("expected one relaunch and cleanup of the disconnected browser and both contexts")
+	}
+	if len(p.contexts) != 0 || p.liveCount.Load() != 0 || len(p.sharedPool) != 0 || p.sharedCredHash != "" {
+		t.Fatal("expected empty caches and no outstanding reservations")
+	}
+}

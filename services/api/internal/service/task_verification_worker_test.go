@@ -169,26 +169,28 @@ func TestTaskVerificationShutdownBoundsRecoveryAcrossFullQueue(t *testing.T) {
 }
 
 type yandexVerificationRequester struct {
+	calls     int
 	request   a2a.ToolRequest
 	remaining time.Duration
 	decodeErr error
 }
 
 func (r *yandexVerificationRequester) RequestMsgWithContext(ctx context.Context, msg *nats.Msg) (*nats.Msg, error) {
+	r.calls++
 	r.decodeErr = json.Unmarshal(msg.Data, &r.request)
 	if deadline, ok := ctx.Deadline(); ok {
 		r.remaining = time.Until(deadline)
 	}
-	response, err := json.Marshal(a2a.ToolResponse{TaskID: r.request.TaskID, Success: true, Result: map[string]interface{}{"hours": "09:00–18:00"}})
+	response, err := json.Marshal(a2a.ToolResponse{TaskID: r.request.TaskID, Success: true, Result: map[string]interface{}{"phone": "123"}})
 	if err != nil {
 		return nil, err
 	}
 	return &nats.Msg{Data: response}, nil
 }
 
-func TestTaskVerificationYandexUsesFrozenTargetAndLeavesHoursUnverifiable(t *testing.T) {
+func TestTaskVerificationYandexUsesFrozenTarget(t *testing.T) {
 	businessID := uuid.New()
-	repo := &verificationTaskRepo{task: domain.AgentTask{ID: "hours", BusinessID: businessID.String(), Type: "update_hours", Status: "done", Platform: a2a.AgentYandexBusiness, VerificationStatus: domain.VerificationPending, VerificationExpected: map[string]string{platform.FieldSchedule: `{"monday":"09:00-18:00"}`}, VerificationTarget: "frozen-permalink", VerificationAttempt: 1}}
+	repo := &verificationTaskRepo{task: domain.AgentTask{ID: "profile", BusinessID: businessID.String(), Type: "update_info", Status: "done", Platform: a2a.AgentYandexBusiness, VerificationStatus: domain.VerificationPending, VerificationExpected: map[string]string{platform.FieldPhone: "123"}, VerificationTarget: "frozen-permalink", VerificationAttempt: 1}}
 	requester := &yandexVerificationRequester{}
 	verifier := NewTaskVerification(repo, verificationBusinessRepo{business: &domain.Business{ID: businessID}}, verificationIntegrationRepo{integration: &domain.Integration{BusinessID: businessID, Platform: a2a.AgentYandexBusiness, ExternalID: "frozen-permalink", Status: domain.IntegrationStatusActive}}, nil, requester, nil, 1)
 	verifier.verify(context.Background(), verificationJob{businessID: repo.task.BusinessID, taskID: repo.task.ID, attempt: 1})
@@ -197,5 +199,24 @@ func TestTaskVerificationYandexUsesFrozenTargetAndLeavesHoursUnverifiable(t *tes
 	assert.Equal(t, "frozen-permalink", requester.request.Args["external_id"])
 	assert.Greater(t, requester.remaining, 89*time.Second)
 	assert.LessOrEqual(t, requester.remaining, verificationReadTimeout)
-	assert.Equal(t, domain.VerificationUnverifiable, repo.task.VerificationStatus)
+	assert.Equal(t, domain.VerificationVerified, repo.task.VerificationStatus)
+}
+
+func TestTaskVerificationYandexModeratedHoursSkipReadback(t *testing.T) {
+	for _, kind := range []string{"sync_hours", "update_hours"} {
+		t.Run(kind, func(t *testing.T) {
+			v, repo, _, _ := verificationFixture(platform.RemoteSnapshot{}, nil)
+			repo.task.Platform, repo.task.Type = a2a.AgentYandexBusiness, kind
+			v.integrations = verificationIntegrationRepo{integration: &domain.Integration{
+				Platform: a2a.AgentYandexBusiness, ExternalID: repo.task.VerificationTarget, Status: domain.IntegrationStatusActive,
+			}}
+			repo.task.VerificationExpected = map[string]string{platform.FieldSchedule: "09:00-18:00"}
+			requester := &yandexVerificationRequester{}
+			v.nc = requester
+			v.verify(context.Background(), verificationJob{businessID: repo.task.BusinessID, taskID: repo.task.ID, attempt: 1})
+			assert.Zero(t, requester.calls)
+			assert.Equal(t, domain.VerificationUnverifiable, repo.task.VerificationStatus)
+			assert.Empty(t, repo.task.VerificationErrorCode)
+		})
+	}
 }

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -61,7 +60,7 @@ func TestFactualConsentIndependentOfFiveStarSwitchUsesExistingPublisher(t *testi
 	business := &domain.Business{ID: uuid.New(), Address: "Бажова, 68", Settings: map[string]interface{}{"reviewAutopilot": map[string]interface{}{"enabled": false, "minRating": 5, "autoAnswerFacts": true}}}
 	review := factualReview()
 	review.BusinessID = business.ID.String()
-	require.NoError(t, drafter.DraftReviewByID(context.Background(), business, review, nil))
+	require.NoError(t, runDraftOne(t, drafter, business, review))
 	require.Equal(t, 1, publisher.count())
 	require.Empty(t, orch.requests)
 	require.NotEmpty(t, repo.updateDraftCalls)
@@ -70,7 +69,7 @@ func TestFactualConsentIndependentOfFiveStarSwitchUsesExistingPublisher(t *testi
 	require.Len(t, logger.entries, 1)
 	require.Equal(t, audit.ActionReviewAutoReplied, logger.entries[0].Action)
 	business.Settings = map[string]interface{}{"reviewAutopilot": map[string]interface{}{"enabled": false, "minRating": 5}}
-	require.NoError(t, drafter.DraftReviewByID(context.Background(), business, review, nil))
+	require.NoError(t, runDraftOne(t, drafter, business, review))
 	require.Equal(t, 1, publisher.count())
 	require.Len(t, orch.requests, 1)
 }

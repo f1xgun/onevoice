@@ -69,7 +69,6 @@ type Handlers struct {
 	InternalYandexShared *handler.InternalYandexSharedHandler // mTLS internal only
 	ChatProxy            *handler.ChatProxyHandler
 	Review               *handler.ReviewHandler
-	PresenceHealth       *handler.PresenceHealthHandler
 	WeeklyValueRecap     *handler.WeeklyValueRecapHandler
 	Post                 *handler.PostHandler
 	ContentTemplate      *handler.ContentTemplateHandler
@@ -90,7 +89,6 @@ type Handlers struct {
 	BusinessDeletion     *handler.BusinessDeletionHandler
 	Consents             *handler.ConsentsHandler
 	Feedback             *handler.FeedbackHandler
-	ChannelRequest       *handler.ChannelRequestHandler
 	Landing              *handler.LandingHandler
 }
 
@@ -140,7 +138,9 @@ func Setup(handlers *Handlers, jwtSecret []byte, redisClient *redis.Client, hc *
 		r.Get("/oauth/yandex_business/callback", handlers.OAuth.YandexCallback)
 		r.Get("/oauth/google_business/callback", handlers.OAuth.GoogleCallback)
 
-		r.Get("/platforms", handlers.Platforms.List)
+		if handlers.Platforms != nil {
+			r.Get("/platforms", handlers.Platforms.List)
+		}
 
 		// Public marketing-landing capture. Unauthenticated, so both share the
 		// per-IP Register budget as a spam/abuse floor.
@@ -239,14 +239,10 @@ func Setup(handlers *Handlers, jwtSecret []byte, redisClient *redis.Client, hc *
 				r.With(writeLimit).Post("/media", handlers.Business.UploadMedia)
 				r.Get("/tool-approvals", handlers.Business.GetBusinessToolApprovals)
 				r.Put("/tool-approvals", handlers.Business.UpdateBusinessToolApprovals)
-				r.Get("/description-template", handlers.Business.GetDescriptionTemplate)
-				r.With(writeLimit).Put("/description-template", handlers.Business.UpdateDescriptionTemplate)
 				r.Get("/voice-profile", handlers.Business.GetVoiceProfile)
 				r.With(writeLimit).Put("/voice-profile", handlers.Business.UpdateVoiceProfile)
 				r.Get("/review-autopilot", handlers.Business.GetReviewAutopilot)
 				r.With(writeLimit).Put("/review-autopilot", handlers.Business.UpdateReviewAutopilot)
-				r.Get("/owner-brief", handlers.Business.GetOwnerBrief)
-				r.With(writeLimit).Put("/owner-brief", handlers.Business.UpdateOwnerBrief)
 				r.Get("/drift-alerts", handlers.Business.GetDriftAlerts)
 				r.With(writeLimit).Put("/drift-alerts", handlers.Business.UpdateDriftAlerts)
 
@@ -340,7 +336,6 @@ func Setup(handlers *Handlers, jwtSecret []byte, redisClient *redis.Client, hc *
 				r.With(writeLimit).Post("/reviews/bulk-approve", handlers.Review.BulkApproveReviews)
 				r.Get("/reviews/sla", handlers.Review.GetReviewSLA)
 				r.Get("/delegation-metrics", handlers.Review.GetDelegationMetrics)
-				r.Get("/presence-health", handlers.PresenceHealth.GetPresenceHealth)
 				r.Get("/recap/latest", handlers.WeeklyValueRecap.GetLatest)
 				r.Get("/reviews/{id}", handlers.Review.GetReview)
 				r.With(writeLimit).Put("/reviews/{id}/reply", handlers.Review.ReplyToReview)
@@ -364,11 +359,6 @@ func Setup(handlers *Handlers, jwtSecret []byte, redisClient *redis.Client, hc *
 					r.Post("/content-templates/{templateId}/render", handlers.ContentTemplate.Render)
 					r.With(writeLimit).Post("/content-templates/from-post/{postId}", handlers.ContentTemplate.CreateFromPost)
 					r.With(writeLimit).Post("/content-templates/from-review/{reviewId}", handlers.ContentTemplate.CreateFromReview)
-				}
-
-				if handlers.ChannelRequest != nil {
-					r.With(writeLimit).Post("/channel-requests", handlers.ChannelRequest.Create)
-					r.Get("/channel-requests", handlers.ChannelRequest.List)
 				}
 
 				r.Get("/tasks", handlers.AgentTask.ListTasks)
@@ -409,10 +399,6 @@ func Setup(handlers *Handlers, jwtSecret []byte, redisClient *redis.Client, hc *
 				}
 			})
 		})
-
-		if handlers.Platforms != nil {
-			r.Get("/platforms", handlers.Platforms.List)
-		}
 	})
 
 	// /metrics stays on this listener (PORT, default 8080) rather than the

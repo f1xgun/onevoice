@@ -22,13 +22,14 @@ import (
 // unexpected call surfaces loudly.
 type stubReviewRepo struct {
 	domain.ReviewRepository
-	review             *domain.Review
-	updateReplies      int
-	lastReplyText      string
-	lastFeedback       *domain.ReviewDraftFeedback
-	dispatchedReplies  int
-	updateReplyErr     error
-	dispatchedReplyErr error
+	review            *domain.Review
+	updateReplies     int
+	lastReplyText     string
+	lastFeedback      *domain.ReviewDraftFeedback
+	dispatchedReplies int
+	updateReplyErr    error
+	claimErr          error
+	owner             string
 }
 
 func (s *stubReviewRepo) GetByID(_ context.Context, _ string) (*domain.Review, error) {
@@ -41,17 +42,31 @@ func (s *stubReviewRepo) UpdateReply(_ context.Context, _, replyText, status str
 		return s.updateReplyErr
 	}
 	s.review.ReplyStatus = status
+	s.review.ReplyText = replyText
 	s.lastReplyText = replyText
 	s.lastFeedback = feedback
 	return nil
 }
 
-func (s *stubReviewRepo) UpdateReplyDispatched(_ context.Context, _, _, _, approvalID string) error {
-	s.dispatchedReplies++
-	if s.dispatchedReplyErr != nil {
-		return s.dispatchedReplyErr
+func (s *stubReviewRepo) ClaimReplyForPublishing(_ context.Context, _ *domain.Review, opID, _, _ string) error {
+	if s.claimErr != nil {
+		return s.claimErr
+	}
+	s.owner = opID
+	return nil
+}
+
+func (s *stubReviewRepo) CompleteReply(ctx context.Context, id, opID, replyText, status, approvalID string, feedback *domain.ReviewDraftFeedback) error {
+	if opID == "" || opID != s.owner {
+		return domain.ErrReviewAlreadyAnswered
+	}
+	if err := s.UpdateReply(ctx, id, replyText, status, feedback); err != nil {
+		return err
 	}
 	s.review.DispatchApprovalID = approvalID
+	if status == domain.ReviewReplyStatusReplied && approvalID != "" {
+		s.dispatchedReplies++
+	}
 	return nil
 }
 
@@ -672,7 +687,7 @@ func TestReplyActivationRequiresConfirmedDispatch(t *testing.T) {
 		wantError bool
 	}{
 		{name: "confirmed publication", platform: a2a.AgentYandexBusiness, connected: true, want: 1},
-		{name: "storage only", platform: a2a.AgentYandexBusiness},
+		{name: "missing NATS", platform: a2a.AgentYandexBusiness, wantError: true},
 		{name: "unsupported platform", platform: "unsupported", connected: true},
 		{name: "invalid dispatch", platform: a2a.AgentTelegram, connected: true, wantError: true},
 	} {
@@ -690,6 +705,10 @@ func TestReplyActivationRequiresConfirmedDispatch(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tt.want, repo.dispatchedReplies)
+			require.Equal(t, 1, repo.updateReplies)
+			if !tt.connected {
+				require.Equal(t, domain.ReviewReplyStatusError, repo.review.ReplyStatus)
+			}
 		})
 	}
 }

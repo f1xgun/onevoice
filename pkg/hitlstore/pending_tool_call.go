@@ -210,14 +210,11 @@ func (r *pendingToolCallRepo) ListPendingByBusiness(ctx context.Context, busines
 	return out, nil
 }
 
-// AtomicTransitionToResolving is the one atomicity primitive: at most one
-// winner across racing resolve calls. The filter constraint IS the
-// serialization — do not introduce session-scoped transactional APIs.
-//
-// See docs/pkg/hitlstore.md.
-func (r *pendingToolCallRepo) AtomicTransitionToResolving(ctx context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
-	filter := bson.M{"_id": batchID, "status": "pending"}
-	update := bson.M{"$set": bson.M{"status": "resolving", "updated_at": time.Now().UTC()}}
+// AtomicResolve makes the verdicts visible in the same write that enables resume.
+func (r *pendingToolCallRepo) AtomicResolve(ctx context.Context, batchID string, calls []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
+	now := time.Now().UTC()
+	filter := bson.M{"_id": batchID, "status": statusPending}
+	update := bson.M{"$set": bson.M{"status": statusResolving, "calls": calls, "resolved_at": now, "updated_at": now}}
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 
 	var doc domain.PendingToolCallBatch
@@ -303,53 +300,8 @@ func (r *pendingToolCallRepo) AtomicTransitionResumingToResolving(ctx context.Co
 	return nil
 }
 
-// recordedVerdicts is the set of per-call verdict values RecordDecisions
-// persists. A resolving batch whose calls carry none of these has had no
-// verdicts recorded, so resetting it to pending cannot drop a decision.
+// A legacy resolving batch without any of these verdicts is safe to reset.
 var recordedVerdicts = []string{"approve", "edit", "reject"}
-
-// ResetResolvingToPending is the compensating write for a RecordDecisions
-// failure that lands after AtomicTransitionToResolving already flipped the
-// batch to "resolving". The filter excludes any batch whose calls already
-// carry a recorded verdict, so a concurrent winner's persisted decisions are
-// never clobbered. A no-op (MatchedCount == 0) is not an error: the verdicts
-// raced in, or the batch already moved on.
-//
-// See docs/pkg/hitlstore.md.
-func (r *pendingToolCallRepo) ResetResolvingToPending(ctx context.Context, batchID string) error {
-	_, err := r.coll.UpdateOne(ctx,
-		bson.M{
-			"_id":           batchID,
-			"status":        "resolving",
-			"calls.verdict": bson.M{"$nin": recordedVerdicts},
-		},
-		bson.M{"$set": bson.M{
-			"status":     "pending",
-			"updated_at": time.Now().UTC(),
-		}},
-	)
-	return err
-}
-
-// RecordDecisions persists per-call verdicts (approve / edit / reject).
-// Status is normally already "resolving" via AtomicTransitionToResolving.
-func (r *pendingToolCallRepo) RecordDecisions(ctx context.Context, batchID string, calls []domain.PendingCall) error {
-	now := time.Now().UTC()
-	res, err := r.coll.UpdateOne(ctx,
-		bson.M{"_id": batchID},
-		bson.M{"$set": bson.M{
-			"calls":      calls,
-			"updated_at": now,
-		}},
-	)
-	if err != nil {
-		return err
-	}
-	if res.MatchedCount == 0 {
-		return domain.ErrBatchNotFound
-	}
-	return nil
-}
 
 // MarkDispatched flips calls.$.dispatched=true for the matching call_id.
 // Silent no-op when the batch/call combination is missing — intentional
@@ -481,14 +433,9 @@ func (r *pendingToolCallRepo) ReconcileOrphanPreparing(ctx context.Context, olde
 	return res.ModifiedCount, nil
 }
 
-// ReconcileOrphanResolving heals two distinct strands at API startup:
+// ReconcileOrphanResolving heals two distinct strands:
 //
-//  1. A batch stuck in status="resolving" with no recorded verdicts, older than
-//     olderThan, is reset back to "pending". Crash-recovery for a RecordDecisions
-//     failure between AtomicTransitionToResolving and ResetResolvingToPending.
-//     The empty-verdicts guard keeps the sweep from clobbering a batch that
-//     already recorded a decision, and a reset-to-pending batch is retryable by a
-//     /resolve (its filter wants status="pending").
+//  1. A legacy resolving batch with no recorded verdicts returns to pending.
 //
 //  2. A batch stuck in status="resuming", older than olderThan, is reset back to
 //     "resolving". Crash-recovery for a resume that claimed the batch
@@ -501,10 +448,7 @@ func (r *pendingToolCallRepo) ReconcileOrphanPreparing(ctx context.Context, olde
 //     approved publish/reply. Reset to "resolving" makes it retryable by a
 //     /resume (its filter wants status="resolving").
 //
-// The olderThan window keeps the sweep off a legitimately in-flight
-// resolve/resume, which holds the transient status only momentarily. Called once
-// at API startup; idempotent.
-//
+// The runtime sweep must allow a full resume stream to finish before recovery.
 // See docs/pkg/hitlstore.md.
 func (r *pendingToolCallRepo) ReconcileOrphanResolving(ctx context.Context, olderThan time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-olderThan)

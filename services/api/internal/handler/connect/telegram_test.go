@@ -279,6 +279,7 @@ func TestRefreshTelegramLinkedGroup_Success(t *testing.T) {
 			},
 		},
 	}, nil)
+	mockIntegration.On("UpdateExternalID", mock.Anything, integrationID, "-1001234567890").Return(nil)
 	mockIntegration.On("UpdateMetadata", mock.Anything, integrationID, mock.MatchedBy(func(m map[string]interface{}) bool {
 		status, _ := m["linked_group_status"].(string)
 		linkedID, _ := m["linked_chat_id"].(int64)
@@ -389,7 +390,8 @@ func TestConnectTelegram_Success(t *testing.T) {
 		linkedStatus, _ := p.Metadata["linked_group_status"].(string)
 		return p.BusinessID == businessID &&
 			p.Platform == "telegram" &&
-			p.ExternalID == "@mychannel" &&
+			p.ExternalID == "-1001234567890" &&
+			p.Metadata["channel_username"] == "mychannel" &&
 			title == "My Channel" &&
 			linkedStatus == "no_linked_group"
 	})).Return(&domain.Integration{

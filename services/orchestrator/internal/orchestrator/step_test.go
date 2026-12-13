@@ -83,7 +83,7 @@ func (m *mockPendingRepo) ListPendingByConversation(_ context.Context, _ string)
 	return nil, nil
 }
 
-func (m *mockPendingRepo) AtomicTransitionToResolving(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
+func (m *mockPendingRepo) AtomicResolve(_ context.Context, _ string, _ []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	return nil, errors.New("not implemented in mock")
 }
 
@@ -91,15 +91,7 @@ func (m *mockPendingRepo) AtomicTransitionResolvingToResuming(_ context.Context,
 	return nil, errors.New("not implemented in mock")
 }
 
-func (m *mockPendingRepo) ResetResolvingToPending(_ context.Context, _ string) error {
-	return nil
-}
-
 func (m *mockPendingRepo) AtomicTransitionResumingToResolving(_ context.Context, _ string) error {
-	return nil
-}
-
-func (m *mockPendingRepo) RecordDecisions(_ context.Context, _ string, _ []domain.PendingCall) error {
 	return nil
 }
 

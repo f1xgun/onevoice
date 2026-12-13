@@ -92,12 +92,14 @@ func clearAndClose(bCtx playwright.BrowserContext) {
 
 // BrowserPool manages a shared Chromium instance with per-business browser contexts.
 type BrowserPool struct {
-	pw        *playwright.Playwright
-	browser   playwright.Browser
-	mu        sync.Mutex
-	maxIdle   time.Duration
-	closed    atomic.Bool
-	stopEvict chan struct{}
+	pw         *playwright.Playwright
+	browser    playwright.Browser
+	mu         sync.Mutex
+	generation atomic.Uint64                      // invalidates builds still in flight when Chromium disconnects
+	launchFn   func() (playwright.Browser, error) // test override for Chromium launch
+	maxIdle    time.Duration
+	closed     atomic.Bool
+	stopEvict  chan struct{}
 	// maxContexts bounds the number of live contexts the pool will keep. 0
 	// means unbounded (the default for backwards compat / dev). At cap, a
 	// fresh businessID acquire evicts the LRU non-busy context first.
@@ -115,8 +117,8 @@ type BrowserPool struct {
 	// store is what makes len(contexts) <= maxContexts a HARD invariant: no number
 	// of concurrent in-flight builds can push the map past the cap, because the
 	// check and the store that could violate it are atomic with respect to each
-	// other. Lock ordering: commitMu is always released before any pageSlot / p.mu is
-	// taken, so the two pool mutexes never nest. Chromium teardown (Close) is run
+	// other. Lifecycle operations take mu before commitMu or sharedMu. Never
+	// acquire mu or a pageSlot while holding either cache lock. Teardown runs
 	// AFTER releasing commitMu so a slow eviction never blocks the pool.
 	commitMu sync.Mutex
 	contexts map[string]*pooledContext // businessID -> *pooledContext; guarded by commitMu
@@ -197,7 +199,21 @@ func NewBrowserPoolWithCap(maxContexts int) *BrowserPool {
 func (p *BrowserPool) ensureBrowser() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed.Load() {
+		return fmt.Errorf("browser pool is closed")
+	}
+	if p.browser != nil && p.browser.IsConnected() {
+		return nil
+	}
 	if p.browser != nil {
+		p.resetBrowserLocked()
+	}
+	if p.launchFn != nil {
+		browser, err := p.launchFn()
+		if err != nil {
+			return fmt.Errorf("playwright: launch: %w", err)
+		}
+		p.browser = browser
 		return nil
 	}
 	pw, err := playwright.Run()
@@ -227,7 +243,13 @@ func (p *BrowserPool) newContext() (playwright.BrowserContext, error) {
 	if p.newContextFn != nil {
 		return p.newContextFn()
 	}
-	bCtx, err := p.browser.NewContext(playwright.BrowserNewContextOptions{
+	p.mu.Lock()
+	browser := p.browser
+	p.mu.Unlock()
+	if browser == nil {
+		return nil, fmt.Errorf("browser unavailable")
+	}
+	bCtx, err := browser.NewContext(playwright.BrowserNewContextOptions{
 		UserAgent: playwright.String(defaultUserAgent),
 	})
 	if err != nil {
@@ -329,6 +351,7 @@ func (p *BrowserPool) cacheHit(businessID, wantHash string) (*pooledContext, boo
 // rather than be served a stale-credential context. The reserved liveCount slot
 // is released on every non-publishing path (build error, lost race, retry).
 func (p *BrowserPool) buildAndCommit(businessID, cookiesJSON, wantHash string) (pc *pooledContext, retry bool, err error) {
+	generation := p.generation.Load()
 	bCtx, err := p.newContext()
 	if err != nil {
 		p.liveCount.Add(-1)
@@ -354,6 +377,12 @@ func (p *BrowserPool) buildAndCommit(businessID, cookiesJSON, wantHash string) (
 	fresh.touch()
 
 	p.commitMu.Lock()
+	if generation != p.generation.Load() || p.closed.Load() {
+		p.commitMu.Unlock()
+		clearAndClose(bCtx)
+		p.liveCount.Add(-1)
+		return nil, false, fmt.Errorf("browser closed during context creation")
+	}
 	if existing, ok := p.contexts[businessID]; ok {
 		if existing.credHash != wantHash {
 			victim := p.deleteLocked(businessID)
@@ -640,29 +669,38 @@ func (p *BrowserPool) Close() {
 		return
 	}
 	close(p.stopEvict)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetBrowserLocked()
+}
+
+// resetBrowserLocked runs under mu. Remove only published entries from
+// liveCount, since concurrent builds still own their reservations.
+func (p *BrowserPool) resetBrowserLocked() {
+	p.generation.Add(1)
 	p.commitMu.Lock()
 	victims := make([]*pooledContext, 0, len(p.contexts))
-	for key, pc := range p.contexts {
-		victims = append(victims, pc)
-		delete(p.contexts, key)
+	for key := range p.contexts {
+		victims = append(victims, p.deleteLocked(key))
 	}
-	p.liveCount.Store(0)
-	metrics.BrowserPoolContexts.Set(0)
 	p.commitMu.Unlock()
-	for _, pc := range victims {
-		closePooledContext(pc)
-	}
 	p.sharedMu.Lock()
 	sharedVictims := p.drainSharedLocked()
 	p.sharedCredHash = ""
 	p.sharedMu.Unlock()
-	closeSharedContexts(sharedVictims)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+
+	for _, pc := range victims {
+		closePooledContext(pc)
+	}
+	for _, ctx := range sharedVictims {
+		clearAndClose(ctx)
+	}
 	if p.browser != nil {
 		_ = p.browser.Close()
+		p.browser = nil
 	}
 	if p.pw != nil {
 		_ = p.pw.Stop()
+		p.pw = nil
 	}
 }

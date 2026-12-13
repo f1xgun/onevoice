@@ -21,6 +21,7 @@ type TokenInfo struct {
 	AccessToken string
 	UserToken   string
 	ExternalID  string
+	Metadata    map[string]interface{}
 }
 
 // TokenResolver fetches a TokenInfo for (businessID, platform, externalID).
@@ -92,14 +93,7 @@ func NewTokenResolver(c *tokenclient.Client) TokenResolver {
 	return &tokenResolverImpl{client: c}
 }
 
-// GetToken delegates to the wrapped *tokenclient.Client and remaps the
-// response into a TokenInfo. The mapping is the same one repeated across the
-// four agent tokenAdapter implementations: AccessToken / UserToken /
-// ExternalID. reason is forwarded verbatim to the client so the server-side
-// decrypt audit row records the caller's purpose. Any other fields on
-// tokenclient.TokenResponse (Metadata, ExpiresAt, UserTokenExpires,
-// IntegrationID) are intentionally NOT exposed because no agent currently
-// consumes them — adding them would violate the "no speculative surface" rule.
+// GetToken also passes through integration metadata for tenant-scoped routing.
 func (r *tokenResolverImpl) GetToken(ctx context.Context, businessID, platform, externalID, reason string) (TokenInfo, error) {
 	resp, err := r.client.GetToken(ctx, businessID, platform, externalID, reason)
 	if err != nil {
@@ -109,6 +103,7 @@ func (r *tokenResolverImpl) GetToken(ctx context.Context, businessID, platform, 
 		AccessToken: resp.AccessToken,
 		UserToken:   resp.UserToken,
 		ExternalID:  resp.ExternalID,
+		Metadata:    resp.Metadata,
 	}, nil
 }
 

@@ -38,6 +38,10 @@ func (m *MockConnectIntegrationService) ListByBusinessAndPlatform(ctx context.Co
 	return args.Get(0).([]domain.Integration), args.Error(1)
 }
 
+func (m *MockConnectIntegrationService) UpdateExternalID(ctx context.Context, id uuid.UUID, externalID string) error {
+	return m.Called(ctx, id, externalID).Error(0)
+}
+
 func (m *MockConnectIntegrationService) UpdateMetadata(ctx context.Context, integrationID uuid.UUID, metadata map[string]interface{}) error {
 	args := m.Called(ctx, integrationID, metadata)
 	return args.Error(0)

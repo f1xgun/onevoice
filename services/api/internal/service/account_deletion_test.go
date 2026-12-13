@@ -1,12 +1,16 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
@@ -100,4 +104,39 @@ func TestWarningScanWindow_CoversTick(t *testing.T) {
 func TestSystemOwnerRoleID_PinnedToMigration(t *testing.T) {
 	require.Equal(t, "00000000-0000-0000-0000-000000000001", systemOwnerRoleID,
 		"systemOwnerRoleID drift — must match migration 000007 seed")
+}
+
+type sweepUsers struct {
+	AccountDeletionUserRepo
+	ids []uuid.UUID
+}
+
+func (s sweepUsers) EnumeratePendingDeletionsInTx(context.Context, pgx.Tx, time.Time, int) ([]uuid.UUID, error) {
+	return s.ids, nil
+}
+
+func (s sweepUsers) GetByIDIncludingDeletedInTx(context.Context, pgx.Tx, uuid.UUID) (*domain.User, error) {
+	return &domain.User{}, nil
+}
+
+func (s sweepUsers) HardDeleteInTx(_ context.Context, _ pgx.Tx, id uuid.UUID) error {
+	if id == s.ids[0] {
+		return errors.New("sole owner trigger")
+	}
+	return nil
+}
+
+func TestAccountSweeperSkipsBlockedUserAndRetriesMongo(t *testing.T) {
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	tx := &deletionTestTx{}
+	mongo := &cleanupSpy{fail: map[string]bool{ids[1].String(): true}}
+	s := &AccountDeletionService{pool: &deletionTestPool{tx: tx}, users: sweepUsers{ids: ids}, conversations: mongo}
+	count, err := s.HardDeleteSweeper(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, []string{ids[1].String(), ids[2].String()}, mongo.calls)
+	require.True(t, tx.children[0].rolledBack)
+	require.True(t, tx.children[1].rolledBack)
+	require.True(t, tx.children[2].committed)
+	require.True(t, tx.committed)
 }

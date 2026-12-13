@@ -10,11 +10,13 @@ import (
 
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/storage"
 )
 
 type schedulePostRepo struct {
 	mutationPostRepo
-	created *domain.Post
+	created        *domain.Post
+	recoveryCutoff time.Time
 }
 
 func (r *schedulePostRepo) Create(_ context.Context, p *domain.Post) error {
@@ -36,6 +38,10 @@ func (r *schedulePostRepo) UpdateScheduled(_ context.Context, business, id strin
 	r.post.Status = status
 	return true, nil
 }
+func (r *schedulePostRepo) RecoverStaleProcessing(_ context.Context, cutoff time.Time) (int64, error) {
+	r.recoveryCutoff = cutoff
+	return 0, nil
+}
 func (r *schedulePostRepo) ClaimDue(_ context.Context, now time.Time) (*domain.Post, error) {
 	if r.post.Status != "scheduled" || r.post.ScheduledAt.After(now) {
 		return nil, nil
@@ -50,13 +56,21 @@ func (r *schedulePostRepo) ClaimDue(_ context.Context, now time.Time) (*domain.P
 type scheduleIntegrations struct {
 	domain.IntegrationRepository
 	business uuid.UUID
+	status   string
+	err      error
 }
 
 func (r scheduleIntegrations) GetByBusinessPlatformExternal(_ context.Context, business uuid.UUID, platform, external string) (*domain.Integration, error) {
-	if business != r.business || platform != "telegram" || external != "@own" {
+	if r.err != nil {
+		return nil, r.err
+	}
+	if business != r.business || platform != "telegram" || (external != "@own" && external != "-100123") {
 		return nil, domain.ErrIntegrationNotFound
 	}
-	return &domain.Integration{BusinessID: business, Platform: platform, ExternalID: external, Status: "active"}, nil
+	if r.status == "" {
+		r.status = "active"
+	}
+	return &domain.Integration{BusinessID: business, Platform: platform, ExternalID: external, Status: r.status}, nil
 }
 func TestScheduledPostQueuesAndPublishesOnce(t *testing.T) {
 	business := uuid.New()
@@ -65,7 +79,7 @@ func TestScheduledPostQueuesAndPublishesOnce(t *testing.T) {
 	svc := WithPostScheduling(WithPostDispatcher(NewPostService(repo, nil), requester), scheduleIntegrations{business: business})
 	ctx := authz.WithBusinessContext(context.Background(), authz.BusinessContext{BusinessID: business, Permissions: []authz.Permission{authz.PermContentCreate}})
 	future := time.Now().Add(time.Hour)
-	post, err := svc.Schedule(ctx, business, "@own", "caption", []string{"https://example.org/photo.png"}, future)
+	post, err := svc.Schedule(ctx, business, "-100123", "caption", []string{"https://example.org/photo.png"}, future)
 	require.NoError(t, err)
 	require.Equal(t, "scheduled", post.Status)
 	require.Zero(t, requester.calls)
@@ -73,8 +87,9 @@ func TestScheduledPostQueuesAndPublishesOnce(t *testing.T) {
 	count, err := svc.PublishDue(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
+	require.WithinDuration(t, time.Now().Add(-5*time.Minute), repo.recoveryCutoff, time.Second)
 	require.Equal(t, 1, requester.calls)
-	require.Equal(t, "@own", requester.req.Args["channel_id"])
+	require.Equal(t, "-100123", requester.req.Args["channel_id"])
 	require.Equal(t, true, requester.req.Args["strict_target"])
 	require.Equal(t, "https://example.org/photo.png", requester.req.Args["photo_url"])
 	require.Equal(t, "published", repo.completed.Status)
@@ -135,4 +150,68 @@ func TestScheduledPostTimeoutCannotBeSentAgain(t *testing.T) {
 	_, err = svc.PublishDue(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 1, requester.calls)
+}
+
+type unavailableScheduleBusiness struct{ BusinessService }
+
+func (*unavailableScheduleBusiness) GetByID(context.Context, uuid.UUID) (*domain.Business, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestPublishDueRechecksBusinessAndChannel(t *testing.T) {
+	id := uuid.New()
+	active := scheduleIntegrations{business: id}
+	live := &healthyBusinessService{}
+	for _, tc := range []struct {
+		name     string
+		business BusinessService
+		channels scheduleIntegrations
+		status   string
+	}{
+		{"deleted", &softDeletedBusinessService{}, active, "canceled"},
+		{"business timeout", &unavailableScheduleBusiness{}, active, "uncertain"},
+		{"missing", live, scheduleIntegrations{}, "error"},
+		{"revoked", live, scheduleIntegrations{business: id, status: "revoked"}, "error"},
+		{"integration timeout", live, scheduleIntegrations{business: id, err: context.DeadlineExceeded}, "uncertain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &schedulePostRepo{}
+			repo.post = domain.Post{BusinessID: id.String(), Status: "scheduled", ScheduledAt: ptrPastSchedule(), PlatformResults: map[string]domain.PlatformResult{"telegram": {ExternalID: "@own", Status: "scheduled"}}}
+			requester := &mutationRequester{}
+			svc := WithPostScheduling(WithPostDispatcher(NewPostService(repo, tc.business), requester), tc.channels)
+			count, err := svc.PublishDue(t.Context())
+			require.NoError(t, err)
+			require.Zero(t, count)
+			require.Zero(t, requester.calls)
+			require.NotNil(t, repo.completed)
+			require.Equal(t, tc.status, repo.completed.Status)
+			result := repo.completed.PlatformResults["telegram"]
+			require.Equal(t, tc.status, result.Status)
+			require.NotEmpty(t, result.Error)
+			if tc.status == "error" {
+				require.Equal(t, "original connected Telegram channel is unavailable", result.Error)
+			}
+		})
+	}
+}
+
+func TestScheduleRequiresOwnedMedia(t *testing.T) {
+	id := uuid.New()
+	repo := &schedulePostRepo{}
+	store := &storage.MinioClient{}
+	svc := WithPostScheduling(WithPostDispatcher(NewPostService(repo, nil), &mutationRequester{}), scheduleIntegrations{business: id})
+	svc = WithPostAttachmentStorage(svc, store)
+	ctx := authz.WithBusinessContext(t.Context(), authz.BusinessContext{BusinessID: id, Permissions: []authz.Permission{authz.PermContentCreate}})
+	at := time.Now().Add(time.Hour)
+	media := func(business uuid.UUID) string {
+		return store.PublicURL("businesses/" + business.String() + "/media/" + uuid.NewString() + ".png")
+	}
+	for _, url := range []string{media(uuid.New()), "https://external.example/photo.png"} {
+		_, err := svc.Schedule(ctx, id, "@own", "", []string{url}, at)
+		require.ErrorIs(t, err, domain.ErrForbidden)
+		require.Nil(t, repo.created)
+	}
+	_, err := svc.Schedule(ctx, id, "@own", "", []string{media(id)}, at)
+	require.NoError(t, err)
+	require.NotNil(t, repo.created)
 }

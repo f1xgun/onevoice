@@ -139,7 +139,7 @@ func (m *MockConversationRepository) ScopedConversationIDs(_ context.Context, _,
 
 // MongoConversationsCleanup stub —. Handler tests don't
 // exercise the hard-delete sweeper path so the no-op is sufficient.
-func (m *MockConversationRepository) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (m *MockConversationRepository) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 
@@ -170,7 +170,7 @@ func (m *MockPendingToolCallRepository) ListPendingByConversation(ctx context.Co
 	}
 	return nil, nil
 }
-func (m *MockPendingToolCallRepository) AtomicTransitionToResolving(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
+func (m *MockPendingToolCallRepository) AtomicResolve(_ context.Context, _ string, _ []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	return nil, domain.ErrBatchNotFound
 }
 func (m *MockPendingToolCallRepository) AtomicTransitionResolvingToResuming(ctx context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
@@ -186,13 +186,7 @@ func (m *MockPendingToolCallRepository) AtomicTransitionResolvingToResuming(ctx 
 	}
 	return nil, domain.ErrBatchNotFound
 }
-func (m *MockPendingToolCallRepository) ResetResolvingToPending(_ context.Context, _ string) error {
-	return nil
-}
 func (m *MockPendingToolCallRepository) AtomicTransitionResumingToResolving(_ context.Context, _ string) error {
-	return nil
-}
-func (m *MockPendingToolCallRepository) RecordDecisions(_ context.Context, _ string, _ []domain.PendingCall) error {
 	return nil
 }
 func (m *MockPendingToolCallRepository) MarkDispatched(_ context.Context, _, _ string) error {

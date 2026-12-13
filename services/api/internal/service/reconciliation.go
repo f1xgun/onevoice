@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -381,46 +380,6 @@ func (s *ReconciliationService) settleDriftDM(ctx context.Context, episode domai
 	return s.syncState.MarkDriftDMSettled(ctx, episode.SyncStateID, episode.EpisodeID)
 }
 
-func (s *ReconciliationService) privateDriftRecipient(ctx context.Context, businessID uuid.UUID) (chatID string, found bool, err error) {
-	integs, err := s.integRepo.ListByBusinessAndPlatform(ctx, businessID, a2a.AgentTelegram)
-	if err != nil {
-		return "", false, err
-	}
-	for _, integ := range integs {
-		if integ.Status != domain.IntegrationStatusActive {
-			continue
-		}
-		if id, ok := integ.Metadata["telegram_user_id"].(string); ok {
-			value := strings.TrimSpace(id)
-			parsed, err := strconv.ParseInt(value, 10, 64)
-			if err == nil && parsed > 0 {
-				return value, true, nil
-			}
-		}
-	}
-	return "", false, nil
-}
-
-func localizedDriftFields(fields []string, locale string) string {
-	labels := map[string][2]string{
-		platform.FieldTitle:       {"название", "name"},
-		platform.FieldDescription: {"описание", "description"},
-		platform.FieldWebsite:     {"сайт", "website"},
-		platform.FieldSchedule:    {"часы работы", "business hours"},
-	}
-	idx := 0
-	if locale == "en" {
-		idx = 1
-	}
-	out := make([]string, 0, len(fields))
-	for _, field := range fields {
-		if label, ok := labels[field]; ok {
-			out = append(out, label[idx])
-		}
-	}
-	return strings.Join(out, ", ")
-}
-
 // recordFailure applies the failure backoff + metric for a fetch that did not
 // yield a usable snapshot. authInvalid forces the maximum backoff — a revoked
 // token is only cleared by the write path's MarkTokenExpired (which drops the
@@ -439,7 +398,7 @@ func (s *ReconciliationService) recordFailure(ctx context.Context, row domain.Sy
 // agent owns the browser session), reading back only the schedule field.
 func (s *ReconciliationService) fetchRemote(ctx context.Context, b *domain.Business, integ domain.Integration) (platform.RemoteSnapshot, error) {
 	if integ.Platform == a2a.AgentYandexBusiness {
-		return s.fetchYandex(ctx, b)
+		return s.fetchYandex(ctx, b, integ.ExternalID)
 	}
 	f, ok := s.fetchers[integ.Platform]
 	if !ok {
@@ -451,12 +410,12 @@ func (s *ReconciliationService) fetchRemote(ctx context.Context, b *domain.Busin
 // fetchYandex dispatches the existing yandex_business__get_info tool over NATS
 // and maps the RPA agent's reply into a schedule-only snapshot (the only field
 // OneVoice writes to Yandex). No agent-side change is required.
-func (s *ReconciliationService) fetchYandex(ctx context.Context, b *domain.Business) (platform.RemoteSnapshot, error) {
+func (s *ReconciliationService) fetchYandex(ctx context.Context, b *domain.Business, externalID string) (platform.RemoteSnapshot, error) {
 	if s.nc == nil {
 		return platform.RemoteSnapshot{}, errors.New("reconcile: nats unavailable for yandex fetch")
 	}
 	resp, err := dispatchTool(ctx, s.nc, a2a.AgentYandexBusiness, tools.YandexBusinessGetInfo,
-		map[string]interface{}{}, b.ID.String(), reconcileFetchTimeout)
+		map[string]interface{}{"external_id": externalID}, b.ID.String(), reconcileFetchTimeout)
 	if err != nil {
 		return platform.RemoteSnapshot{}, err
 	}

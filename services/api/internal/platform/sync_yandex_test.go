@@ -158,6 +158,7 @@ func TestSyncBusiness_PublishesYandexHours(t *testing.T) {
 	assert.Equal(t, "tasks.yandex_business", pub.subject)
 	assert.Equal(t, tools.YandexBusinessUpdateHours, got.Tool)
 	assert.Equal(t, businessID.String(), got.BusinessID)
+	assert.Equal(t, "permalink-123", got.Args["external_id"])
 	hoursArg, ok := got.Args["hours"].(string)
 	require.True(t, ok, "args.hours must be a string")
 	assert.Contains(t, hoursArg, "monday", "hours JSON must contain English day keys for the agent")

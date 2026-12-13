@@ -42,20 +42,14 @@ func (stubReviewsRequester) RequestMsgWithContext(_ context.Context, _ *natslib.
 	return &natslib.Msg{Data: resp}, nil
 }
 
-// TestSyncOne_BulkUpsertErrorSurfaces proves a persistence failure is reported
-// instead of being swallowed as a clean sync. The Telegram agent acks its
-// GetUpdates offset before the API persists, so a BulkUpsert error that returns
-// nil silently loses the fetched reviews; syncOne must return the wrapped error.
-//
-// Fail-on-revert: drop the `return fmt.Errorf("bulk upsert reviews: %w", err)`
-// (back to logging only and falling through to `return nil`) and syncOne returns
-// nil even though BulkUpsert failed — the non-nil-error assertion fails.
+// A failed write must surface so a later tick can retry the same inbox.
 func TestSyncOne_BulkUpsertErrorSurfaces(t *testing.T) {
 	bulkErr := errors.New("mongo step-down: not primary")
 	repo := &fakeSyncReviewRepo{bulkUpsertErr: bulkErr}
 	s := &ReviewSyncer{nc: stubReviewsRequester{}, reviewRepo: repo}
 
-	err := s.syncOne(context.Background(), uuid.New(), a2a.AgentTelegram)
+	businessID := uuid.New()
+	err := s.syncOne(context.Background(), businessID, a2a.AgentTelegram)
 	if err == nil {
 		t.Fatal("syncOne returned nil despite BulkUpsert failing — a persistence failure must surface, not be reported as a clean sync")
 	}
@@ -64,6 +58,10 @@ func TestSyncOne_BulkUpsertErrorSurfaces(t *testing.T) {
 	}
 	if repo.bulkUpsertCalls != 1 {
 		t.Errorf("BulkUpsert calls = %d, want 1", repo.bulkUpsertCalls)
+	}
+	repo.bulkUpsertErr = nil
+	if err := s.syncOne(context.Background(), businessID, a2a.AgentTelegram); err != nil || repo.bulkUpsertCalls != 2 {
+		t.Fatalf("retry failed: calls=%d, err=%v", repo.bulkUpsertCalls, err)
 	}
 }
 

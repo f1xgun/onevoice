@@ -134,6 +134,7 @@ func (p *BrowserPool) acquireSharedSlot(ctx context.Context, sharedCookies strin
 // credential race it discards the fresh context and signals a retry via a nil
 // slot + nil error so the caller loops.
 func (p *BrowserPool) buildSharedSlot(sharedCookies, wantHash string) (*sharedSlot, error) {
+	generation := p.generation.Load()
 	bCtx, err := p.newContext()
 	if err != nil {
 		return nil, fmt.Errorf("playwright: new shared context: %w", err)
@@ -151,6 +152,11 @@ func (p *BrowserPool) buildSharedSlot(sharedCookies, wantHash string) (*sharedSl
 	}
 
 	p.sharedMu.Lock()
+	if generation != p.generation.Load() || p.closed.Load() {
+		p.sharedMu.Unlock()
+		clearAndClose(bCtx)
+		return nil, fmt.Errorf("browser closed during shared context creation")
+	}
 	if p.sharedCredHash != wantHash || len(p.sharedPool) >= p.sharedMaxSlotsOrDefault() {
 		p.sharedMu.Unlock()
 		clearAndClose(bCtx)

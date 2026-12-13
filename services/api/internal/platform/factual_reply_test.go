@@ -2,6 +2,7 @@ package platform
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -41,4 +42,38 @@ func TestFactualBusinessReplyUsesOnlyExactQuestionsAndRecordedFacts(t *testing.T
 	incomplete["schedule"] = incomplete["schedule"].([]map[string]interface{})[:6]
 	_, ok = FactualBusinessReply(&domain.Business{Settings: incomplete}, "какие у вас часы работы?")
 	require.False(t, ok)
+}
+
+func TestFactualBusinessReplySpecialDates(t *testing.T) {
+	now := time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		dates  any
+		answer bool
+	}{
+		{"today", []domain.SpecialDateHours{{Date: "2026-12-31", Closed: true}}, false},
+		{"tomorrow", []domain.SpecialDateHours{{Date: "2027-01-01", Open: "10:00", Close: "12:00"}}, false},
+		{"two days", []domain.SpecialDateHours{{Date: "2027-01-02", Closed: true}}, false},
+		{"past", []domain.SpecialDateHours{{Date: "2026-12-29", Closed: true}}, true},
+		{"future", []domain.SpecialDateHours{{Date: "2027-01-10", Closed: true}}, true},
+		{"empty", []domain.SpecialDateHours{}, true},
+		{"invalid date", []domain.SpecialDateHours{{Date: "2026-12-32", Closed: true}}, false},
+		{"malformed", "bad", false},
+		{"null", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &domain.Business{Address: "ул. Бажова, 68", Settings: scheduleSettings()}
+			b.Settings["specialDates"] = tc.dates
+			reply, ok := factualBusinessReplyAt(b, "График работы?", now)
+			require.Equal(t, tc.answer, ok)
+			if ok {
+				require.Contains(t, reply, "Пн 09:00–21:00")
+			} else {
+				require.Empty(t, reply)
+			}
+			address, ok := factualBusinessReplyAt(b, "Где вы находитесь?", now)
+			require.True(t, ok)
+			require.Contains(t, address, b.Address)
+		})
+	}
 }

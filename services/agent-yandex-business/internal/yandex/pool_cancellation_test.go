@@ -37,7 +37,7 @@ func TestBrowserPool_CancelQueuedPage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			browserContext := &cancellationContext{}
 			pc := &pooledContext{ctx: browserContext, credHash: credentialHash("[]")}
-			pool := &BrowserPool{browser: &struct{ playwright.Browser }{}, contexts: map[string]*pooledContext{"org": pc}, maxIdle: defaultMaxIdle}
+			pool := &BrowserPool{browser: &recoveryBrowser{connected: true}, contexts: map[string]*pooledContext{"org": pc}, maxIdle: defaultMaxIdle}
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			ownerDone := make(chan error, 1)

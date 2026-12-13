@@ -23,13 +23,17 @@ import (
 	"github.com/f1xgun/onevoice/pkg/natsauth"
 	"github.com/f1xgun/onevoice/services/api/internal/config"
 	"github.com/f1xgun/onevoice/services/api/internal/repository"
+	"github.com/f1xgun/onevoice/services/api/internal/service/chatturn"
 )
 
 // Operational timeouts for blocking pre-listen startup steps. See docs/api/wire-databases.md.
 const (
 	startupTimeout            = 30 * time.Second
 	startupSearchIndexTimeout = 60 * time.Second
-	orphanReconcileWindow     = 5 * time.Minute
+	orphanPreparingWindow     = 5 * time.Minute
+	orphanSweepInterval       = 2 * time.Minute
+	// A resuming batch may still be streaming for the entire chat budget.
+	orphanResolvingWindow = chatturn.StreamBudget + 2*time.Minute
 )
 
 // DBHandles aggregates the connections/primitives shared across repositories, services, and handlers.
@@ -236,7 +240,6 @@ func BootstrapDatabases(ctx context.Context, log *slog.Logger, cfg *config.Confi
 	}
 
 	h.PendingToolCallRepo = hitlstore.NewPendingToolCallRepository(h.Mongo)
-	go runOrphanReconcile(h.PendingToolCallRepo)
 
 	redisClient := goredis.NewClient(&goredis.Options{
 		Addr:     fmt.Sprintf("%s:%s", cfg.RedisHost, cfg.RedisPort),
@@ -386,22 +389,32 @@ func resolveKMSVersionMap(
 	return resolved, nil
 }
 
-// runOrphanReconcile sweeps stale pending_tool_calls batches after startup
-// (crash recovery): "preparing" rows orphaned in the Persist gap, and
-// "resolving" rows with no recorded verdicts orphaned between a RecordDecisions
-// failure and its compensating reset.
-func runOrphanReconcile(repo domain.PendingToolCallRepository) {
-	sweepCtx, sweepCancel := context.WithTimeout(context.Background(), startupTimeout)
+// RunOrphanReconcile repairs interrupted approvals at startup and on each tick.
+func RunOrphanReconcile(ctx context.Context, repo domain.PendingToolCallRepository) {
+	ticker := time.NewTicker(orphanSweepInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		reconcileOrphans(ctx, repo)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func reconcileOrphans(ctx context.Context, repo domain.PendingToolCallRepository) {
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, startupTimeout)
 	defer sweepCancel()
 
-	n, reconcileErr := repo.ReconcileOrphanPreparing(sweepCtx, orphanReconcileWindow)
+	n, reconcileErr := repo.ReconcileOrphanPreparing(sweepCtx, orphanPreparingWindow)
 	if reconcileErr != nil {
 		slog.ErrorContext(sweepCtx, "pending_tool_calls orphan reconcile failed", "error", reconcileErr)
 	} else if n > 0 {
 		slog.InfoContext(sweepCtx, "pending_tool_calls: reconciled orphan preparing batches", "count", n)
 	}
 
-	m, resolvingErr := repo.ReconcileOrphanResolving(sweepCtx, orphanReconcileWindow)
+	m, resolvingErr := repo.ReconcileOrphanResolving(sweepCtx, orphanResolvingWindow)
 	if resolvingErr != nil {
 		slog.ErrorContext(sweepCtx, "pending_tool_calls orphan resolving reconcile failed", "error", resolvingErr)
 		return

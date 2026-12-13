@@ -26,6 +26,25 @@ const (
 // StarsRating BEM class — e.g. `StarsRating_value_10` for 5★ (tenths scale).
 var yandexBEMStarsValueRe = regexp.MustCompile(`StarsRating_value_(\d+)`)
 
+var loadMoreSelectors = []string{
+	"[data-testid='load-more-reviews']",
+	"button:has-text('Показать ещё')",
+	"button:has-text('Ещё отзывы')",
+	"[class*='LoadMore'] button",
+}
+
+func clickLoadMoreReviews(page playwright.Page) bool {
+	for _, sel := range loadMoreSelectors {
+		btn := page.Locator(sel).First()
+		if visible, err := btn.IsVisible(); err == nil && visible {
+			if err := btn.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(uiPollTimeoutMs)}); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // GetReviews scrapes reviews from Yandex.Business reviews page.
 func (bb *BusinessBrowser) GetReviews(ctx context.Context, limit int) ([]map[string]interface{}, error) {
 	if limit <= 0 {
@@ -101,29 +120,10 @@ func (bb *BusinessBrowser) GetReviews(ctx context.Context, limit int) ([]map[str
 				break
 			}
 
-			loadMoreSelectors := []string{
-				"[data-testid='load-more-reviews']",
-				"button:has-text('Показать ещё')",
-				"button:has-text('Ещё отзывы')",
-				"[class*='LoadMore'] button",
-			}
-			clicked := false
-			for _, sel := range loadMoreSelectors {
-				btn := page.Locator(sel).First()
-				if err := btn.WaitFor(playwright.LocatorWaitForOptions{
-					Timeout: playwright.Float(uiPollTimeoutMs),
-					State:   playwright.WaitForSelectorStateVisible,
-				}); err == nil {
-					if err := btn.Click(); err == nil {
-						clicked = true
-						humanDelay()
-						break
-					}
-				}
-			}
-			if !clicked {
+			if !clickLoadMoreReviews(page) {
 				break
 			}
+			humanDelay()
 		}
 
 		if len(reviews) > limit {
@@ -187,6 +187,7 @@ func scrapeReviewCards(page playwright.Page) ([]map[string]interface{}, error) {
 		}
 		text := extractText(card, textSelectors, "")
 		review["text"] = text
+		review["reply"] = extractText(card, ownerResponseSelectors, "")
 
 		dateSelectors := []string{
 			".Review-Date",
@@ -223,10 +224,16 @@ func reviewExternalID(dataReviewID, author, dateText, bodyText string) string {
 // extractText tries multiple selectors on a parent locator and returns the first non-empty text.
 func extractText(parent playwright.Locator, selectors []string, fallback string) string {
 	for _, sel := range selectors {
-		loc := parent.Locator(sel).First()
-		text, err := loc.TextContent()
-		if err == nil && strings.TrimSpace(text) != "" {
-			return strings.TrimSpace(text)
+		// Optional nodes (especially replies) must not incur Playwright's
+		// default auto-wait for every missing selector on every card.
+		texts, err := parent.Locator(sel).AllTextContents()
+		if err != nil {
+			continue
+		}
+		for _, text := range texts {
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				return trimmed
+			}
 		}
 	}
 	return fallback

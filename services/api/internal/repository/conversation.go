@@ -255,17 +255,13 @@ func EnsureConversationIndexes(ctx context.Context, db *mongo.Database) error {
 	return nil
 }
 
-// MongoConversationsCleanup is the soft-delete sweeper for departing users.
-// Sets user_id=null, snapshots the original email, marks deleted_owner=true.
-// Documents themselves are NOT deleted — business-level history persists.
-func (r *conversationRepository) MongoConversationsCleanup(ctx context.Context, userID, originalEmail string) (int64, error) {
+// MongoConversationsCleanup preserves business history without the owner's ID or email.
+func (r *conversationRepository) MongoConversationsCleanup(ctx context.Context, userID string) (int64, error) {
 	filter := bson.M{"user_id": userID}
-	update := bson.M{"$set": bson.M{
-		"user_id":              nil,
-		"user_email_at_delete": originalEmail,
-		"deleted_owner":        true,
-		"updated_at":           time.Now(),
-	}}
+	update := bson.M{
+		"$set":   bson.M{"user_id": nil, "deleted_owner": true, "updated_at": time.Now()},
+		"$unset": bson.M{"user_email_at_delete": ""},
+	}
 	result, err := r.collection.UpdateMany(ctx, filter, update)
 	if err != nil {
 		return 0, fmt.Errorf("mongo conversations cleanup: %w", err)
@@ -288,8 +284,7 @@ func (r *conversationRepository) MongoConversationsCleanup(ctx context.Context, 
 // (VK builds "{post_id}_{comment_id}" from per-community ints), so two orgs can
 // share a (platform, external_id) — nulling both their business_ids would
 // collide on {null, platform, external_id} and an UpdateMany aborts at the first
-// E11000, leaving the org's reviews partly nulled (and the call is best-effort
-// post-PG-commit, so never retried → stranded). Reviews keep their business_id:
+// E11000, leaving the org's reviews partly nulled on every retry. Reviews keep their business_id:
 // a hard-deleted org has no live read path (every read filters on a live
 // business_id), so the value is dead weight, and the deleted_business marker
 // records the tombstone without touching the unique key.

@@ -167,34 +167,6 @@ func TestRenderBusinessDescription_UnknownTokenLiteral(t *testing.T) {
 	}
 }
 
-func TestUnknownDescriptionPlaceholders(t *testing.T) {
-	cases := []struct {
-		name string
-		tmpl string
-		want []string
-	}{
-		{"all known", "{name} {category} {address} {phone} {website} {hours} {description}", nil},
-		{"no tokens", "plain text, no braces", nil},
-		{"single unknown", "{name} {foo}", []string{"{foo}"}},
-		{"dedup + order", "{bar} {foo} {bar}", []string{"{bar}", "{foo}"}},
-		{"wrong case", "{Name}", []string{"{Name}"}},
-		{"empty braces", "{}", []string{"{}"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := UnknownDescriptionPlaceholders(tc.tmpl)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("got %v, want %v", got, tc.want)
-				}
-			}
-		})
-	}
-}
-
 // TestDescriptionPlaceholderValues_CoversAllowedSet guards against drift between
 // AllowedDescriptionPlaceholders and the field resolver: every allowed name must
 // resolve to a value pair the substituter can emit.

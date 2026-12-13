@@ -62,3 +62,31 @@ func TestScheduleQueueDoesNotAcknowledgeUnavailableOrFullQueue(t *testing.T) {
 	require.ErrorIs(t, runner.SyncSchedule(business), domain.ErrServiceUnavailable)
 	require.True(t, (<-runner.jobs).scheduleOnly)
 }
+
+func TestScheduleFromRenderedYandexHours(t *testing.T) {
+	raw, err := ScheduleFromYandexSnapshot("Пн–Пт 9:00–18:00, Сб 10:00-15:00")
+	require.NoError(t, err)
+	var days []scheduleDay
+	require.NoError(t, json.Unmarshal(raw, &days))
+	require.Len(t, days, 7)
+	for i, key := range dayOrder[:5] {
+		require.Equal(t, scheduleDay{Day: key, Open: "09:00", Close: "18:00"}, days[i])
+	}
+	require.Equal(t, scheduleDay{Day: "sat", Open: "10:00", Close: "15:00"}, days[5])
+	require.Equal(t, scheduleDay{Day: "sun", Closed: true}, days[6])
+	for _, equivalent := range []string{string(raw), "Пн-Пт 09:00-18:00, Сб 10:00-15:00, Вс выходной"} {
+		got, err := ScheduleFromYandexSnapshot(equivalent)
+		require.NoError(t, err)
+		require.Equal(t, raw, got)
+	}
+	allDay, err := ScheduleFromYandexSnapshot("Круглосуточно")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(allDay, &days))
+	for i, key := range dayOrder {
+		require.Equal(t, scheduleDay{Day: key, Open: "00:00", Close: "23:59"}, days[i])
+	}
+	for _, invalid := range []string{"", "Пн-Пт", "Сб-Пн 09:00-18:00", "Хх 09:00-18:00", "Пн 18:00-09:00", "Пн 09:00-25:00", "Пн 09:00-12:00, 13:00-17:00", "Пн-Пт 09:00-18:00, Пт выходной"} {
+		_, err := ScheduleFromYandexSnapshot(invalid)
+		require.Error(t, err, invalid)
+	}
+}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pashagolub/pgxmock/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,33 +140,37 @@ func TestGetActiveByPlatformExternal_Found(t *testing.T) {
 	ctx := context.Background()
 	otherBusiness := uuid.New()
 	platform := "telegram"
-	externalID := "@victimshop"
+	externalID := "@VictimShop"
 	integrationID := uuid.New()
 	now := time.Now()
 
 	repo, mockPool := newTestIntegrationRepo(t)
 
-	rows := pgxmock.NewRows([]string{
-		"id", "business_id", "platform", "status",
-		"encrypted_access_token", "encrypted_refresh_token", "encrypted_user_token",
-		"external_id", "metadata", "token_expires_at", "user_token_expires_at",
-		"created_at", "updated_at",
-		"wrapped_dek", "key_version", "encryption_key_fingerprint",
-	}).
-		AddRow(integrationID, otherBusiness, platform, "active",
+	rows := func() *pgxmock.Rows {
+		return pgxmock.NewRows(integrationColumns).AddRow(integrationID, otherBusiness, platform, "active",
 			[]byte("tok"), []byte(nil), []byte(nil),
 			externalID, map[string]interface{}{}, &now, (*time.Time)(nil),
 			now, now, []byte("dek"), ptrInt16(1), ptrString("fp"))
-
-	mockPool.ExpectQuery(`SELECT .+ FROM integrations WHERE`).
+	}
+	mockPool.ExpectQuery(`SELECT .+ FROM integrations WHERE .*LOWER\(.*external_id.*\) = LOWER\(`).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-		WillReturnRows(rows)
+		WillReturnRows(rows())
 
-	result, err := repo.GetActiveByPlatformExternal(ctx, platform, externalID)
+	result, err := repo.GetActiveByPlatformExternal(ctx, platform, "@victimshop")
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, otherBusiness, result.BusinessID)
 	assert.Equal(t, externalID, result.ExternalID)
+
+	// A second, differently cased legacy claim must not be hidden by LIMIT 1.
+	multiple := rows().AddRow(uuid.New(), uuid.New(), platform, "active",
+		[]byte("tok"), []byte(nil), []byte(nil),
+		"@victimshop", map[string]interface{}{}, &now, (*time.Time)(nil),
+		now, now, []byte("dek"), ptrInt16(1), ptrString("fp"))
+	mockPool.ExpectQuery(`SELECT .+ FROM integrations WHERE .*LIMIT 2`).
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(multiple)
+	_, err = repo.GetActiveByPlatformExternal(ctx, platform, "@victimshop")
+	require.ErrorIs(t, err, domain.ErrIntegrationClaimedByOtherTenant)
 
 	require.NoError(t, mockPool.ExpectationsWereMet())
 }
@@ -177,7 +182,7 @@ func TestGetActiveByPlatformExternal_NotFound(t *testing.T) {
 
 	mockPool.ExpectQuery(`SELECT .+ FROM integrations WHERE`).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-		WillReturnError(pgx.ErrNoRows)
+		WillReturnRows(pgxmock.NewRows(integrationColumns))
 
 	result, err := repo.GetActiveByPlatformExternal(ctx, "telegram", "@nobody")
 	assert.Nil(t, result)
@@ -701,4 +706,20 @@ func TestIntegrationRepo_UpdateExternalID_NotFound(t *testing.T) {
 	err := repo.UpdateExternalID(ctx, id, "ext")
 	require.ErrorIs(t, err, domain.ErrIntegrationNotFound)
 	require.NoError(t, mockPool.ExpectationsWereMet())
+}
+
+func TestTelegramConcurrentClaimConflict(t *testing.T) {
+	repo, pool := newTestIntegrationRepo(t)
+	conflict := &pgconn.PgError{Code: "23505", ConstraintName: "uq_active_telegram_channel"}
+	args := make([]any, 16)
+	for i := range args {
+		args[i] = pgxmock.AnyArg()
+	}
+	pool.ExpectExec("INSERT INTO integrations").WithArgs(args...).WillReturnError(conflict)
+	pool.ExpectExec("UPDATE integrations").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnError(conflict)
+	ctx := context.Background()
+	id := uuid.New()
+	require.ErrorIs(t, repo.Create(ctx, &domain.Integration{ID: id, Platform: "telegram", ExternalID: "-100123"}), domain.ErrIntegrationClaimedByOtherTenant)
+	require.ErrorIs(t, repo.UpdateExternalID(ctx, id, "-100123"), domain.ErrIntegrationClaimedByOtherTenant)
+	require.NoError(t, pool.ExpectationsWereMet())
 }

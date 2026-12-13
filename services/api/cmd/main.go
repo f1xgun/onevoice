@@ -89,6 +89,7 @@ func run(log *slog.Logger, cfg *config.Config) error {
 
 	var workers sync.WaitGroup
 	var verificationWorkers sync.WaitGroup
+	goWorker(&workers, func() { wire.RunOrphanReconcile(ctx, handles.PendingToolCallRepo) })
 	svcs.StartPostScheduler(ctx, &workers, log)
 	if svcs.TaskVerification != nil {
 		svcs.TaskVerification.Start(ctx, 2, &verificationWorkers)
@@ -240,7 +241,6 @@ func runServers(ctx context.Context, log *slog.Logger, cfg *config.Config, handl
 	svcs.StartReviewSyncer(ctx, workers, log, cfg.ReviewSyncInterval)
 	svcs.StartReconciler(ctx, workers, log, cfg.SyncReconcileEnabled, cfg.SyncReconcilePollInterval)
 	svcs.StartCreditGrant(ctx, workers, log, cfg.CreditGrantEnabled, cfg.CreditGrantPollInterval)
-	svcs.StartPresenceHealthSnapshot(ctx, workers, log, cfg.PresenceHealthSnapshotEnabled, cfg.PresenceHealthSnapshotPollInterval)
 	svcs.StartWeeklyValueRecap(ctx, workers, log, handles.PG, cfg.WeeklyValueRecapEnabled, cfg.WeeklyValueRecapPollInterval)
 	svcs.StartConnectionHealth(ctx, workers, log, cfg.ConnectionHealthEnabled, cfg.ConnectionHealthPollInterval)
 	svcs.StartProductMetrics(ctx, workers, log)

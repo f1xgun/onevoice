@@ -3,6 +3,7 @@ package orchestratorclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -419,5 +420,17 @@ func TestStreamSSE_ClientGone_StopsWritesButDrainsUpstream(t *testing.T) {
 	writtenLines := strings.Count(rec.body.String(), "data: ")
 	if writtenLines >= totalFrames {
 		t.Errorf("writer received %d frames, expected at least one suppressed under clientGone", writtenLines)
+	}
+}
+
+func TestDraftReplyStatusError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bad review", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, srv.Client()).DraftReply(context.Background(), DraftReplyRequest{})
+	var status *HTTPStatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || status.Message != "bad review" {
+		t.Fatalf("unexpected status error: %v", err)
 	}
 }

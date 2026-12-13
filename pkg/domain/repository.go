@@ -372,12 +372,12 @@ type ConversationRepository interface {
 	BumpLastMessageAt(ctx context.Context, id string, ts time.Time) error
 	SearchTitles(ctx context.Context, businessID, userID, query string, projectID *string, limit int) ([]ConversationTitleHit, []string, error)
 	ScopedConversationIDs(ctx context.Context, businessID, userID string, projectID *string) ([]string, error)
-	// MongoConversationsCleanup is best-effort post-PG-TX — PG is source of truth.
-	MongoConversationsCleanup(ctx context.Context, userID string, originalEmail string) (int64, error)
+	// MongoConversationsCleanup detaches the owner before the PG delete commits.
+	MongoConversationsCleanup(ctx context.Context, userID string) (int64, error)
 	// MongoBusinessCleanup flags conversations/posts/agent_tasks/reviews scoped
 	// to a hard-deleted organization (and nulls business_id on
 	// conversations/posts/agent_tasks; reviews keep it to avoid colliding on
-	// their unique key). Best-effort post-PG-TX — PG is source of truth.
+	// their unique key). Failures leave the PG deletion pending for retry.
 	MongoBusinessCleanup(ctx context.Context, businessID string, originalName string) (int64, error)
 }
 
@@ -503,29 +503,22 @@ type ReviewRepository interface {
 	// review bodies. The interval is half-open [from, to).
 	AggregateDelegationMetrics(ctx context.Context, businessID string, from, to time.Time) ([]ReviewDelegationWeek, error)
 
-	// ListForRatingStats returns every review for businessID projected to the
-	// rating-aggregate fields only (rating, reply_status, created_at,
-	// replied_at). Like ListForSLA it NEVER reads author_name, text, or
-	// reply_text, so no personal data leaves the collection on this path — the
-	// projection is PDn-safe by construction, mirroring the orchestrator's
-	// reviewstats read. It differs from ListForSLA only in also carrying rating,
-	// which the presence-health rating/coverage sub-scores need. Used by the
-	// read-only GET /businesses/{id}/presence-health aggregate endpoint.
-	ListForRatingStats(ctx context.Context, businessID string) ([]Review, error)
-
-	// ListPendingWithoutDraft excludes status="generating" so concurrent passes don't double-call the LLM.
+	// ListPendingWithoutDraft excludes active claims and permanent failures.
 	ListPendingWithoutDraft(ctx context.Context, businessID, platform string, limit int) ([]Review, error)
 
 	ListRepliedExamples(ctx context.Context, businessID, platform string, limit int) ([]Review, error)
 
 	// ClaimDraftForGenerating atomically transitions a review to
 	// status="generating" only if its draft_status is currently absent, empty,
-	// or "failed" (the predicate ListPendingWithoutDraft selects on). It returns
+	// "failed", or a stale "generating" claim. It returns
 	// claimed=true when this caller won the row and may proceed to the LLM;
 	// claimed=false means another concurrent pass already claimed it, so the
 	// caller must skip the review (no orchestrator call). This compare-and-swap
 	// is what stops two overlapping sync passes from drafting one review twice.
 	ClaimDraftForGenerating(ctx context.Context, id string) (claimed bool, err error)
+
+	// FailDraftPermanently records a failed draft that needs a manual retry.
+	FailDraftPermanently(ctx context.Context, id, message string) error
 
 	// UpdateDraft writes draft_* atomically; the ready/failed transitions persist
 	// the outcome after the LLM call. needsReview is persisted alongside a "ready"
@@ -545,6 +538,7 @@ type ReviewDelegationWeek struct {
 
 // PostRepository persists platform posts.
 type PostRepository interface {
+	RecoverStaleProcessing(ctx context.Context, cutoff time.Time) (int64, error)
 	ClaimDue(ctx context.Context, now time.Time) (*Post, error)
 	UpdateScheduled(ctx context.Context, businessID, id string, at *time.Time, content *string, status string) (bool, error)
 	ReconcileMutation(ctx context.Context, businessID, platform, externalID, postID, status string, content *string) error
@@ -557,6 +551,7 @@ type PostRepository interface {
 
 // AgentTaskRepository persists agent task state.
 type AgentTaskRepository interface {
+	ClaimForRetry(ctx context.Context, businessID, taskID string) error
 	Create(ctx context.Context, task *AgentTask) error
 	Update(ctx context.Context, task *AgentTask) error
 	GetByID(ctx context.Context, businessID, taskID string) (*AgentTask, error)
@@ -590,6 +585,7 @@ type PendingToolCallBatch struct {
 	IterationIdx      int           `bson:"iteration_idx"`
 	CreatedAt         time.Time     `bson:"created_at"`
 	UpdatedAt         time.Time     `bson:"updated_at"`
+	ResolvedAt        time.Time     `bson:"resolved_at,omitempty"`
 	// omitempty keeps a zero ExpiresAt out of the marshaled doc so preparing
 	// rows carry no expires_at and stay invisible to the TTL sweep until the
 	// promotion UpdateOne sets it explicitly via $set.
@@ -626,17 +622,13 @@ type PendingToolCallRepository interface {
 	Persist(ctx context.Context, b *PendingToolCallBatch) error
 	GetByBatchID(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
 	ListPendingByConversation(ctx context.Context, conversationID string) ([]*PendingToolCallBatch, error)
-	// AtomicTransitionToResolving uses findOneAndUpdate{_id, status:"pending"} for exactly-one-wins.
-	AtomicTransitionToResolving(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
+	// AtomicResolve records all verdicts and claims a pending batch in one write.
+	AtomicResolve(ctx context.Context, batchID string, calls []PendingCall) (*PendingToolCallBatch, error)
 	// AtomicTransitionResolvingToResuming uses findOneAndUpdate{_id, status:"resolving"}
 	// to serialize the post-approval resume continuation: at most one /resume
 	// claims the batch and runs the billed LLM step. Concurrent callers see
 	// ErrBatchNotResolving. Returns ErrBatchNotFound when the _id is missing.
 	AtomicTransitionResolvingToResuming(ctx context.Context, batchID string) (*PendingToolCallBatch, error)
-	// ResetResolvingToPending compensates a RecordDecisions failure that lands
-	// after a successful transition: it flips status resolving→pending only while
-	// no verdicts were recorded, so a retried resolve can win the transition again.
-	ResetResolvingToPending(ctx context.Context, batchID string) error
 	// AtomicTransitionResumingToResolving compensates a resume that claimed the
 	// batch (resolving→resuming) but failed to open the orchestrator stream, so
 	// the approved tool never dispatched: it flips status resuming→resolving so a
@@ -644,15 +636,11 @@ type PendingToolCallRepository interface {
 	// approved tool. It is a no-op once the resume progressed past "resuming".
 	// Returns ErrBatchNotFound when the _id is missing.
 	AtomicTransitionResumingToResolving(ctx context.Context, batchID string) error
-	RecordDecisions(ctx context.Context, batchID string, calls []PendingCall) error
 	MarkDispatched(ctx context.Context, batchID, callID string) error
 	MarkResolved(ctx context.Context, batchID string) error
 	MarkExpired(ctx context.Context, batchID string) error
 	ReconcileOrphanPreparing(ctx context.Context, olderThan time.Duration) (int64, error)
-	// ReconcileOrphanResolving heals batches stranded in status="resolving" with
-	// no recorded verdicts after a crash between a RecordDecisions failure and
-	// the compensating reset. olderThan gates it off a legitimately in-flight
-	// resolve, which holds "resolving" only momentarily.
+	// ReconcileOrphanResolving repairs legacy verdict-less claims and interrupted resumes.
 	ReconcileOrphanResolving(ctx context.Context, olderThan time.Duration) (int64, error)
 	// DeleteByConversationIDs hard-deletes every batch whose conversation_id is in
 	// ids and returns the number removed. Used by the project/conversation

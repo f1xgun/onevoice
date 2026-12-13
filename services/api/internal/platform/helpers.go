@@ -3,7 +3,6 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -82,18 +81,10 @@ func ReviewAutopilotFromSettings(settings map[string]interface{}) ReviewAutopilo
 	return cfg
 }
 
-// AllowedDescriptionPlaceholders lists the placeholder tokens a description
-// template may contain, in canonical order. It is the single source of truth
-// shared by the write-path validator and the render substitution, so the two
-// can never drift.
+// AllowedDescriptionPlaceholders lists the tokens supported by the renderer.
 var AllowedDescriptionPlaceholders = []string{
 	"name", "category", "address", "phone", "website", "hours", "description",
 }
-
-// descriptionPlaceholderRE matches single-brace placeholder tokens like {name}.
-// It captures any brace group with no nested braces so the write-path validator
-// can reject tokens outside AllowedDescriptionPlaceholders.
-var descriptionPlaceholderRE = regexp.MustCompile(`\{[^{}]*\}`)
 
 // renderBusinessDescription composes the platform description for b, truncated
 // to maxRunes. When the business has a non-empty descriptionTemplate override
@@ -151,9 +142,7 @@ func VoiceProfileFromSettings(settings map[string]interface{}) string {
 // substitutePlaceholders replaces every allowed {placeholder} in tmpl with the
 // business field it maps to. A field with no value (including a nil website)
 // renders as an empty string. Tokens outside AllowedDescriptionPlaceholders are
-// left untouched; the write path rejects them so a stored template never
-// contains one. Values are inserted as plain text — the platform description
-// APIs send no parse_mode, so no markup can be injected.
+// left untouched. Values are inserted as plain text.
 func substitutePlaceholders(tmpl string, b *domain.Business) string {
 	values := descriptionPlaceholderValues(b)
 	pairs := make([]string, 0, len(AllowedDescriptionPlaceholders)*2)
@@ -180,29 +169,6 @@ func descriptionPlaceholderValues(b *domain.Business) map[string]string {
 		"hours":       formatScheduleCompact(b.Settings),
 		"description": b.Description,
 	}
-}
-
-// UnknownDescriptionPlaceholders returns the brace tokens in tmpl that are not
-// in AllowedDescriptionPlaceholders, de-duplicated in first-appearance order.
-// An empty result means every placeholder is renderable.
-func UnknownDescriptionPlaceholders(tmpl string) []string {
-	allowed := make(map[string]struct{}, len(AllowedDescriptionPlaceholders))
-	for _, p := range AllowedDescriptionPlaceholders {
-		allowed["{"+p+"}"] = struct{}{}
-	}
-	var unknown []string
-	seen := make(map[string]struct{})
-	for _, tok := range descriptionPlaceholderRE.FindAllString(tmpl, -1) {
-		if _, ok := allowed[tok]; ok {
-			continue
-		}
-		if _, dup := seen[tok]; dup {
-			continue
-		}
-		seen[tok] = struct{}{}
-		unknown = append(unknown, tok)
-	}
-	return unknown
 }
 
 // truncateRunes clamps s to at most maxRunes runes, replacing the trailing rune

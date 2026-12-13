@@ -250,3 +250,90 @@ func TestRetryReply_SoftDeletedBusinessBlocksDispatch(t *testing.T) {
 	require.Zero(t, nc.calls, "a soft-deleted business must not re-dispatch a reply to the platform")
 	require.Zero(t, repo.updateReplies, "a soft-deleted business must not persist a retry outcome")
 }
+
+func TestReply_ClaimConflictDoesNotDispatch(t *testing.T) {
+	biz := uuid.New()
+	review := failedTelegramReview(biz)
+	repo := &stubReviewRepo{review: review, claimErr: domain.ErrReviewAlreadyAnswered}
+	nc := &capturingRequester{}
+	svc := &reviewService{repo: repo, nc: nc, dispatchTimeout: time.Second}
+	require.ErrorIs(t, svc.Reply(context.Background(), biz, review.ID, "another"), domain.ErrReviewAlreadyAnswered)
+	require.ErrorIs(t, svc.RetryReply(context.Background(), biz, review.ID), domain.ErrReviewAlreadyAnswered)
+	require.Zero(t, nc.calls)
+	require.Zero(t, repo.updateReplies)
+}
+
+func TestReply_EditedPayloadGetsDistinctStableKey(t *testing.T) {
+	for _, old := range []string{"", "batch-1-call-1"} {
+		biz := uuid.New()
+		review := failedTelegramReview(biz)
+		review.DispatchApprovalID = old
+		repo := &stubReviewRepo{review: review}
+		nc := &failingRequester{}
+		svc := &reviewService{repo: repo, nc: nc, dispatchTimeout: time.Second}
+		require.Error(t, svc.Reply(context.Background(), biz, review.ID, "edited"))
+		key := nc.last.ApprovalID
+		require.NotEmpty(t, key)
+		require.NotEqual(t, "review-reply-"+review.ID, key)
+		require.NotEqual(t, old, key)
+		require.Equal(t, key, review.DispatchApprovalID)
+		retry := &capturingRequester{}
+		svc.nc = retry
+		require.NoError(t, svc.RetryReply(context.Background(), biz, review.ID))
+		require.Equal(t, key, retry.last.ApprovalID)
+		require.Equal(t, "edited", retry.last.Args["text"])
+		require.Equal(t, 2, repo.updateReplies)
+	}
+}
+
+func TestReply_SkippedAllowsManualBlocksAutopilot(t *testing.T) {
+	biz := uuid.New()
+	skipped := &domain.Review{
+		ID:          "rev-skipped",
+		BusinessID:  biz.String(),
+		Platform:    a2a.AgentTelegram,
+		ExternalID:  "-1001_5",
+		ReplyStatus: domain.ReviewReplyStatusSkipped,
+		PlatformMeta: map[string]interface{}{
+			"chat_id":    int64(-1001),
+			"message_id": int64(5),
+		},
+	}
+	repo := &stubReviewRepo{review: skipped}
+	nc := &capturingRequester{}
+	svc := &reviewService{repo: repo, nc: nc, dispatchTimeout: time.Second}
+
+	// Autopilot must still refuse skipped reviews.
+	err := svc.Reply(withAutoPublishSignal(context.Background()), biz, skipped.ID, "auto thanks")
+	require.ErrorIs(t, err, domain.ErrReviewAlreadyAnswered)
+	require.Zero(t, nc.calls)
+
+	// Explicit operator manual reply after Skip must remain allowed.
+	require.NoError(t, svc.Reply(context.Background(), biz, skipped.ID, "manual thanks"))
+	require.Equal(t, 1, nc.calls)
+	require.Equal(t, domain.ReviewReplyStatusReplied, skipped.ReplyStatus)
+	require.Equal(t, "manual thanks", skipped.ReplyText)
+}
+
+func TestRetryReply_ReclaimsStalePublishingAndConflictsFresh(t *testing.T) {
+	biz := uuid.New()
+	publishing := failedTelegramReview(biz)
+	publishing.ReplyStatus = domain.ReviewReplyStatusPublishing
+	publishing.DispatchApprovalID = "review-reply-orig"
+
+	// Fresh publishing fails claim with ErrReviewAlreadyAnswered (not ErrReviewReplyNotRetryable).
+	freshRepo := &stubReviewRepo{review: publishing, claimErr: domain.ErrReviewAlreadyAnswered}
+	freshNC := &capturingRequester{}
+	freshSvc := &reviewService{repo: freshRepo, nc: freshNC, dispatchTimeout: time.Second}
+	require.ErrorIs(t, freshSvc.RetryReply(context.Background(), biz, publishing.ID), domain.ErrReviewAlreadyAnswered)
+	require.Zero(t, freshNC.calls)
+
+	// Stale publishing reclaims and replays with the exact persisted approval ID.
+	staleRepo := &stubReviewRepo{review: publishing}
+	staleNC := &capturingRequester{}
+	staleSvc := &reviewService{repo: staleRepo, nc: staleNC, dispatchTimeout: time.Second}
+	require.NoError(t, staleSvc.RetryReply(context.Background(), biz, publishing.ID))
+	require.Equal(t, 1, staleNC.calls)
+	require.Equal(t, "review-reply-orig", staleNC.last.ApprovalID)
+	require.Equal(t, domain.ReviewReplyStatusReplied, publishing.ReplyStatus)
+}

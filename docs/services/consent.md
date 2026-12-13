@@ -8,7 +8,7 @@
 |---|---|---|
 | `RecordRegistrationConsents` | `UserService.Register` | Runs inside the caller's tx — does NOT open its own |
 | `ReConsent` | `POST /auth/consents` handler | Opens its own pgx tx, validates versions, UPSERTs, audits, commits |
-| `WithdrawPDN` | `POST /users/me/consents/pdn/withdraw` handler | Calls `AccountDeletionService.RequestDeletion` first (its own tx), then opens a second tx for `MarkWithdrawn` + audit |
+| `WithdrawPDN` | `POST /users/me/consents/pdn/withdraw` handler | Commits the deletion request, withdrawal and consent audit in one transaction |
 | `DiffAgainstCurrent` | `/auth/me` | Read-only; returns nil when no diffs |
 
 ## Version tracking
@@ -38,14 +38,14 @@ Empty `policies` slice fails fast with `ErrConsentMissing` before opening the tx
 
 ## PDN withdrawal — `WithdrawPDN`
 
-Trigger order is load-bearing:
+The service opens one READ COMMITTED transaction. It calls
+`AccountDeletionService.RequestDeletionInTx` with an empty password and
+`reason="consent_withdrawn"`, then marks the PDN consent withdrawn and
+writes `LogConsentWithdrawnTx`. Failure at any step rolls back the user
+update, invitation revocations, outbox entries, consent and audit together.
 
-1. **`AccountDeletionService.RequestDeletion(userID, "", ip, userAgent, "consent_withdrawn")`** — empty password skips the password-check (the consent-withdrawal flow is its own authentication path). Runs in its own tx inside the deletion service.
-2. **`pool.BeginTx` → `consents.MarkWithdrawn` (purpose=pdn) → `audit.LogConsentWithdrawnTx` → `tx.Commit`** — sets `user_consents.withdrawn_at = NOW()` for the pdn row and writes the audit row in the SAME tx.
-
-`ErrDeletionAlreadyPending` surfaces unchanged from step 1 so the handler returns 423 Locked.
-
-The two-tx split is intentional: account deletion has its own atomic invariants (refresh-token revocation, deletion warning enqueue) that must commit independently of the consent row. If the deletion succeeds but the withdrawn-at write fails, the user is already on the deletion track — the consent row's withdrawn_at flag becomes irrelevant once the user record is hard-deleted at T+7d.
+`LogDeletionRequested` runs after commit. A sole-owner refusal is logged
+after rollback. `ErrDeletionAlreadyPending` still maps to HTTP 423.
 
 ## Re-consent prompts — `DiffAgainstCurrent`
 

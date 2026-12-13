@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/f1xgun/onevoice/pkg/audit"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -44,7 +43,7 @@ type ConsentRepo interface {
 
 // AccountDeletionForConsent is the *AccountDeletionService slice WithdrawPDN needs.
 type AccountDeletionForConsent interface {
-	RequestDeletion(ctx context.Context, userID uuid.UUID, password, clientIP, userAgent, reason string) error
+	RequestDeletionInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, password, reason string) error
 }
 
 // CurrentVersionFunc returns the build's (version, sha256) for a policy slug.
@@ -52,7 +51,7 @@ type CurrentVersionFunc func(slug legalconfig.PolicySlug) (version, sha256 strin
 
 // ConsentService orchestrates the three consent flows. See docs/services/consent.md.
 type ConsentService struct {
-	pool            *pgxpool.Pool
+	pool            PgxBeginner
 	consents        ConsentRepo
 	accountDeletion AccountDeletionForConsent
 	auditLog        audit.Logger
@@ -61,7 +60,7 @@ type ConsentService struct {
 
 // NewConsentService constructs the ConsentService; all deps must be non-nil.
 func NewConsentService(
-	pool *pgxpool.Pool,
+	pool PgxBeginner,
 	consents ConsentRepo,
 	accountDeletion AccountDeletionForConsent,
 	auditLogger audit.Logger,
@@ -149,30 +148,22 @@ func (s *ConsentService) ReConsent(ctx context.Context, userID uuid.UUID, ip, us
 	return nil
 }
 
-// WithdrawPDN handles POST /users/me/consents/pdn/withdraw — deletion + mark + audit (two tx).
-// See docs/services/consent.md.
+// WithdrawPDN commits the deletion request, consent withdrawal and consent audit together.
 func (s *ConsentService) WithdrawPDN(ctx context.Context, userID uuid.UUID, ip, userAgent string) error {
-	if err := s.accountDeletion.RequestDeletion(ctx, userID, "", ip, userAgent, "consent_withdrawn"); err != nil {
-		return err
-	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("withdraw_pdn begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := s.consents.MarkWithdrawn(ctx, tx, userID, string(legalconfig.PolicyPDN)); err != nil {
-		return fmt.Errorf("withdraw_pdn mark: %w", err)
-	}
-	if err := audit.LogConsentWithdrawnTx(ctx, tx, userID, string(legalconfig.PolicyPDN), ip, userAgent); err != nil {
-		return fmt.Errorf("withdraw_pdn audit: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("withdraw_pdn commit: %w", err)
-	}
-	return nil
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if err := s.accountDeletion.RequestDeletionInTx(ctx, tx, userID, "", "consent_withdrawn"); err != nil {
+			return err
+		}
+		if err := s.consents.MarkWithdrawn(ctx, tx, userID, string(legalconfig.PolicyPDN)); err != nil {
+			return fmt.Errorf("withdraw_pdn mark: %w", err)
+		}
+		if err := audit.LogConsentWithdrawnTx(ctx, tx, userID, string(legalconfig.PolicyPDN), ip, userAgent); err != nil {
+			return fmt.Errorf("withdraw_pdn audit: %w", err)
+		}
+		return nil
+	})
+	auditDeletionResult(ctx, s.auditLog, userID, ip, userAgent, err)
+	return err
 }
 
 // DiffAgainstCurrent returns PolicyDiff entries for stale slugs (missing = diff, withdrawn = skip).

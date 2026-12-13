@@ -119,24 +119,24 @@ func TestIntegrationValueTelemetry_OnlyAfterCreate(t *testing.T) {
 	}
 }
 
-func TestReviewValueTelemetry_RequiresDispatchAndBothPersistenceWrites(t *testing.T) {
+func TestReviewValueTelemetry_RequiresClaimDispatchAndPersistence(t *testing.T) {
 	businessID := uuid.New()
 	for _, tt := range []struct {
-		name          string
-		requester     natsRequester
-		dispatchedErr error
-		updateErr     error
-		wantEvent     bool
+		name      string
+		requester natsRequester
+		claimErr  error
+		updateErr error
+		wantEvent bool
 	}{
 		{name: "success", requester: &capturingRequester{}, wantEvent: true},
 		{name: "dispatch failed", requester: &failingRequester{}},
-		{name: "dispatch persistence failed", requester: &capturingRequester{}, dispatchedErr: errors.New("mongo failed")},
+		{name: "publication claim failed", requester: &capturingRequester{}, claimErr: errors.New("mongo failed")},
 		{name: "final persistence failed", requester: &capturingRequester{}, updateErr: errors.New("mongo failed")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			review := failedTelegramReview(businessID)
 			review.ReplyStatus, review.ReplyText = domain.ReviewReplyStatusPending, ""
-			repo := &stubReviewRepo{review: review, dispatchedReplyErr: tt.dispatchedErr, updateReplyErr: tt.updateErr}
+			repo := &stubReviewRepo{review: review, claimErr: tt.claimErr, updateReplyErr: tt.updateErr}
 			sink := &capturedValueEvents{}
 			svc := &reviewService{repo: repo, nc: tt.requester, dispatchTimeout: time.Second, valueTelemetry: sink}
 			gotErr := svc.Reply(context.Background(), businessID, review.ID, "reply")

@@ -97,3 +97,43 @@ func TestPostScheduleRescheduleAndCancelBeforeClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, claimed, "VK scheduling stays platform-held")
 }
+
+func TestPostScheduleRecoveryUsesClaimTimeAndNeverResends(t *testing.T) {
+	repo := scheduleTestRepository(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	past := now.Add(-time.Hour)
+	post := &domain.Post{BusinessID: uuid.NewString(), Status: "scheduled", ScheduledAt: &past, PlatformResults: map[string]domain.PlatformResult{"telegram": {ExternalID: "@own", Status: "scheduled"}}}
+	require.NoError(t, repo.Create(ctx, post))
+	claimed, err := repo.ClaimDue(ctx, now)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.Equal(t, &now, claimed.ClaimedAt)
+	legacy := *post
+	legacy.ID, legacy.Status, legacy.OperationID = "legacy", "processing", "old"
+	require.NoError(t, repo.Create(ctx, &legacy))
+	editing := legacy
+	editing.ID = "editing"
+	editing.PlatformResults = map[string]domain.PlatformResult{"telegram": {ExternalID: "@own", PostID: "42", Status: "published"}}
+	require.NoError(t, repo.Create(ctx, &editing))
+	count, err := repo.RecoverStaleProcessing(ctx, now.Add(-5*time.Minute))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	current, err := repo.GetByID(ctx, post.ID)
+	require.NoError(t, err)
+	require.Equal(t, "processing", current.Status)
+	count, err = repo.RecoverStaleProcessing(ctx, now.Add(time.Minute))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	for _, id := range []string{post.ID, legacy.ID} {
+		saved, err := repo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, "uncertain", saved.Status)
+		require.Equal(t, "uncertain", saved.PlatformResults["telegram"].Status)
+		require.Equal(t, "publishing interrupted before confirmation", saved.PlatformResults["telegram"].Error)
+	}
+	require.ErrorIs(t, repo.CompleteOperation(ctx, claimed, claimed.OperationID), domain.ErrPostConflict)
+	next, err := repo.ClaimDue(ctx, now.Add(time.Hour))
+	require.NoError(t, err)
+	require.Nil(t, next)
+}

@@ -118,7 +118,7 @@ func (r *titlerConvRepo) ScopedConversationIDs(_ context.Context, _, _ string, _
 }
 
 // MongoConversationsCleanup stub —.
-func (r *titlerConvRepo) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (r *titlerConvRepo) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 

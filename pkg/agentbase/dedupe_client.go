@@ -26,23 +26,32 @@ const dedupePingTimeout = 2 * time.Second
 // boot. This matches the pre-extraction behavior of newDedupeClient that was
 // duplicated 4× across services/agent-*/cmd/main.go.
 func NewDedupeClient(redisURL string) *hitldedupe.DedupeClient {
+	rdb := NewRedisClient(redisURL)
+	if rdb == nil {
+		return nil
+	}
+	return hitldedupe.New(rdb)
+}
+
+// NewRedisClient opens one pool for optional agent features. The caller owns it.
+func NewRedisClient(redisURL string) *redis.Client {
 	if redisURL == "" {
-		slog.Warn("REDIS_URL empty; HITL dedupe disabled")
+		slog.Warn("REDIS_URL empty; Redis unavailable")
 		return nil
 	}
 	opts, err := redis.ParseURL(redisURL)
 	if err != nil {
-		slog.Warn("REDIS_URL parse failed; HITL dedupe disabled", "error", err)
+		slog.Warn("REDIS_URL parse failed; Redis unavailable")
 		return nil
 	}
 	rdb := redis.NewClient(opts)
 	pingCtx, cancel := context.WithTimeout(context.Background(), dedupePingTimeout)
 	defer cancel()
 	if err := rdb.Ping(pingCtx).Err(); err != nil {
-		slog.Warn("Redis ping failed; HITL dedupe disabled", "error", err)
+		slog.Warn("Redis ping failed; Redis unavailable", "error", err)
 		_ = rdb.Close()
 		return nil
 	}
-	slog.Info("HITL dedupe enabled", "redis_url", redactConnURL(redisURL))
-	return hitldedupe.New(rdb)
+	slog.Info("Redis connected", "redis_url", redactConnURL(redisURL))
+	return rdb
 }

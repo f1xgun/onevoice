@@ -378,7 +378,7 @@ func TestPendingToolCall_GetByBatchID_NotFound(t *testing.T) {
 	assert.True(t, errors.Is(err, domain.ErrBatchNotFound), "want ErrBatchNotFound, got %v", err)
 }
 
-func TestPendingToolCall_AtomicTransitionToResolving_Happy(t *testing.T) {
+func TestPendingToolCall_AtomicResolve_Happy(t *testing.T) {
 	db := setupPendingToolCallDB(t, "atomic_happy")
 	ctx := context.Background()
 	require.NoError(t, hitlstore.EnsurePendingToolCallsIndexes(ctx, db))
@@ -397,17 +397,20 @@ func TestPendingToolCall_AtomicTransitionToResolving_Happy(t *testing.T) {
 		ExpiresAt:      now.Add(24 * time.Hour),
 	})
 
-	got, err := repo.AtomicTransitionToResolving(ctx, "batch-happy")
+	got, err := repo.AtomicResolve(ctx, "batch-happy", []domain.PendingCall{{CallID: "c1", Verdict: "approve"}})
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "resolving", got.Status)
+	require.Len(t, got.Calls, 1)
+	require.Equal(t, "approve", got.Calls[0].Verdict)
+	require.False(t, got.ResolvedAt.IsZero())
 
 	var raw bson.M
 	require.NoError(t, db.Collection("pending_tool_calls").FindOne(ctx, bson.M{"_id": "batch-happy"}).Decode(&raw))
 	assert.Equal(t, "resolving", raw["status"])
 }
 
-func TestPendingToolCall_AtomicTransitionToResolving_AlreadyResolved_Returns_ErrBatchNotPending(t *testing.T) {
+func TestPendingToolCall_AtomicResolve_AlreadyResolved_Returns_ErrBatchNotPending(t *testing.T) {
 	db := setupPendingToolCallDB(t, "atomic_already")
 	ctx := context.Background()
 	require.NoError(t, hitlstore.EnsurePendingToolCallsIndexes(ctx, db))
@@ -426,26 +429,26 @@ func TestPendingToolCall_AtomicTransitionToResolving_AlreadyResolved_Returns_Err
 		ExpiresAt:      now.Add(24 * time.Hour),
 	})
 
-	got, err := repo.AtomicTransitionToResolving(ctx, "batch-already")
+	got, err := repo.AtomicResolve(ctx, "batch-already", []domain.PendingCall{{CallID: "c1", Verdict: "approve"}})
 	assert.Nil(t, got, "must never return the pre-update doc on a loser call")
 	assert.True(t, errors.Is(err, domain.ErrBatchNotPending),
 		"want ErrBatchNotPending for already-resolving batch, got %v", err)
 }
 
-func TestPendingToolCall_AtomicTransitionToResolving_Missing_Returns_ErrBatchNotFound(t *testing.T) {
+func TestPendingToolCall_AtomicResolve_Missing_Returns_ErrBatchNotFound(t *testing.T) {
 	db := setupPendingToolCallDB(t, "atomic_missing")
 	ctx := context.Background()
 	require.NoError(t, hitlstore.EnsurePendingToolCallsIndexes(ctx, db))
 	repo := hitlstore.NewPendingToolCallRepository(db)
 
-	got, err := repo.AtomicTransitionToResolving(ctx, "nonexistent-batch")
+	got, err := repo.AtomicResolve(ctx, "nonexistent-batch", []domain.PendingCall{{CallID: "c1", Verdict: "approve"}})
 	assert.Nil(t, got)
 	assert.True(t, errors.Is(err, domain.ErrBatchNotFound),
 		"want ErrBatchNotFound for missing batch, got %v", err)
 }
 
 // TestPendingToolCall_ConcurrentResolve_ExactlyOneWins is the mandatory race
-// test: two goroutines race AtomicTransitionToResolving on the same pending
+// test: two goroutines race AtomicResolve on the same pending
 // batch. Exactly one must win (status → resolving, err == nil) and exactly
 // one must lose with ErrBatchNotPending. Proves the findOneAndUpdate filter
 // {_id, status:"pending"} is the atomicity primitive. Must run with -race
@@ -482,7 +485,7 @@ func TestPendingToolCall_ConcurrentResolve_ExactlyOneWins(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			b, err := repo.AtomicTransitionToResolving(ctx, "batch-race")
+			b, err := repo.AtomicResolve(ctx, "batch-race", []domain.PendingCall{{CallID: "c1", Verdict: "approve"}})
 			results <- outcome{batch: b, err: err}
 		}()
 	}
@@ -775,56 +778,6 @@ func TestPendingToolCall_ReconcileOrphanResolving(t *testing.T) {
 	assert.Equal(t, "resolving", freshEmpty["status"], "fresh resolving must be left alone (may be legitimately in-flight)")
 	require.NoError(t, db.Collection("pending_tool_calls").FindOne(ctx, bson.M{"_id": "resolving-stale-recorded"}).Decode(&staleRecorded))
 	assert.Equal(t, "resolving", staleRecorded["status"], "resolving with a recorded verdict must be left alone")
-}
-
-// TestPendingToolCall_ResetResolvingToPending covers the compensating write:
-// a resolving batch with no recorded verdicts flips back to pending, while a
-// batch that already carries a verdict (a concurrent winner's persisted
-// decision) is never clobbered.
-func TestPendingToolCall_ResetResolvingToPending(t *testing.T) {
-	db := setupPendingToolCallDB(t, "reset_resolving")
-	ctx := context.Background()
-	require.NoError(t, hitlstore.EnsurePendingToolCallsIndexes(ctx, db))
-	repo := hitlstore.NewPendingToolCallRepository(db)
-
-	now := time.Now().UTC()
-	mustInsertBatch(t, db, &domain.PendingToolCallBatch{
-		ID:             "reset-empty",
-		ConversationID: "conv-1",
-		BusinessID:     "biz-1",
-		UserID:         "user-1",
-		MessageID:      "msg-1",
-		Status:         "resolving",
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		ExpiresAt:      now.Add(24 * time.Hour),
-		Calls: []domain.PendingCall{
-			{CallID: "c1", ToolName: tools.TelegramSendChannelPost},
-		},
-	})
-	mustInsertBatch(t, db, &domain.PendingToolCallBatch{
-		ID:             "reset-recorded",
-		ConversationID: "conv-2",
-		BusinessID:     "biz-1",
-		UserID:         "user-1",
-		MessageID:      "msg-2",
-		Status:         "resolving",
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		ExpiresAt:      now.Add(24 * time.Hour),
-		Calls: []domain.PendingCall{
-			{CallID: "c1", ToolName: tools.TelegramSendChannelPost, Verdict: "approve"},
-		},
-	})
-
-	require.NoError(t, repo.ResetResolvingToPending(ctx, "reset-empty"))
-	require.NoError(t, repo.ResetResolvingToPending(ctx, "reset-recorded"))
-
-	var empty, recorded bson.M
-	require.NoError(t, db.Collection("pending_tool_calls").FindOne(ctx, bson.M{"_id": "reset-empty"}).Decode(&empty))
-	assert.Equal(t, "pending", empty["status"], "empty-verdict resolving batch must reset to pending")
-	require.NoError(t, db.Collection("pending_tool_calls").FindOne(ctx, bson.M{"_id": "reset-recorded"}).Decode(&recorded))
-	assert.Equal(t, "resolving", recorded["status"], "a batch with a recorded verdict must not be reset")
 }
 
 func TestPendingToolCall_MarkDispatched_PositionalUpdate(t *testing.T) {

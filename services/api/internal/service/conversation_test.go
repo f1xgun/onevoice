@@ -128,7 +128,7 @@ func (s *stubConversationRepo) ScopedConversationIDs(_ context.Context, _, _ str
 
 // MongoConversationsCleanup stub — hard-delete sweeper interface.
 // Tests in this file don't exercise the cleanup path; default to (0, nil).
-func (s *stubConversationRepo) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (s *stubConversationRepo) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 
@@ -294,19 +294,13 @@ func (s *stubPendingToolCallRepo) GetByBatchID(_ context.Context, id string) (*d
 	}
 	return s.GetBatches[id], nil
 }
-func (s *stubPendingToolCallRepo) AtomicTransitionToResolving(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
+func (s *stubPendingToolCallRepo) AtomicResolve(_ context.Context, _ string, _ []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
 func (s *stubPendingToolCallRepo) AtomicTransitionResolvingToResuming(_ context.Context, _ string) (*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
-func (s *stubPendingToolCallRepo) ResetResolvingToPending(_ context.Context, _ string) error {
-	return nil
-}
 func (s *stubPendingToolCallRepo) AtomicTransitionResumingToResolving(_ context.Context, _ string) error {
-	return nil
-}
-func (s *stubPendingToolCallRepo) RecordDecisions(_ context.Context, _ string, _ []domain.PendingCall) error {
 	return nil
 }
 func (s *stubPendingToolCallRepo) MarkDispatched(_ context.Context, _, _ string) error { return nil }

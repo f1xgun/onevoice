@@ -54,6 +54,7 @@ type HITLHandler struct {
 	conversationRepo domain.ConversationRepository
 	integrationRepo  integrationLister
 	resumer          chatResumer
+	planResolver     chatturn.PlanResolver
 
 	// sseCounter caps in-flight SSE streams per user; nil disables the gate.
 	// Resume opens an orchestrator SSE stream as expensive as ChatProxyHandler.Chat,
@@ -68,6 +69,9 @@ type HITLHandler struct {
 	// to audit.Nop()); SetAuditLogger swaps in the real logger at wire time.
 	audit audit.Logger
 }
+
+// SetPlanResolver uses the same per-business tier as fresh chat turns.
+func (h *HITLHandler) SetPlanResolver(plans chatturn.PlanResolver) { h.planResolver = plans }
 
 // SetAuditLogger wires the audit logger used to record in-app approval
 // resolutions. A nil logger degrades to audit.Nop() so the handler never
@@ -322,7 +326,9 @@ func nilToEmptyStringArr(s []string) []string {
 
 // Resume handles POST /chat/{id}/resume?batch_id=X. See docs/api/handlers/hitl.md.
 func (h *HITLHandler) Resume(w http.ResponseWriter, r *http.Request) {
-	bc, ok := requireBusiness(w, r, "Resume", authz.PermContentCreate)
+	// A custom role may have only content.update. The two halves of approval
+	// must authorize the same actor even when create and update differ.
+	bc, ok := requireBusiness(w, r, "Resume", authz.PermContentUpdate)
 	if !ok {
 		return
 	}
@@ -335,7 +341,7 @@ func (h *HITLHandler) Resume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	business, err := h.businessService.GetByID(r.Context(), bc.BusinessID)
-	if err != nil {
+	if err != nil || business == nil {
 		if errors.Is(err, domain.ErrBusinessNotFound) {
 			writeJSONError(w, http.StatusNotFound, "business not found")
 			return
@@ -375,28 +381,23 @@ func (h *HITLHandler) Resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bizApprovals := business.ToolApprovals()
-	var projectOverrides map[string]domain.ToolFloor
-	var whitelistMode string
-	var allowedTools []string
-	if batch.ProjectID != "" {
-		if projUUID, perr := uuid.Parse(batch.ProjectID); perr == nil {
-			if proj, perr := h.hitlService.ProjectRepo().GetByID(r.Context(), projUUID); perr == nil && proj != nil {
-				projectOverrides = proj.ApprovalOverrides
-				whitelistMode = string(proj.WhitelistMode)
-				allowedTools = proj.AllowedTools
-			}
-		}
+	project, err := h.hitlService.ApprovalProject(r.Context(), batch)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "resume: failed to load project policy", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
 	}
-
-	body := map[string]interface{}{
-		"business_approvals":         bizApprovals,
-		"project_approval_overrides": projectOverrides,
-		"active_integrations":        h.activeIntegrations(r.Context(), business.ID),
-		"whitelist_mode":             whitelistMode,
-		"allowed_tools":              allowedTools,
+	active, err := chatturn.ActivePlatforms(r.Context(), h.integrationRepo, business.ID)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "resume: failed to list integrations", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
 	}
-	raw, _ := json.Marshal(body)
+	raw, err := chatturn.ResumePayload(r.Context(), business, project, active, h.planResolver)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
 
 	if h.sseCounter != nil {
 		tier := h.defaultTier
@@ -435,28 +436,6 @@ func (h *HITLHandler) Resume(w http.ResponseWriter, r *http.Request) {
 		slog.WarnContext(r.Context(), "resume: stream ended with error",
 			"error", streamErr, "conversation_id", conversationID)
 	}
-}
-
-// activeIntegrations returns the distinct platforms with an active integration
-// for the business, mirroring the fresh-turn enrichment so the orchestrator's
-// resume body keeps post-approval platform tools available. A lookup failure
-// degrades to an empty slice — the resume still streams the approved tool's
-// result; only the post-approval LLM continuation loses its platform offers.
-func (h *HITLHandler) activeIntegrations(ctx context.Context, businessID uuid.UUID) []string {
-	integrations, err := h.integrationRepo.ListByBusinessID(ctx, businessID)
-	if err != nil {
-		slog.WarnContext(ctx, "resume: failed to list integrations for active-platform body", "error", err)
-		return []string{}
-	}
-	active := make([]string, 0, len(integrations))
-	seen := make(map[string]bool, len(integrations))
-	for _, integ := range integrations {
-		if integ.Status == domain.IntegrationStatusActive && !seen[integ.Platform] {
-			active = append(active, integ.Platform)
-			seen[integ.Platform] = true
-		}
-	}
-	return active
 }
 
 // GetTools handles GET /tools — registry projection via 5-min cache.

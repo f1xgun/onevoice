@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/f1xgun/onevoice/pkg/audit"
@@ -77,10 +76,19 @@ type AccountDeletionUserRepo interface {
 	HardDeleteInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error
 }
 
+type ownerQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+type accountDeletionPool interface {
+	PgxBeginner
+	ownerQuerier
+}
+
 // AccountDeletionService orchestrates request/cancel/sweep flows.
 // See docs/services/account-deletion.md.
 type AccountDeletionService struct {
-	pool          *pgxpool.Pool
+	pool          accountDeletionPool
 	users         AccountDeletionUserRepo
 	conversations domain.ConversationRepository
 	outbox        *repository.EmailOutboxRepository
@@ -96,7 +104,7 @@ type AccountDeletionService struct {
 // NewAccountDeletionService constructs the service; all deps are required.
 // graceDays / t7OffsetDays come from the package constants.
 func NewAccountDeletionService(
-	pool *pgxpool.Pool,
+	pool accountDeletionPool,
 	users AccountDeletionUserRepo,
 	conversations domain.ConversationRepository,
 	outbox *repository.EmailOutboxRepository,
@@ -142,7 +150,30 @@ func (s *AccountDeletionService) WithGraceDays(graceDays, t7OffsetDays int) *Acc
 // See docs/services/account-deletion.md for the reason-branch semantics,
 // returned errors, and audit hooks.
 func (s *AccountDeletionService) RequestDeletion(ctx context.Context, userID uuid.UUID, password, clientIP, userAgent, reason string) error {
-	user, err := s.users.GetByIDIncludingDeleted(ctx, userID)
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		return s.RequestDeletionInTx(ctx, tx, userID, password, reason)
+	})
+	auditDeletionResult(ctx, s.auditLog, userID, clientIP, userAgent, err)
+	return err
+}
+
+// Both entry points emit the request or refusal only after the transaction ends.
+func auditDeletionResult(ctx context.Context, logger audit.Logger, userID uuid.UUID, ip, ua string, err error) {
+	var blocked *ErrSoleOwnerBusinesses
+	if err == nil {
+		audit.LogDeletionRequested(ctx, logger, userID, ip, ua, nil)
+	} else if errors.As(err, &blocked) {
+		ids := make([]uuid.UUID, len(blocked.Businesses))
+		for i, b := range blocked.Businesses {
+			ids[i] = b.ID
+		}
+		audit.LogSoleOwnerBlocked(ctx, logger, userID, ip, ua, ids)
+	}
+}
+
+// RequestDeletionInTx stages deletion and notifications in the caller's READ COMMITTED transaction.
+func (s *AccountDeletionService) RequestDeletionInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, password, reason string) error {
+	user, err := s.users.GetByIDIncludingDeletedInTx(ctx, tx, userID)
 	if err != nil {
 		return err
 	}
@@ -156,24 +187,22 @@ func (s *AccountDeletionService) RequestDeletion(ctx context.Context, userID uui
 		}
 	}
 
-	soleOwners, err := s.EnumerateSoleOwnerBusinesses(ctx, userID)
+	// Serialize co-owners in stable order. The following separate statement
+	// gets a fresh snapshot after any competing deletion commits.
+	const lockBusinesses = `SELECT b.id FROM businesses b
+		JOIN business_members m ON m.business_id = b.id
+		WHERE m.user_id = $1 AND m.role_id = $2::uuid AND b.deleted_at IS NULL
+		ORDER BY b.id FOR UPDATE OF b`
+	if _, err := tx.Exec(ctx, lockBusinesses, userID, systemOwnerRoleID); err != nil {
+		return fmt.Errorf("lock owner businesses: %w", err)
+	}
+	soleOwners, err := enumerateSoleOwnerBusinesses(ctx, tx, userID)
 	if err != nil {
 		return fmt.Errorf("enumerate sole-owner businesses: %w", err)
 	}
 	if len(soleOwners) > 0 {
-		businessIDs := make([]uuid.UUID, len(soleOwners))
-		for i, b := range soleOwners {
-			businessIDs[i] = b.ID
-		}
-		audit.LogSoleOwnerBlocked(ctx, s.auditLog, userID, clientIP, userAgent, businessIDs)
 		return &ErrSoleOwnerBusinesses{Businesses: soleOwners}
 	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin deletion tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	if err := s.users.RequestDeletionInTx(ctx, tx, userID); err != nil {
 		return err
@@ -210,11 +239,6 @@ func (s *AccountDeletionService) RequestDeletion(ctx context.Context, userID uui
 		return fmt.Errorf("enqueue T-7 warning email: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit deletion tx: %w", err)
-	}
-
-	audit.LogDeletionRequested(ctx, s.auditLog, userID, clientIP, userAgent, nil)
 	return nil
 }
 
@@ -241,20 +265,19 @@ func (s *AccountDeletionService) CancelDeletion(ctx context.Context, userID uuid
 	return nil
 }
 
-// EnumerateSoleOwnerBusinesses returns businesses where the user is the sole
-// EFFECTIVE holder of the system owner role. Pool-based, read-only — no tx
-// needed. The inner owner count excludes co-owners who are themselves pending
-// deletion (deleted_at stamped by RequestDeletionInTx) so a second co-owner
-// requesting deletion is correctly seen as the last remaining owner: a stale
-// soft-deleted membership row must not mask the sole-owner invariant and let
-// both owners reach the hard-delete sweeper, where the BEFORE-DELETE trigger
-// would abort the whole batch.
+// EnumerateSoleOwnerBusinesses lists live businesses with no other effective
+// owner. Pending deletions still have memberships but cannot count as owners.
 func (s *AccountDeletionService) EnumerateSoleOwnerBusinesses(ctx context.Context, userID uuid.UUID) ([]SoleOwnerBusiness, error) {
+	return enumerateSoleOwnerBusinesses(ctx, s.pool, userID)
+}
+
+func enumerateSoleOwnerBusinesses(ctx context.Context, db ownerQuerier, userID uuid.UUID) ([]SoleOwnerBusiness, error) {
 	const q = `SELECT b.id, b.name
 	             FROM businesses b
 	             JOIN business_members m ON m.business_id = b.id
 	            WHERE m.user_id = $1
 	              AND m.role_id = $2::uuid
+	              AND b.deleted_at IS NULL
 	              AND (
 	                  SELECT COUNT(*) FROM business_members m2
 	                   JOIN users u2 ON u2.id = m2.user_id
@@ -263,7 +286,7 @@ func (s *AccountDeletionService) EnumerateSoleOwnerBusinesses(ctx context.Contex
 	                     AND (u2.deletion_requested_at IS NULL OR u2.deletion_canceled_at IS NOT NULL)
 	              ) = 1
 	            ORDER BY b.name ASC`
-	rows, err := s.pool.Query(ctx, q, userID, systemOwnerRoleID)
+	rows, err := db.Query(ctx, q, userID, systemOwnerRoleID)
 	if err != nil {
 		return nil, fmt.Errorf("sole-owner query: %w", err)
 	}
@@ -296,76 +319,97 @@ func (s *AccountDeletionService) GetScheduledDeletionAt(ctx context.Context, use
 	return user.DeletionRequestedAt.Add(time.Duration(s.graceDays) * 24 * time.Hour), nil
 }
 
-// HardDeleteSweeper runs the per-tick batch hard-delete cycle; returns the
-// count of users actually deleted. See docs/services/account-deletion.md for
-// the audit-before-delete and post-TX Mongo cleanup contract.
-func (s *AccountDeletionService) HardDeleteSweeper(ctx context.Context) (int, error) {
-	const batchSize = 100
-	before := time.Now().Add(-time.Duration(s.graceDays) * 24 * time.Hour)
+const (
+	externalCleanupTimeout = 10 * time.Second
+	maxCleanupFailures     = 3
+)
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+// HardDeleteSweeper keeps a pending PG row for retry until Mongo cleanup succeeds.
+func (s *AccountDeletionService) HardDeleteSweeper(ctx context.Context) (int, error) {
+	before := time.Now().Add(-time.Duration(s.graceDays) * 24 * time.Hour)
+	return sweepDeletions(ctx, s.pool, before, s.users.EnumeratePendingDeletionsInTx, s.deleteUser)
+}
+
+// deleteUser stages the PG deletion and returns cleanup only for a successful delete.
+func (s *AccountDeletionService) deleteUser(ctx context.Context, sp pgx.Tx, id uuid.UUID) (func(context.Context) error, error) {
+	user, err := s.users.GetByIDIncludingDeletedInTx(ctx, sp, id)
+	if err != nil {
+		return nil, fmt.Errorf("load user: %w", err)
+	}
+	if user.DeletionCanceledAt != nil {
+		return nil, nil
+	}
+	if err := audit.LogUserSelfDeletedTx(ctx, sp, id, user.Email); err != nil {
+		return nil, err
+	}
+	if err := s.users.HardDeleteInTx(ctx, sp, id); err != nil {
+		return nil, fmt.Errorf("delete user: %w", err)
+	}
+	return func(ctx context.Context) error {
+		_, err := s.conversations.MongoConversationsCleanup(ctx, id.String())
+		return err
+	}, nil
+}
+
+// sweepDeletions isolates each row in a savepoint. External writes cannot be
+// rolled back, so cleanup must be idempotent even if the outer commit fails.
+func sweepDeletions(ctx context.Context, pool PgxBeginner, before time.Time,
+	enumerate func(context.Context, pgx.Tx, time.Time, int) ([]uuid.UUID, error),
+	stage func(context.Context, pgx.Tx, uuid.UUID) (func(context.Context) error, error),
+) (int, error) {
+	const batchSize = 100
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("begin sweeper tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	userIDs, err := s.users.EnumeratePendingDeletionsInTx(ctx, tx, before, batchSize)
+	ids, err := enumerate(ctx, tx, before, batchSize)
 	if err != nil {
 		return 0, fmt.Errorf("enumerate pending deletions: %w", err)
 	}
 
-	type purgedPair struct {
-		userID uuid.UUID
-		email  string
-	}
-	var purged []purgedPair
-	for _, uid := range userIDs {
-		user, err := s.users.GetByIDIncludingDeletedInTx(ctx, tx, uid)
-		if err != nil {
-			slog.WarnContext(ctx, "hard delete sweeper: get user failed", "userID", uid, "err", err)
-			continue
-		}
-		if user.DeletionCanceledAt != nil {
-			continue
-		}
-		originalEmail := user.Email
-
+	purged, failures := 0, 0
+	for _, id := range ids {
 		sp, err := tx.Begin(ctx)
 		if err != nil {
-			slog.ErrorContext(ctx, "hard delete sweeper: savepoint begin failed", "userID", uid, "err", err)
+			return 0, fmt.Errorf("begin deletion savepoint: %w", err)
+		}
+		cleanup, err := stage(ctx, sp, id)
+		if err != nil || cleanup == nil {
+			if err != nil {
+				slog.WarnContext(ctx, "hard deletion failed", "id", id, "err", err)
+			}
+			if err := sp.Rollback(ctx); err != nil {
+				return 0, fmt.Errorf("rollback deletion: %w", err)
+			}
 			continue
 		}
 
-		if err := audit.LogUserSelfDeletedTx(ctx, sp, uid, originalEmail); err != nil {
-			slog.ErrorContext(ctx, "hard delete sweeper: audit insert failed", "userID", uid, "err", err)
-			_ = sp.Rollback(ctx)
+		cleanupCtx, cancel := context.WithTimeout(ctx, externalCleanupTimeout)
+		err = cleanup(cleanupCtx)
+		cancel()
+		if err != nil {
+			slog.WarnContext(ctx, "external cleanup failed, deletion pending retry", "id", id, "err", err)
+			if err := sp.Rollback(ctx); err != nil {
+				return 0, fmt.Errorf("rollback failed cleanup: %w", err)
+			}
+			failures++
+			if failures >= maxCleanupFailures {
+				break
+			}
 			continue
 		}
-		if err := s.users.HardDeleteInTx(ctx, sp, uid); err != nil {
-			slog.ErrorContext(ctx, "hard delete sweeper: user delete failed", "userID", uid, "err", err)
-			_ = sp.Rollback(ctx)
-			continue
-		}
+		failures = 0
 		if err := sp.Commit(ctx); err != nil {
-			slog.ErrorContext(ctx, "hard delete sweeper: savepoint commit failed", "userID", uid, "err", err)
-			_ = sp.Rollback(ctx)
-			continue
+			return 0, fmt.Errorf("release deletion savepoint: %w", err)
 		}
-		purged = append(purged, purgedPair{userID: uid, email: originalEmail})
+		purged++
 	}
-
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit sweeper tx: %w", err)
 	}
-
-	for _, p := range purged {
-		if _, err := s.conversations.MongoConversationsCleanup(ctx, p.userID.String(), p.email); err != nil {
-			slog.WarnContext(ctx, "mongo conversations cleanup failed after hard delete (PG row already gone)",
-				"userID", p.userID, "err", err)
-		}
-	}
-
-	return len(purged), nil
+	return purged, nil
 }
 
 // warningScanWindow returns the (fromTime, toTime] range the WarningSweeper
@@ -420,7 +464,3 @@ func (s *AccountDeletionService) WarningSweeper(ctx context.Context) (int, error
 
 	return enqueued, nil
 }
-
-// Defensive guard so the linter doesn't drop the errors import — used only by
-// ErrSoleOwnerBusinesses, which is referenced via errors.As at the handler boundary.
-var _ = errors.As

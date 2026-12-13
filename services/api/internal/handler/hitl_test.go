@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -25,6 +26,7 @@ import (
 	"github.com/f1xgun/onevoice/services/api/internal/handler"
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 	"github.com/f1xgun/onevoice/services/api/internal/service/chatturn"
+	"github.com/f1xgun/onevoice/services/api/internal/service/planresolver"
 )
 
 // -- chatturn.Turn stubs for HITLHandler.Resume delegation -------------------
@@ -67,7 +69,6 @@ type fakeHITLPendingRepo struct {
 	batches          map[string]*domain.PendingToolCallBatch
 	resolvingWinners int32
 	resumingWinners  int32
-	recordCalls      int32
 }
 
 func newFakeHITLPendingRepo() *fakeHITLPendingRepo {
@@ -90,7 +91,7 @@ func (f *fakeHITLPendingRepo) GetByBatchID(_ context.Context, batchID string) (*
 func (f *fakeHITLPendingRepo) ListPendingByConversation(_ context.Context, _ string) ([]*domain.PendingToolCallBatch, error) {
 	return nil, nil
 }
-func (f *fakeHITLPendingRepo) AtomicTransitionToResolving(_ context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
+func (f *fakeHITLPendingRepo) AtomicResolve(_ context.Context, batchID string, calls []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	b, ok := f.batches[batchID]
@@ -101,8 +102,11 @@ func (f *fakeHITLPendingRepo) AtomicTransitionToResolving(_ context.Context, bat
 		return nil, domain.ErrBatchNotPending
 	}
 	b.Status = "resolving"
+	b.Calls = append([]domain.PendingCall(nil), calls...)
+	b.ResolvedAt = time.Now().UTC()
 	atomic.AddInt32(&f.resolvingWinners, 1)
-	return b, nil
+	snapshot := *b
+	return &snapshot, nil
 }
 func (f *fakeHITLPendingRepo) AtomicTransitionResolvingToResuming(_ context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
 	f.mu.Lock()
@@ -117,25 +121,6 @@ func (f *fakeHITLPendingRepo) AtomicTransitionResolvingToResuming(_ context.Cont
 	b.Status = "resuming"
 	atomic.AddInt32(&f.resumingWinners, 1)
 	return b, nil
-}
-func (f *fakeHITLPendingRepo) RecordDecisions(_ context.Context, batchID string, calls []domain.PendingCall) error {
-	atomic.AddInt32(&f.recordCalls, 1)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if b, ok := f.batches[batchID]; ok {
-		cp := make([]domain.PendingCall, len(calls))
-		copy(cp, calls)
-		b.Calls = cp
-	}
-	return nil
-}
-func (f *fakeHITLPendingRepo) ResetResolvingToPending(_ context.Context, batchID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if b, ok := f.batches[batchID]; ok && b.Status == "resolving" {
-		b.Status = "pending"
-	}
-	return nil
 }
 func (f *fakeHITLPendingRepo) AtomicTransitionResumingToResolving(_ context.Context, batchID string) error {
 	f.mu.Lock()
@@ -195,11 +180,15 @@ func (f *fakeBusinessRepoHITL) UpdateToolApprovals(_ context.Context, _ uuid.UUI
 }
 
 type fakeProjectRepoHITL struct {
-	proj *domain.Project
+	lookupErr error
+	proj      *domain.Project
 }
 
 func (f *fakeProjectRepoHITL) Create(_ context.Context, _ *domain.Project) error { return nil }
 func (f *fakeProjectRepoHITL) GetByID(_ context.Context, _ uuid.UUID) (*domain.Project, error) {
+	if f.lookupErr != nil {
+		return nil, f.lookupErr
+	}
 	if f.proj == nil {
 		return nil, domain.ErrProjectNotFound
 	}
@@ -308,7 +297,7 @@ func (c *hitlConvRepo) ScopedConversationIDs(_ context.Context, _, _ string, _ *
 }
 
 // MongoConversationsCleanup stub —.
-func (c *hitlConvRepo) MongoConversationsCleanup(_ context.Context, _, _ string) (int64, error) {
+func (c *hitlConvRepo) MongoConversationsCleanup(_ context.Context, _ string) (int64, error) {
 	return 0, nil
 }
 
@@ -952,7 +941,8 @@ func TestResume_Happy_OpensSSEStream_ForwardingOrchestratorEvents(t *testing.T) 
 // longer emit a second platform post (e.g. "post to Telegram AND VK" breaks
 // after the first approval).
 func TestResume_Body_CarriesActiveIntegrations(t *testing.T) {
-	biz := &domain.Business{ID: uuid.New()}
+	biz := &domain.Business{ID: uuid.New(), Settings: map[string]any{"tool_approvals": map[string]any{tools.VKPublishPost: "forbidden"}}}
+	project := &domain.Project{ID: uuid.New(), BusinessID: biz.ID, ApprovalOverrides: map[string]domain.ToolFloor{tools.TelegramSendChannelPost: domain.ToolFloorManual}}
 	pr := newFakeHITLPendingRepo()
 	seedHandlerResolvingBatch(pr, "b1", "c1", biz.ID.String(), []domain.PendingCall{
 		{CallID: "tc_a", ToolName: tools.TelegramSendChannelPost},
@@ -975,10 +965,12 @@ func TestResume_Body_CarriesActiveIntegrations(t *testing.T) {
 		{Platform: "vk", Status: domain.IntegrationStatusActive},
 		{Platform: "yandex_business", Status: domain.IntegrationStatusTokenExpired},
 	}
-	h := buildHITLHandlerWithIntegrations(t, pr, biz, nil, orch.URL, integrations)
+	pr.batches["b1"].ProjectID = project.ID.String()
+	h := buildHITLHandlerWithIntegrations(t, pr, biz, project, orch.URL, integrations)
+	h.SetPlanResolver(resumePlan{})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/chat/c1/resume?batch_id=b1", http.NoBody)
-	req = req.WithContext(hitlBizCtx(biz.ID, uuid.New()))
+	req = req.WithContext(authz.WithBusinessContext(context.Background(), authz.BusinessContext{BusinessID: biz.ID, UserID: uuid.New(), Permissions: []authz.Permission{authz.PermContentUpdate}}))
 	r := chi.NewRouter()
 	r.Post("/api/v1/chat/{id}/resume", h.Resume)
 	rec := httptest.NewRecorder()
@@ -992,6 +984,9 @@ func TestResume_Body_CarriesActiveIntegrations(t *testing.T) {
 	if err := json.Unmarshal([]byte(gotBody), &parsed); err != nil {
 		t.Fatalf("orchestrator body is not JSON: %v (%q)", err, gotBody)
 	}
+	require.JSONEq(t, `"pro"`, string(parsed["tier"]))
+	require.JSONEq(t, `{"vk__publish_post":"forbidden"}`, string(parsed["business_approvals"]))
+	require.JSONEq(t, `{"telegram__send_channel_post":"manual"}`, string(parsed["project_approval_overrides"]))
 	rawActive, ok := parsed["active_integrations"]
 	if !ok {
 		t.Fatalf("resume body missing active_integrations: %q", gotBody)
@@ -1077,7 +1072,7 @@ func TestGetTools_ReturnsRegistryProjection(t *testing.T) {
 // TestResolve_OversizedBody_Returns400_ServiceNotInvoked pins the request-body
 // cap on ResolvePendingToolCalls: a body over 256 KiB must be rejected at decode
 // time (4xx) without ever reaching HITLService.Resolve — resolvingWinners stays
-// 0 because AtomicTransitionToResolving is never called. The huge padding lives
+// 0 because AtomicResolve is never called. The huge padding lives
 // in an unknown field AFTER a valid one so MaxBytesReader fires during the scan.
 // Reverting the MaxBytesReader line lets the decoder buffer the whole body,
 // resolving the batch and flipping resolvingWinners to 1.
@@ -1126,4 +1121,26 @@ func TestResolve_NormalBody_Succeeds(t *testing.T) {
 
 func (s *fakeBusinessRepoHITL) GetByIDIncludingDeleted(ctx context.Context, id uuid.UUID) (*domain.Business, error) {
 	return s.GetByID(ctx, id)
+}
+
+type resumePlan struct{}
+
+func (resumePlan) Resolve(context.Context, uuid.UUID) planresolver.Plan {
+	return planresolver.Plan{RateLimitTier: "pro"}
+}
+
+func TestResumeProjectLookupFailureDoesNotClaim(t *testing.T) {
+	biz := &domain.Business{ID: uuid.New()}
+	pending := newFakeHITLPendingRepo()
+	seedHandlerResolvingBatch(pending, "b", "conv", biz.ID.String(), nil)
+	pending.batches["b"].ProjectID = uuid.NewString()
+	svc := service.NewHITLService(pending, &fakeBusinessRepoHITL{biz: biz}, &fakeProjectRepoHITL{lookupErr: context.DeadlineExceeded}, seededToolsCache(), orchestratorclient.New("", http.DefaultClient))
+	h, err := handler.NewHITLHandler(svc, &hitlBusinessService{biz: biz}, &hitlConvRepo{}, &fakeIntegrationRepoHITL{}, noopResumer{})
+	require.NoError(t, err)
+	r := chi.NewRouter()
+	r.Post("/chat/{id}/resume", h.Resume)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/chat/conv/resume?batch_id=b", http.NoBody).WithContext(hitlBizCtx(biz.ID, uuid.New())))
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, "resolving", pending.batches["b"].Status)
 }

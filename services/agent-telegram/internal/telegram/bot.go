@@ -22,10 +22,7 @@ import (
 // but stalls before sending response headers wedges the call forever, leaking
 // the handler goroutine and socket and blocking graceful shutdown. tgbotapi v5
 // builds requests with http.NewRequest (no context), so the handler ctx never
-// reaches the transport — the client must carry the deadline itself. The review
-// poll calls GetUpdates with Timeout:0 (short-poll); the approval-callback poll
-// uses a bounded long-poll (callbackPollTimeout) held strictly BELOW this client
-// timeout so the round-trip still cannot wedge past botAPITimeout.
+// reaches the transport — the client must carry the deadline itself. The long poll stays below this deadline.
 const botAPITimeout = 30 * time.Second
 
 // telegramAPIClient is the HTTP client backing the Bot API calls. It pins
@@ -249,118 +246,61 @@ func (b *Bot) SendReply(chat string, messageID int, text string) error {
 	return sanitizeTokenError(err, b.token)
 }
 
-// GetReviews fetches recent messages received by the bot (direct messages and
-// channel comments) and returns them as review-like entries.
-// Telegram has no star-rating concept, so rating is always 0.
-func (b *Bot) GetReviews(limit int) ([]map[string]interface{}, error) {
-	const batchSize = 100
-	if limit <= 0 {
-		limit = defaultReviewLimit
+func commentReview(msg *tgbotapi.Message) map[string]any {
+	if msg == nil || msg.Chat == nil || msg.Chat.Type == "private" || msg.Chat.Type == "channel" || msg.IsAutomaticForward ||
+		(msg.SenderChat != nil && msg.SenderChat.ID == msg.Chat.ID) {
+		return nil
+	}
+	if fields := strings.Fields(msg.Text); len(fields) > 0 && (fields[0] == startCommandPrefix || strings.HasPrefix(fields[0], startCommandPrefix+"@")) {
+		return nil
+	}
+	text := msg.Text
+	if text == "" {
+		text = msg.Caption
+	}
+	if text == "" {
+		text = mediaSummary(msg)
+	}
+	if text == "" {
+		return nil
 	}
 
-	var allUpdates []tgbotapi.Update
-	offset := 0
-	for {
-		var batch []tgbotapi.Update
-		err := retryTransient(func() error {
-			var e error
-			batch, e = b.api.GetUpdates(tgbotapi.UpdateConfig{
-				Offset:         offset,
-				Limit:          batchSize,
-				AllowedUpdates: allowedUpdateTypes,
-			})
-			return e
-		})
-		if err != nil {
-			if len(allUpdates) == 0 {
-				return nil, sanitizeTokenError(fmt.Errorf("get updates: %w", err), b.token)
-			}
-			break
+	author := ""
+	if msg.From != nil {
+		author = msg.From.FirstName
+		if msg.From.LastName != "" {
+			author += " " + msg.From.LastName
 		}
-		if len(batch) == 0 {
-			break
-		}
-		allUpdates = append(allUpdates, batch...)
-		offset = batch[len(batch)-1].UpdateID + 1
-		if len(allUpdates) >= limit {
-			break
+		if author == "" {
+			author = msg.From.UserName
 		}
 	}
-
-	if offset > 0 {
-		_, _ = b.api.GetUpdates(tgbotapi.UpdateConfig{Offset: offset, Limit: 1})
+	if author == "" && msg.SenderChat != nil {
+		author = msg.SenderChat.Title
+	}
+	if author == "" {
+		author = msg.Chat.Title
 	}
 
-	reviews := make([]map[string]interface{}, 0, len(allUpdates))
-	for _, u := range allUpdates {
-		msg := u.Message
-		if msg == nil {
-			msg = u.ChannelPost
-		}
-		if msg == nil {
-			continue
-		}
-
-		if msg.IsAutomaticForward {
-			continue
-		}
-		if msg.SenderChat != nil && msg.Chat != nil && msg.SenderChat.ID == msg.Chat.ID {
-			continue
-		}
-
-		text := msg.Text
-		if text == "" {
-			text = msg.Caption
-		}
-		if text == "" {
-			text = mediaSummary(msg)
-		}
-		if text == "" {
-			continue
-		}
-
-		author := ""
-		if msg.From != nil {
-			author = msg.From.FirstName
-			if msg.From.LastName != "" {
-				author += " " + msg.From.LastName
-			}
-			if author == "" {
-				author = msg.From.UserName
-			}
-		}
-		if author == "" && msg.SenderChat != nil {
-			author = msg.SenderChat.Title
-		}
-		if author == "" && msg.Chat != nil {
-			author = msg.Chat.Title
-		}
-
-		if msg.Chat == nil {
-			continue
-		}
-
-		review := map[string]interface{}{
-			"id":         fmt.Sprintf("%d_%d", msg.Chat.ID, msg.MessageID),
-			"message_id": msg.MessageID,
-			"chat_id":    msg.Chat.ID,
-			"author":     author,
-			"rating":     0,
-			"text":       text,
-			"reply":      "",
-			"created_at": time.Unix(int64(msg.Date), 0).UTC().Format(time.RFC3339),
-		}
-
-		if r := msg.ReplyToMessage; r != nil && r.IsAutomaticForward {
-			if r.SenderChat != nil {
-				review["channel_id"] = r.SenderChat.ID
-			}
-			review["channel_post_id"] = r.ForwardFromMessageID
-		}
-
-		reviews = append(reviews, review)
+	review := map[string]interface{}{
+		"id":         fmt.Sprintf("%d_%d", msg.Chat.ID, msg.MessageID),
+		"message_id": msg.MessageID,
+		"chat_id":    msg.Chat.ID,
+		"author":     author,
+		"rating":     0,
+		"text":       text,
+		"reply":      "",
+		"created_at": time.Unix(int64(msg.Date), 0).UTC().Format(time.RFC3339),
 	}
-	return reviews, nil
+
+	if r := msg.ReplyToMessage; r != nil && r.IsAutomaticForward {
+		if r.SenderChat != nil {
+			review["channel_id"] = r.SenderChat.ID
+		}
+		review["channel_post_id"] = r.ForwardFromMessageID
+	}
+
+	return review
 }
 
 // CallbackEvent is the subset of a Telegram callback_query the approval plane
@@ -373,54 +313,6 @@ type CallbackEvent struct {
 	FromID  int64
 	Data    string
 	ChatID  int64
-}
-
-// PollCallbacks long-polls GetUpdates for callback_query updates only and
-// invokes onCallback for each. It runs until ctx is canceled, then returns
-// ctx.Err(). The offset is advanced past each processed update so a callback is
-// delivered at most once across restarts of the loop within a process. Poll
-// errors are logged and retried after a short backoff rather than terminating
-// the loop, so a transient Bot API blip does not disable the approval plane. The
-// allowed-updates set is callbackUpdateTypes ONLY, so this poll never competes
-// with the review poll for plain messages.
-func (b *Bot) PollCallbacks(ctx context.Context, onCallback func(cq CallbackEvent)) error {
-	offset := 0
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var batch []tgbotapi.Update
-		err := retryTransient(func() error {
-			var e error
-			batch, e = b.api.GetUpdates(tgbotapi.UpdateConfig{
-				Offset:         offset,
-				Timeout:        callbackPollTimeout,
-				AllowedUpdates: callbackUpdateTypes,
-			})
-			return e
-		})
-		if err != nil {
-			slog.Warn("telegram agent: callback poll failed, retrying", "error", sanitizeTokenError(err, b.token))
-			if !sleepCtx(ctx, defaultBotRetryDelay) {
-				return ctx.Err()
-			}
-			continue
-		}
-		for i := range batch {
-			u := batch[i]
-			offset = u.UpdateID + 1
-			cq := u.CallbackQuery
-			if cq == nil || cq.From == nil {
-				continue
-			}
-			onCallback(CallbackEvent{
-				QueryID: cq.ID,
-				FromID:  cq.From.ID,
-				Data:    cq.Data,
-				ChatID:  callbackChatID(cq),
-			})
-		}
-	}
 }
 
 // callbackChatID returns the chat id the callback originated from, or 0 when the
@@ -444,80 +336,76 @@ type StartEvent struct {
 	Username string
 }
 
-// PollStart long-polls GetUpdates for "/start <token>" message updates and
-// invokes onStart for each. It runs until ctx is canceled, then returns
-// ctx.Err(). Poll errors are logged and retried after a short backoff rather than
-// terminating the loop.
-//
-// Offset ownership (shares the message plane with the on-demand review poll):
-// the offset is advanced ONLY past a contiguous leading run of handled /start
-// commands and STOPS at the first non-/start message, so a review comment is
-// never confirmed/consumed here and stays available to GetReviews. A /start
-// message may be re-delivered before its offset advances; that is harmless —
-// the token's single-use consume makes a second bind a no-op.
-func (b *Bot) PollStart(ctx context.Context, onStart func(ev StartEvent)) error {
-	offset := 0
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var batch []tgbotapi.Update
-		err := retryTransient(func() error {
-			var e error
-			batch, e = b.api.GetUpdates(tgbotapi.UpdateConfig{
+// PollUpdates owns the sole getUpdates cursor. Dispatch the interactive events
+// first, then persist comments. Any failure replays the batch at the old offset.
+func (b *Bot) PollUpdates(ctx context.Context, inbox CommentInbox, onCallback func(CallbackEvent) error, onStart func(StartEvent) error) error {
+	for ctx.Err() == nil {
+		offset, err := inbox.Offset(ctx)
+		if err == nil {
+			var batch []tgbotapi.Update
+			batch, err = b.api.GetUpdates(tgbotapi.UpdateConfig{
 				Offset:         offset,
-				Timeout:        startPollTimeout,
-				AllowedUpdates: startUpdateTypes,
+				Timeout:        updatePollTimeout,
+				AllowedUpdates: []string{"message", "callback_query"},
 			})
-			return e
-		})
-		if err != nil {
-			slog.Warn("telegram agent: start poll failed, retrying", "error", sanitizeTokenError(err, b.token))
-			if !sleepCtx(ctx, defaultBotRetryDelay) {
-				return ctx.Err()
+			if err == nil && len(batch) > 0 {
+				err = dispatchBatch(ctx, batch, inbox, onCallback, onStart)
 			}
-			continue
 		}
-		for i := range batch {
-			u := batch[i]
-			msg := u.Message
-			token, ok := parseStartToken(msg)
-			if !ok {
-				// A non-/start message (e.g. a review comment): stop advancing so
-				// it stays unconfirmed for GetReviews. Everything after it in this
-				// batch is left for the next poll too.
-				break
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("telegram agent: update poll failed, retrying", "error", sanitizeTokenError(err, b.token))
+			select {
+			case <-ctx.Done():
+			case <-time.After(defaultBotRetryDelay):
 			}
-			offset = u.UpdateID + 1
-			ev := StartEvent{Token: token, FromID: msg.From.ID}
-			ev.Username = msg.From.UserName
-			onStart(ev)
 		}
 	}
+	return ctx.Err()
 }
 
-// parseStartToken extracts the deep-link token from a "/start <token>" message.
-// It returns (token,true) only for a well-formed private-chat start command with
-// exactly one non-empty argument; anything else — a plain message, a bare
-// /start, a group message, or a nil author — returns ("",false) so the caller
-// leaves it for the review plane and never binds off a malformed payload.
+func dispatchBatch(ctx context.Context, batch []tgbotapi.Update, inbox CommentInbox, onCallback func(CallbackEvent) error, onStart func(StartEvent) error) error {
+	for i := range batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		u := &batch[i]
+		if cq := u.CallbackQuery; cq != nil && cq.From != nil {
+			if onCallback != nil {
+				if err := onCallback(CallbackEvent{QueryID: cq.ID, FromID: cq.From.ID, Data: cq.Data, ChatID: callbackChatID(cq)}); err != nil {
+					return fmt.Errorf("dispatch callback: %w", err)
+				}
+			}
+		} else if msg := u.Message; msg != nil && msg.Chat != nil && msg.Chat.Type == "private" {
+			if token, ok := parseStartToken(msg); ok && onStart != nil {
+				if err := onStart(StartEvent{Token: token, FromID: msg.From.ID, Username: msg.From.UserName}); err != nil {
+					return fmt.Errorf("dispatch owner link: %w", err)
+				}
+			}
+		}
+	}
+	for i := range batch {
+		// Channel posts are admin broadcasts, never customer comments; comments
+		// arrive as plain message updates in linked discussion supergroups.
+		msg := batch[i].Message
+		if review := commentReview(msg); review != nil {
+			if err := inbox.Store(ctx, msg.Chat.ID, review); err != nil {
+				return fmt.Errorf("store comment: %w", err)
+			}
+		}
+	}
+	return inbox.SaveOffset(ctx, batch[len(batch)-1].UpdateID+1)
+}
+
+// The caller checks that the command came from a private chat.
 func parseStartToken(msg *tgbotapi.Message) (string, bool) {
 	if msg == nil || msg.From == nil {
 		return "", false
 	}
-	text := strings.TrimSpace(msg.Text)
-	if !strings.HasPrefix(text, startCommandPrefix) {
+	fields := strings.Fields(msg.Text)
+	if len(fields) != 2 || fields[0] != startCommandPrefix {
 		return "", false
 	}
-	rest := strings.TrimSpace(strings.TrimPrefix(text, startCommandPrefix))
-	if rest == "" {
-		return "", false
-	}
-	fields := strings.Fields(rest)
-	if len(fields) != 1 {
-		return "", false
-	}
-	return fields[0], true
+	return fields[1], true
 }
 
 // AnswerCallback acknowledges a callback_query so Telegram stops the button
@@ -528,19 +416,6 @@ func (b *Bot) AnswerCallback(callbackQueryID, text string, alert bool) error {
 	cb.ShowAlert = alert
 	_, err := b.api.Request(cb)
 	return sanitizeTokenError(err, b.token)
-}
-
-// sleepCtx sleeps for d unless ctx is canceled first. It reports true if the
-// full delay elapsed and false if ctx was canceled.
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 // mediaSummary returns a short placeholder describing a non-text message so

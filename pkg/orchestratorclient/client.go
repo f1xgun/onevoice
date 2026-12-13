@@ -67,6 +67,8 @@ type DraftReplyExample struct {
 
 // DraftReplyRequest is the body of POST /internal/draft-reply.
 type DraftReplyRequest struct {
+	Tier                string              `json:"tier,omitempty"`
+	BusinessPhone       string              `json:"businessPhone,omitempty"`
 	BusinessID          string              `json:"businessId"`
 	BusinessName        string              `json:"businessName"`
 	BusinessCategory    string              `json:"businessCategory,omitempty"`
@@ -315,6 +317,16 @@ func (c *Client) ListToolNames(ctx context.Context) (map[string]struct{}, error)
 	return out, nil
 }
 
+// HTTPStatusError exposes the status and a bounded response snippet to callers.
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("orchestratorclient: draft-reply: status %d: %s", e.StatusCode, e.Message)
+}
+
 // DraftReply posts to /internal/draft-reply and decodes the response.
 // See docs/pkg/orchestratorclient.md.
 func (c *Client) DraftReply(ctx context.Context, in DraftReplyRequest) (*DraftReplyResponse, error) {
@@ -334,11 +346,12 @@ func (c *Client) DraftReply(ctx context.Context, in DraftReplyRequest) (*DraftRe
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := make([]byte, 0, 512)
-		buf := make([]byte, 512)
-		n, _ := resp.Body.Read(buf)
-		snippet = append(snippet, buf[:n]...)
-		return nil, fmt.Errorf("orchestratorclient: draft-reply: status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(snippet))}
+		if readErr != nil {
+			return nil, fmt.Errorf("read draft-reply error: %w: %w", readErr, statusErr)
+		}
+		return nil, statusErr
 	}
 	var out DraftReplyResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {

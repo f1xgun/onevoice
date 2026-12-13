@@ -29,6 +29,7 @@ type fakeTokenFetcher struct {
 	token        string
 	externalID   string
 	err          error
+	metadata     map[string]any
 	lastBizID    string
 	lastPlatform string
 	lastExtID    string
@@ -45,7 +46,7 @@ func (f *fakeTokenFetcher) GetToken(_ context.Context, businessID, platform, ext
 	if resolvedExtID == "" {
 		resolvedExtID = f.externalID
 	}
-	return agent.TokenInfo{AccessToken: f.token, ExternalID: resolvedExtID}, nil
+	return agent.TokenInfo{AccessToken: f.token, ExternalID: resolvedExtID, Metadata: f.metadata}, nil
 }
 
 // firstActiveTokenFetcher models the API's first-active fallback: when the
@@ -75,6 +76,7 @@ type fakeSender struct {
 	replyChat      string
 	replyMessageID int
 	replyText      string
+	reviews        []map[string]any
 	reviewsLimit   int
 	sentMarkup     *tgbotapi.InlineKeyboardMarkup
 	receipt        telegram.SentMessage
@@ -109,7 +111,7 @@ func (f *fakeSender) SendReply(chat string, messageID int, text string) error {
 }
 func (f *fakeSender) GetReviews(limit int) ([]map[string]interface{}, error) {
 	f.reviewsLimit = limit
-	return []map[string]interface{}{}, nil
+	return f.reviews, nil
 }
 
 func newHandlerWithSender(fetcher agent.TokenFetcher, sender *fakeSender) *agent.Handler {
@@ -352,11 +354,7 @@ func TestHandler_SendChannelPhoto_ForeignChannelID_ScopedToOwnChannel(t *testing
 		"photo send must target the acting business's OWN resolved channel, never an unowned supplied channel_id")
 }
 
-// TestHandler_ReplyToComment_ForeignChatID_ScopedToOwnChannel proves the reply
-// path is likewise scoped: the LLM supplies a foreign chat_id (a channel A does
-// not own) while getSender resolves A's own channel; the reply must land on A's
-// own channel, not the foreign chat.
-func TestHandler_ReplyToComment_ForeignChatID_ScopedToOwnChannel(t *testing.T) {
+func TestHandler_ReplyToComment_ForeignChatID_Rejected(t *testing.T) {
 	fetcher := &firstActiveTokenFetcher{token: "biz-A-token", ownExternalID: "-1001111111111"}
 	sender := &fakeSender{}
 	h := newHandlerWithSender(fetcher, sender)
@@ -372,12 +370,11 @@ func TestHandler_ReplyToComment_ForeignChatID_ScopedToOwnChannel(t *testing.T) {
 		},
 	})
 
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	assert.True(t, resp.Success)
-	assert.True(t, sender.replyCalled)
-	assert.Equal(t, "-1001111111111", sender.replyChat,
-		"reply must target the acting business's OWN resolved channel, never an unowned supplied chat_id")
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Equal(t, "channel_not_found", a2a.CodeOf(err))
+	assert.ErrorIs(t, err, &a2a.NonRetryableError{})
+	assert.False(t, sender.replyCalled)
 }
 
 func TestHandler_SendNotification_FetchesTokenPerRequest(t *testing.T) {
@@ -599,14 +596,6 @@ func TestHandler_ReplyToComment_ValidMessageID_Replies(t *testing.T) {
 	assert.Equal(t, "thanks", sender.replyText)
 }
 
-// TestHandler_GetReviews_HugeLimit_ClampedToMax is the resource-amplification
-// regression: the limit is an LLM-supplied arg (reachable via prompt injection
-// through untrusted review text or a jailbreak), and GetReviews pages
-// getUpdates until it has collected `limit` entries and allocates a slice sized
-// to the accumulated window. An unbounded huge limit would drain the entire
-// pending-update window across many API pages and allocate a large slice. The
-// handler must clamp the limit to TelegramReviewLimitMax before it reaches the
-// fetch, matching the VK and Yandex agents' upper bounds.
 func TestHandler_GetReviews_HugeLimit_ClampedToMax(t *testing.T) {
 	fetcher := &fakeTokenFetcher{token: "tok", externalID: "-1009999"}
 	sender := &fakeSender{}
@@ -888,4 +877,75 @@ func TestHandler_Handle_ApprovalID_InFlight_ReturnsDuplicateError(t *testing.T) 
 	assert.Contains(t, resp.Error, "duplicate: already in flight")
 	assert.Equal(t, int64(0), atomic.LoadInt64(&sender.sendCalls),
 		"in-flight claim must short-circuit before tool dispatch")
+}
+
+func TestReviewsScopeAndRetry(t *testing.T) {
+	ctx := context.Background()
+	inbox := telegram.NewCommentInbox(nil)
+	for _, chat := range []int64{-11, -22} {
+		require.NoError(t, inbox.Store(ctx, chat, map[string]any{"id": fmt.Sprintf("%d_7", chat), "message_id": 7, "chat_id": chat}))
+	}
+	for _, tc := range []struct {
+		biz, external string
+		linked        any
+		want          int64
+	}{
+		{"A", "-1", float64(-11), -11},
+		{"B", "@two", "-22", -22},
+		{"C", "@none", nil, 0},
+		{"D", "-11", nil, -11},
+		{"E", "-99", nil, 0},
+		{"F", "@none", -11.5, 0},
+	} {
+		t.Run(tc.biz, func(t *testing.T) {
+			f := &fakeTokenFetcher{externalID: tc.external, metadata: map[string]any{"linked_chat_id": tc.linked}}
+			h := agent.NewHandler(f, nil, nil, agent.WithCommentInbox(inbox))
+			for range 2 {
+				resp, err := h.Handle(ctx, a2a.ToolRequest{BusinessID: tc.biz, Tool: tools.TelegramGetReviews})
+				require.NoError(t, err)
+				rows := resp.Result["reviews"].([]map[string]any)
+				require.NotNil(t, rows)
+				if tc.want == 0 {
+					require.Empty(t, rows)
+					continue
+				}
+				require.Len(t, rows, 1)
+				assert.EqualValues(t, tc.want, rows[0]["chat_id"])
+			}
+		})
+	}
+}
+
+func TestLegacyReviewFilter(t *testing.T) {
+	sender := &fakeSender{reviews: []map[string]any{{"chat_id": int64(-11)}, {"channel_id": "-11"}, {"chat_id": float64(-22)}, {"text": "unknown"}}}
+	for ext, want := range map[string]int{"-11": 2, "@unknown": 0} {
+		h := newHandlerWithSender(&fakeTokenFetcher{externalID: ext}, sender)
+		resp, err := h.Handle(context.Background(), a2a.ToolRequest{Tool: tools.TelegramGetReviews})
+		require.NoError(t, err)
+		assert.Len(t, resp.Result["reviews"], want)
+	}
+}
+
+func TestReplyToDiscussionAndCanonicalPermalink(t *testing.T) {
+	for _, linked := range []any{int64(-22), float64(-22), json.Number("-22"), "-22"} {
+		f := &fakeTokenFetcher{externalID: "-11", metadata: map[string]any{"linked_chat_id": linked, "channel_username": "mychannel"}}
+		sender := &fakeSender{receipt: telegram.SentMessage{MessageID: 7}}
+		h := newHandlerWithSender(f, sender)
+		for input, want := range map[string]string{"-22": "-22", "": "-22", "-11": "-11"} {
+			_, err := h.Handle(context.Background(), a2a.ToolRequest{Tool: tools.TelegramReplyToComment, Args: map[string]any{"chat_id": input, "message_id": float64(7)}})
+			require.NoError(t, err)
+			assert.Equal(t, want, sender.replyChat)
+		}
+		for _, foreign := range []any{"-33", float64(-33), false} {
+			sender.replyCalled = false
+			_, err := h.Handle(context.Background(), a2a.ToolRequest{Tool: tools.TelegramReplyToComment, Args: map[string]any{"chat_id": foreign, "message_id": float64(7)}})
+			require.Error(t, err)
+			assert.Equal(t, "channel_not_found", a2a.CodeOf(err))
+			assert.False(t, sender.replyCalled)
+		}
+		resp, err := h.Handle(context.Background(), a2a.ToolRequest{Tool: tools.TelegramSendChannelPost, Args: map[string]any{"text": "hello"}})
+		require.NoError(t, err)
+		assert.Equal(t, "-11", sender.sentChat)
+		assert.Equal(t, "https://t.me/mychannel/7", resp.Result["url"])
+	}
 }

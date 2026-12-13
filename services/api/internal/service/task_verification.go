@@ -205,6 +205,9 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 			switch {
 			case bizErr != nil || integErr != nil || integ == nil || integ.Status != domain.IntegrationStatusActive:
 				status, code = domain.VerificationError, "readback_unavailable"
+			case task.Platform == a2a.AgentYandexBusiness && (task.Type == "sync_hours" || task.Type == "update_hours"):
+				// Hours await moderation. Immediate readback cannot verify this edit.
+				status = domain.VerificationUnverifiable
 			case task.Platform == a2a.AgentYandexBusiness:
 				snapshot, readErr := v.fetchYandex(ctx, biz, task.VerificationTarget)
 				switch {
@@ -212,8 +215,6 @@ func (v *TaskVerification) verify(parent context.Context, job verificationJob) {
 					status, code = domain.VerificationError, "readback_failed"
 				case snapshot.Err != "":
 					status, code = domain.VerificationError, "platform_error"
-				case task.Type == "sync_hours" || task.Type == "update_hours":
-					status = domain.VerificationUnverifiable
 				default:
 					status, mismatches = CompareVerification(task.VerificationExpected, snapshot.Fields)
 				}
@@ -304,50 +305,4 @@ func sortedVerificationKeys(values map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func verificationIntent(platformID, taskType string, input interface{}) (expected map[string]string, target, status string) {
-	args, ok := coerceArgs(input)
-	if !ok {
-		return nil, "", domain.VerificationUnverifiable
-	}
-	str := func(key string) (string, bool) { value, found := args[key].(string); return value, found }
-	switch platformID + "__" + taskType {
-	case "telegram__sync_title":
-		target, ok1 := str("channel_id")
-		value, ok2 := str("name")
-		if ok1 && ok2 {
-			return map[string]string{platform.FieldTitle: value}, target, domain.VerificationPending
-		}
-	case "telegram__sync_description":
-		target, ok1 := str("channel_id")
-		value, ok2 := str("description")
-		if ok1 && ok2 {
-			return map[string]string{platform.FieldDescription: value}, target, domain.VerificationPending
-		}
-	case tools.VKUpdateGroupInfo, "vk__sync_info":
-		target, ok := str("group_id")
-		if !ok {
-			break
-		}
-		expected := map[string]string{}
-		for key, field := range map[string]string{"title": platform.FieldTitle, "description": platform.FieldDescription, "website": platform.FieldWebsite} {
-			if value, found := str(key); found {
-				expected[field] = value
-			}
-		}
-		if phone, found := str("phone"); found && phone != "" {
-			expected[platform.FieldPhone] = phone
-		}
-		if len(expected) > 0 {
-			return expected, target, domain.VerificationPending
-		}
-	case tools.YandexBusinessUpdateHours, "yandex_business__sync_hours":
-		target, ok1 := str("permalink")
-		hours, ok2 := str("hours")
-		if ok1 && ok2 {
-			return map[string]string{platform.FieldSchedule: hours}, target, domain.VerificationPending
-		}
-	}
-	return nil, "", domain.VerificationUnsupported
 }

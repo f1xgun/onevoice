@@ -89,3 +89,62 @@ func TestConnectVKCommunity_ForensicMetadata(t *testing.T) {
 	require.Equal(t, "ForensicUA/3.0", captured.UserAgent)
 	require.Equal(t, "access_token", captured.ParsedFormat)
 }
+
+func TestTelegramCanonicalClaimsAndPrivateChat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("chat_id")
+		if strings.Contains(r.URL.Path, "/getChatMember") && id != "-100123" {
+			t.Errorf("health probed %q", id)
+		}
+		if serveTelegramHealthProbe(w, r, true, true) {
+			return
+		}
+		if id == "123" {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":123,"type":"private"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":-100123,"username":"Channel","type":"channel"}}`))
+	}))
+	defer srv.Close()
+	svc := new(MockConnectIntegrationService)
+	svc.On("Connect", mock.Anything, mock.MatchedBy(func(p service.ConnectParams) bool {
+		return p.ExternalID == "-100123" && p.Metadata["channel_username"] == "channel"
+	})).Return(nil, domain.ErrIntegrationClaimedByOtherTenant).Times(3)
+	h := NewConnectHandler(svc, new(MockBusinessService), nil, ConnectConfig{telegramAPIBaseURL: srv.URL}, srv.Client())
+	for _, input := range []string{"@Channel", " @channel ", "-100123", "123"} {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/telegram/connect", strings.NewReader(`{"channel_id":"`+input+`"}`))
+		rr := httptest.NewRecorder()
+		h.ConnectTelegram(rr, req.WithContext(connectBizCtx(uuid.New(), uuid.New(), authz.PermIntegrationsConnect)))
+		if input == "123" {
+			require.Equal(t, http.StatusBadRequest, rr.Code)
+			require.Contains(t, rr.Body.String(), "api_rejected")
+		} else {
+			require.Equal(t, http.StatusConflict, rr.Code)
+		}
+	}
+	svc.AssertExpectations(t)
+}
+
+func TestRefreshTelegramCanonicalLookup(t *testing.T) {
+	for _, input := range []string{"-100123", "@Channel", "CHANNEL"} {
+		t.Run(input, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if id := r.URL.Query().Get("chat_id"); id != "-100123" {
+					t.Errorf("unexpected lookup %s", id)
+				}
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"id":-100123,"username":"NewName","title":"New","type":"channel"}}`))
+			}))
+			defer srv.Close()
+			svc := new(MockConnectIntegrationService)
+			business, id := uuid.New(), uuid.New()
+			svc.On("ListByBusinessAndPlatform", mock.Anything, business, "telegram").Return([]domain.Integration{{ID: id, ExternalID: "-100123", Metadata: map[string]any{"channel_username": "channel", "linked_chat_id": -2}}}, nil)
+			svc.On("UpdateMetadata", mock.Anything, id, map[string]any{"channel_title": "New", "channel_username": "newname", "linked_group_status": "no_linked_group"}).Return(nil)
+			h := NewConnectHandler(svc, new(MockBusinessService), nil, ConnectConfig{telegramAPIBaseURL: srv.URL}, srv.Client())
+			req := httptest.NewRequest(http.MethodPost, "/integrations/telegram/refresh", strings.NewReader(`{"channel_id":"`+input+`"}`))
+			rr := httptest.NewRecorder()
+			h.RefreshTelegramLinkedGroup(rr, req.WithContext(connectBizCtx(business, uuid.New(), authz.PermIntegrationsConnect)))
+			require.Equal(t, http.StatusOK, rr.Code)
+			svc.AssertExpectations(t)
+		})
+	}
+}

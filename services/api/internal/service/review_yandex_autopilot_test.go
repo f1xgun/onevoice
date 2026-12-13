@@ -72,6 +72,8 @@ func TestAutopilot_YandexAgeAndRatingGuards(t *testing.T) {
 		{"old publication despite recent ingestion", func(r *domain.Review) {
 			r.PlatformMeta[apiplatform.YandexReviewPublishedAtKey] = time.Now().Add(-8 * 24 * time.Hour).Format(time.RFC3339)
 		}},
+		{"synthetic ID", func(r *domain.Review) { r.ExternalID = "yreview-123" }},
+		{"question", func(r *domain.Review) { r.Text = "Когда откроетесь?" }},
 		{"unknown date", func(r *domain.Review) { r.PlatformMeta = nil }},
 		{"future date", func(r *domain.Review) {
 			r.PlatformMeta[apiplatform.YandexReviewPublishedAtKey] = time.Now().Add(time.Hour).Format(time.RFC3339)
@@ -198,4 +200,45 @@ func TestAutopilot_YandexFailedSendHasNoReceiptAndKeepsDraft(t *testing.T) {
 	require.NotEmpty(t, repo.updateDraftCalls)
 	assert.Equal(t, domain.ReviewDraftStatusReady, repo.updateDraftCalls[len(repo.updateDraftCalls)-1].Status)
 	assert.Equal(t, tools.YandexBusinessReplyReview, replyToolForPlatform("yandex_business"))
+}
+
+func TestAutopilot_RedisFailureDefers(t *testing.T) {
+	pub := &fakeAutoPublisher{}
+	d := newAutopilotDrafter(t, pub, nil, "Спасибо!")
+	repo := &deferredReviewRepo{fakeReviewRepo: &fakeReviewRepo{}, deferred: map[string]bool{}}
+	d.reviewRepo = repo
+	server := wireYandexCounter(t, d)
+	server.SetError("ERR unavailable")
+	review := newYandexReview()
+	require.NoError(t, runDraftOne(t, d, businessWithID(), review))
+	require.Zero(t, pub.count())
+	require.True(t, repo.deferred[review.ID])
+}
+
+func TestAutopilot_RechecksBusinessBeforeSending(t *testing.T) {
+	biz := businessWithID()
+	biz.Address = "Бажова, 68"
+	disabled := *biz
+	disabled.Settings = autopilotSettings(false, 5)
+	manual := *biz
+	manual.Settings = map[string]interface{}{"tool_approvals": map[string]interface{}{tools.TelegramReplyToComment: "manual"}}
+	for _, tc := range []struct {
+		name     string
+		business *domain.Business
+		review   *domain.Review
+	}{
+		{"disabled", &disabled, positiveTelegramReview()},
+		{"factual disabled", &disabled, factualReview()},
+		{"permission changed", &manual, positiveTelegramReview()},
+		{"missing business", nil, positiveTelegramReview()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := &fakeAutoPublisher{}
+			d := newAutopilotDrafter(t, pub, nil, "Спасибо!")
+			d.businessRepo = &fakeBusinessRepo{business: tc.business}
+			tc.review.BusinessID = biz.ID.String()
+			require.NoError(t, d.generateOne(context.Background(), biz, tc.review, nil, true))
+			require.Zero(t, pub.count())
+		})
+	}
 }

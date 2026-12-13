@@ -80,19 +80,6 @@ func TestComputeDrift_NoFalsePositives(t *testing.T) {
 			stored:   map[string]string{platform.FieldTitle: "Shop", platform.FieldDescription: "d", platform.FieldWebsite: "https://example.com/"},
 			remote:   map[string]string{platform.FieldTitle: "Shop", platform.FieldDescription: "d", platform.FieldWebsite: "example.com"},
 		},
-		{
-			name:     "yandex_schedule_shared_boundary",
-			platform: a2a.AgentYandexBusiness,
-			stored:   map[string]string{platform.FieldSchedule: `{"monday":{"open":"09:00","close":"21:00"}}`},
-			// Rendered, localized, day-grouped — shares the 09:00 boundary.
-			remote: map[string]string{platform.FieldSchedule: "Пн-Пт 09:00–21:00"},
-		},
-		{
-			name:     "yandex_schedule_remote_unknown",
-			platform: a2a.AgentYandexBusiness,
-			stored:   map[string]string{platform.FieldSchedule: `{"monday":{"open":"09:00","close":"21:00"}}`},
-			remote:   map[string]string{platform.FieldSchedule: ""},
-		},
 	}
 
 	for _, tc := range cases {
@@ -124,8 +111,8 @@ func TestComputeDrift_RealDivergences(t *testing.T) {
 		{
 			name:     "yandex_schedule_disjoint_hours",
 			platform: a2a.AgentYandexBusiness,
-			stored:   map[string]string{platform.FieldSchedule: `{"monday":{"open":"09:00","close":"21:00"}}`},
-			remote:   map[string]string{platform.FieldSchedule: "10:00–18:00"},
+			stored:   map[string]string{platform.FieldSchedule: storedYandexWeek()},
+			remote:   map[string]string{platform.FieldSchedule: "Пн-Вс 10:00–18:00"},
 			want:     platform.FieldSchedule,
 		},
 	}
@@ -136,5 +123,46 @@ func TestComputeDrift_RealDivergences(t *testing.T) {
 				t.Fatalf("expected drift on [%s], got %v", tc.want, drift)
 			}
 		})
+	}
+}
+
+func yandexWeekSettings() map[string]interface{} {
+	days := make([]map[string]string, 0, 7)
+	for _, key := range []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"} {
+		days = append(days, map[string]string{"day": key, "open": "09:00", "close": "21:00"})
+	}
+	return map[string]interface{}{"schedule": days}
+}
+
+func storedYandexWeek() string {
+	b := &domain.Business{Settings: yandexWeekSettings()}
+	return platform.SyncedSnapshot(b, a2a.AgentYandexBusiness)[platform.FieldSchedule]
+}
+
+func TestScheduleDrift(t *testing.T) {
+	stored := storedYandexWeek()
+	for _, tc := range []struct {
+		remote string
+		drift  bool
+	}{
+		{stored, false},
+		{"Пн–Пт 9:00–21:00, Сб-Вс 09:00-21:00", false},
+		{"Ежедневно 09:00-21:00", false},
+		{"Пн-Вс 09:00-18:00", true},
+		{"Пн-Сб 09:00-21:00", true},
+		{"Пн-Сб 09:00-21:00, Вс выходной", true},
+		{"Пн-Вт 09:00-21:00, Ср 10:00-21:00, Чт-Вс 09:00-21:00", true},
+		{"", false},
+		{"неизвестно 10:00-18:00", false},
+		{"Пн-Пт 10:00-18:00, ошибка", false},
+	} {
+		t.Run(tc.remote, func(t *testing.T) {
+			if got := scheduleDrift(stored, tc.remote); got != tc.drift {
+				t.Fatalf("drift=%v, want %v", got, tc.drift)
+			}
+		})
+	}
+	if scheduleDrift("", "Круглосуточно") {
+		t.Fatal("missing local hours must not cause drift")
 	}
 }

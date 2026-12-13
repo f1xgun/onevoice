@@ -165,7 +165,7 @@ func (t *Turn) finalizeStranded(parentCtx context.Context, msg *domain.Message) 
 
 // reemitApprovalEvent writes a tool_approval_required SSE event from the persisted batch (no orch hop).
 // See docs/services/chatturn-hitl.md.
-func (t *Turn) reemitApprovalEvent(w http.ResponseWriter, batch *domain.PendingToolCallBatch) {
+func (t *Turn) reemitApprovalEvent(ctx context.Context, w http.ResponseWriter, batch *domain.PendingToolCallBatch) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -179,12 +179,23 @@ func (t *Turn) reemitApprovalEvent(w http.ResponseWriter, batch *domain.PendingT
 
 	calls := make([]sse.ApprovalCall, 0, len(batch.Calls))
 	for _, call := range batch.Calls {
+		floor := call.FloorAtPause
+		if floor == "" {
+			floor = domain.ToolFloorManual
+		}
+		var fields []string
+		if t.deps.ToolsCache != nil {
+			fields = t.deps.ToolsCache.EditableFieldsForContext(ctx, call.ToolName)
+		}
+		if fields == nil {
+			fields = []string{}
+		}
 		calls = append(calls, sse.ApprovalCall{
 			CallID:         call.CallID,
 			ToolName:       call.ToolName,
 			Args:           call.Arguments,
-			EditableFields: []string{},
-			Floor:          domain.ToolFloorManual,
+			EditableFields: fields,
+			Floor:          floor,
 		})
 	}
 	data, _ := sse.Marshal(sse.Event{
@@ -220,10 +231,7 @@ func (t *Turn) sseInlineError(w http.ResponseWriter) {
 
 // streamResume is the rejoin path: a new chat request arrives while a batch is
 // still resolving, so we re-attach to the orchestrator resume stream and
-// finalize the assistant Message. It re-supplies the active-platform /
-// whitelist context (but not fresh approvals — the orchestrator falls back to
-// base floors) so the post-approval LLM continuation keeps offering the
-// business's platform tools instead of dropping every {platform}__action call.
+// finalize the assistant message using fresh policy and plan data.
 // See docs/services/chatturn-hitl.md.
 func (t *Turn) streamResume(
 	ctx context.Context,
@@ -237,54 +245,67 @@ func (t *Turn) streamResume(
 		t.sseInlineError(w)
 		return OutcomeInlineError, nil
 	}
-	body := t.resumeBody(ctx, batch.BusinessID, batch.ProjectID)
+	body, err := t.resumeBody(ctx, batch.BusinessID, batch.ProjectID)
+	if err != nil {
+		slog.ErrorContext(ctx, "chatturn: resume policy unavailable", "error", err)
+		t.sseInlineError(w)
+		return OutcomeInlineError, err
+	}
 	return t.runResumeStream(ctx, w, conversationID, activeMsg, batch.BusinessID, batch.UserID, batchID, body)
 }
 
-// resumeBody assembles the rejoin resume request body. It mirrors the
-// approve-path body in the HITL handler: active_integrations from the
-// business's active platforms and whitelist_mode / allowed_tools from the
-// conversation's project, so the orchestrator rebuilds AvailableTools with the
-// platform tools the post-approval continuation may emit. Any lookup failure
-// degrades that field to empty rather than failing the rejoin. Returns nil when
-// businessID is unparseable, preserving the prior nil-body behavior.
-func (t *Turn) resumeBody(ctx context.Context, businessID, projectID string) []byte {
-	bizUUID, err := uuid.Parse(businessID)
+func (t *Turn) resumeBody(ctx context.Context, businessID, projectID string) ([]byte, error) {
+	id, err := uuid.Parse(businessID)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("parse resume business: %w", err)
 	}
-
-	active := make([]string, 0)
-	integrations, listErr := t.deps.Integrations.ListByBusinessID(ctx, bizUUID)
-	if listErr != nil {
-		slog.WarnContext(ctx, "chatturn: resume: failed to list integrations for active-platform body", "error", listErr)
-	} else {
-		seen := make(map[string]bool, len(integrations))
-		for _, integ := range integrations {
-			if integ.Status == domain.IntegrationStatusActive && !seen[integ.Platform] {
-				active = append(active, integ.Platform)
-				seen[integ.Platform] = true
-			}
-		}
+	business, err := t.deps.Business.GetByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("load resume business: %w", err)
 	}
-
-	var whitelistMode string
-	var allowedTools []string
+	if business == nil || business.ID != id {
+		return nil, domain.ErrBusinessNotFound
+	}
+	var project *domain.Project
 	if projectID != "" {
-		if projUUID, perr := uuid.Parse(projectID); perr == nil {
-			if proj, perr := t.deps.Projects.GetByID(ctx, bizUUID, projUUID); perr == nil && proj != nil {
-				whitelistMode = string(proj.WhitelistMode)
-				allowedTools = proj.AllowedTools
-			}
+		pid, parseErr := uuid.Parse(projectID)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse resume project: %w", parseErr)
+		}
+		project, err = t.deps.Projects.GetByID(ctx, id, pid)
+		switch {
+		case errors.Is(err, domain.ErrProjectNotFound):
+			project = nil
+		case err != nil:
+			return nil, fmt.Errorf("load resume project: %w", err)
+		case project == nil:
+			return nil, fmt.Errorf("empty resume project")
 		}
 	}
+	active, err := ActivePlatforms(ctx, t.deps.Integrations, id)
+	if err != nil {
+		return nil, err
+	}
+	return ResumePayload(ctx, business, project, active, t.deps.PlanResolver)
+}
 
-	raw, _ := json.Marshal(map[string]interface{}{
-		"active_integrations": active,
-		"whitelist_mode":      whitelistMode,
-		"allowed_tools":       allowedTools,
+// ResumePayload keeps the HTTP, rejoin and Telegram continuations on the same policy.
+func ResumePayload(ctx context.Context, business *domain.Business, project *domain.Project, active []string, plans PlanResolver) ([]byte, error) {
+	var overrides map[string]domain.ToolFloor
+	var mode, tier string
+	var allowed []string
+	if project != nil {
+		overrides = project.ApprovalOverrides
+		mode = string(project.WhitelistMode)
+		allowed = project.AllowedTools
+	}
+	if plans != nil {
+		tier = plans.Resolve(ctx, business.ID).RateLimitTier
+	}
+	return json.Marshal(map[string]any{
+		"business_approvals": business.ToolApprovals(), "project_approval_overrides": overrides,
+		"active_integrations": active, "whitelist_mode": mode, "allowed_tools": allowed, "tier": tier,
 	})
-	return raw
 }
 
 // ResumeApproved is the primary approve→resume path (POST /chat/{id}/resume).

@@ -1,7 +1,7 @@
 package service
 
 import (
-	"regexp"
+	"bytes"
 	"sort"
 	"strings"
 
@@ -70,50 +70,16 @@ func normalizeWebsite(s string) string {
 	return s
 }
 
-// timeToken matches an HH:MM clock time in either a schedule JSON or a rendered
-// hours string.
-var timeToken = regexp.MustCompile(`\b(\d{1,2}):(\d{2})\b`)
-
-// extractTimes returns the set of HH:MM tokens (hour zero-padded) found in s.
-func extractTimes(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range timeToken.FindAllStringSubmatch(s, -1) {
-		h := m[1]
-		if len(h) == 1 {
-			h = "0" + h
-		}
-		out[h+":"+m[2]] = true
-	}
-	return out
-}
-
-// scheduleDrift compares the stored Yandex schedule JSON (scheduleToYandexJSON
-// output) against the RENDERED hours string the RPA agent reads back. The two
-// formats are structurally different (English-day JSON vs a localized rendered
-// string), so a literal compare would always false-positive. Instead it compares
-// the set of HH:MM boundary times and flags drift only when both sides carry
-// times AND share no boundary at all — a clear contradiction (e.g. stored
-// 09:00–21:00 vs remote 10:00–18:00), tolerant of day-grouping and
-// localization differences.
-//
-// It returns false (no drift) whenever the stored schedule is empty (OneVoice
-// pushed nothing, so there is nothing to drift from) or the remote hours are
-// empty/unreadable (unknown, never drift). This is the flagged hours-format
-// tolerance trade-off: it favors zero false positives over catching partial
-// hour changes.
+// Both sides must describe a known week. Cosmetic grouping and padding
+// disappear when the same parser used for adoption normalizes each day.
 func scheduleDrift(storedJSON, remoteRendered string) bool {
-	storedTimes := extractTimes(storedJSON)
-	if len(storedTimes) == 0 {
+	if storedJSON == "" || remoteRendered == "" {
 		return false
 	}
-	remoteTimes := extractTimes(remoteRendered)
-	if len(remoteTimes) == 0 {
+	stored, err := platform.ScheduleFromYandexSnapshot(storedJSON)
+	if err != nil {
 		return false
 	}
-	for t := range storedTimes {
-		if remoteTimes[t] {
-			return false
-		}
-	}
-	return true
+	remote, err := platform.ScheduleFromYandexSnapshot(remoteRendered)
+	return err == nil && !bytes.Equal(stored, remote)
 }
