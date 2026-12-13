@@ -2573,3 +2573,22 @@ func TestTelegramCanonicalClaimGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestSetMetadataKeys_DelegatesOnlySelectedKeys(t *testing.T) {
+	id := uuid.New()
+	called := false
+	repo := &mockIntegrationRepository{
+		getByIDFunc: func(context.Context, uuid.UUID) (*domain.Integration, error) {
+			return &domain.Integration{ID: id, Platform: "yandex_business", Metadata: map[string]any{"connection_health": "old"}}, nil
+		},
+		setMetadataKeysFunc: func(_ context.Context, got uuid.UUID, keys map[string]any) error {
+			called = true
+			require.Equal(t, id, got)
+			require.Equal(t, map[string]any{"business_name": "Selected"}, keys)
+			return nil
+		},
+	}
+	svc := NewIntegrationService(repo, testEnvelope(t, testEncryptor(t)), nil, nil, audit.Nop())
+	require.NoError(t, svc.SetMetadataKeys(t.Context(), id, map[string]any{"business_name": "Selected"}))
+	require.True(t, called)
+}

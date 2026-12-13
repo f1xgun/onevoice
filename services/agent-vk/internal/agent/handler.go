@@ -30,17 +30,17 @@ type TokenFetcher = agentbase.TokenResolver
 
 // VKClient abstracts VK API operations for testability.
 type VKClient interface {
-	EditPost(groupID string, postID int, text string) error
-	DeletePost(groupID string, postID int) error
-	PublishPost(groupID, text string) (int64, error)
-	PostPhoto(groupID, photoURL, caption string) (int64, error)
-	SchedulePost(groupID, text string, publishDate int64) (int64, error)
-	UpdateGroupInfo(groupID, description string) error
-	GetComments(groupID string, postID, count int) ([]map[string]interface{}, error)
-	ReplyComment(groupID string, postID, commentID int, text string) (int, error)
-	DeleteComment(groupID string, commentID int) error
-	GetCommunityInfo(groupID string) (map[string]interface{}, error)
-	GetWallPosts(groupID string, count int) ([]map[string]interface{}, int, error)
+	EditPost(ctx context.Context, groupID string, postID int, text string) error
+	DeletePost(ctx context.Context, groupID string, postID int) error
+	PublishPost(ctx context.Context, groupID, text string) (int64, error)
+	PostPhoto(ctx context.Context, groupID, photoURL, caption string) (int64, error)
+	SchedulePost(ctx context.Context, groupID, text string, publishDate int64) (int64, error)
+	UpdateGroupInfo(ctx context.Context, groupID, description string) error
+	GetComments(ctx context.Context, groupID string, postID, count int) ([]map[string]interface{}, error)
+	ReplyComment(ctx context.Context, groupID string, postID, commentID int, text string) (int, error)
+	DeleteComment(ctx context.Context, groupID string, commentID int) error
+	GetCommunityInfo(ctx context.Context, groupID string) (map[string]interface{}, error)
+	GetWallPosts(ctx context.Context, groupID string, count int) ([]map[string]interface{}, int, error)
 }
 
 // VKClientFactory creates a VK client from an access token.
@@ -161,7 +161,11 @@ func resolveGroupTarget(supplied, resolved string) string {
 
 func (h *Handler) groupToken(ctx context.Context, req a2a.ToolRequest) (info TokenInfo, groupID string, err error) {
 	suppliedGroupID, _ := req.Args["group_id"].(string)
-	info, err = agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, suppliedGroupID, req.Tool)
+	lookupID := strings.TrimPrefix(suppliedGroupID, "-")
+	if _, parseErr := strconv.ParseUint(lookupID, 10, 64); parseErr != nil {
+		lookupID = suppliedGroupID
+	}
+	info, err = agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, lookupID, req.Tool)
 	if err != nil {
 		return TokenInfo{}, "", err
 	}
@@ -232,7 +236,7 @@ func (h *Handler) publishPost(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 	}
 	text, _ := req.Args["text"].(string)
 
-	postID, err := client.PublishPost(groupID, text)
+	postID, err := client.PublishPost(ctx, groupID, text)
 	if err != nil {
 		if strict, _ := req.Args[strictTargetArg].(bool); strict {
 			return nil, a2a.NewNonRetryableError(err)
@@ -254,7 +258,7 @@ func (h *Handler) postPhoto(ctx context.Context, req a2a.ToolRequest) (*a2a.Tool
 	if err != nil {
 		return nil, err
 	}
-	postID, err := client.PostPhoto(groupID, photoURL, caption)
+	postID, err := client.PostPhoto(ctx, groupID, photoURL, caption)
 	if err != nil {
 		if strict, _ := req.Args[strictTargetArg].(bool); strict {
 			return nil, a2a.NewNonRetryableError(err)
@@ -286,11 +290,14 @@ func (h *Handler) schedulePost(ctx context.Context, req a2a.ToolRequest) (*a2a.T
 	if err != nil {
 		return nil, err
 	}
-	postID, err := client.SchedulePost(groupID, text, publishDate)
+	postID, err := client.SchedulePost(ctx, groupID, text, publishDate)
 	if err != nil {
+		if strict, _ := req.Args[strictTargetArg].(bool); strict {
+			return nil, a2a.NewNonRetryableError(err)
+		}
 		return nil, fmt.Errorf("vk: schedule post: %w", classifyVKError(err))
 	}
-	return a2a.OK(req, map[string]any{"post_id": float64(postID), "scheduled": true}), nil
+	return a2a.OK(req, map[string]any{"post_id": float64(postID), "scheduled": true, "external_id": groupID}), nil
 }
 
 // parsePublishDate accepts a Unix timestamp string or RFC3339 formatted date.
@@ -312,7 +319,7 @@ func (h *Handler) updateGroupInfo(ctx context.Context, req a2a.ToolRequest) (*a2
 	}
 	description, _ := req.Args["description"].(string)
 
-	if err := client.UpdateGroupInfo(groupID, description); err != nil {
+	if err := client.UpdateGroupInfo(ctx, groupID, description); err != nil {
 		return nil, fmt.Errorf("vk: update group info: %w", classifyVKError(err))
 	}
 
@@ -330,7 +337,11 @@ func (h *Handler) getComments(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 		slog.Warn("vk agent: invalid post_id param, treating as absent", "error", err)
 		postID = 0
 	}
-	count, err := a2a.GetIntParam(req.Args, "count", defaultCommentCount)
+	countKey := "count"
+	if _, ok := req.Args[countKey]; !ok {
+		countKey = "limit"
+	}
+	count, err := a2a.GetIntParam(req.Args, countKey, defaultCommentCount)
 	if err != nil {
 		slog.Warn("vk agent: invalid count param, using default", "error", err)
 		count = defaultCommentCount
@@ -343,7 +354,7 @@ func (h *Handler) getComments(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 	}
 
 	if postID == 0 {
-		posts, _, postsErr := client.GetWallPosts(groupID, recentPostsBatchSize)
+		posts, _, postsErr := client.GetWallPosts(ctx, groupID, recentPostsBatchSize)
 		if postsErr != nil {
 			return nil, fmt.Errorf("vk: get latest posts: %w", classifyVKError(postsErr))
 		}
@@ -357,7 +368,7 @@ func (h *Handler) getComments(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 			if !ok {
 				continue
 			}
-			cs, cErr := client.GetComments(groupID, id, count)
+			cs, cErr := client.GetComments(ctx, groupID, id, count)
 			if cErr != nil {
 				return nil, fmt.Errorf("vk: get comments for post %d: %w", id, classifyVKError(cErr))
 			}
@@ -366,7 +377,7 @@ func (h *Handler) getComments(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 		return a2a.OK(req, map[string]any{"comments": merged, "count": len(merged)}), nil
 	}
 
-	comments, err := client.GetComments(groupID, postID, count)
+	comments, err := client.GetComments(ctx, groupID, postID, count)
 	if err != nil {
 		return nil, fmt.Errorf("vk: get comments: %w", classifyVKError(err))
 	}
@@ -392,7 +403,7 @@ func (h *Handler) replyComment(ctx context.Context, req a2a.ToolRequest) (*a2a.T
 	if err != nil {
 		return nil, err
 	}
-	newCommentID, err := client.ReplyComment(groupID, postID, commentID, text)
+	newCommentID, err := client.ReplyComment(ctx, groupID, postID, commentID, text)
 	if err != nil {
 		return nil, fmt.Errorf("vk: reply comment: %w", classifyVKError(err))
 	}
@@ -409,7 +420,7 @@ func (h *Handler) deleteComment(ctx context.Context, req a2a.ToolRequest) (*a2a.
 	if err != nil {
 		return nil, err
 	}
-	if err := client.DeleteComment(groupID, commentID); err != nil {
+	if err := client.DeleteComment(ctx, groupID, commentID); err != nil {
 		return nil, fmt.Errorf("vk: delete comment: %w", classifyVKError(err))
 	}
 	return a2a.OK(req, map[string]any{"status": "deleted"}), nil
@@ -424,7 +435,7 @@ func (h *Handler) getCommunityInfo(ctx context.Context, req a2a.ToolRequest) (*a
 		return nil, a2a.NewNonRetryableError(fmt.Errorf("vk: group_id is required"))
 	}
 
-	info, err := client.GetCommunityInfo(groupID)
+	info, err := client.GetCommunityInfo(ctx, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("vk: get community info: %w", classifyVKError(err))
 	}
@@ -452,7 +463,7 @@ func (h *Handler) getWallPosts(ctx context.Context, req a2a.ToolRequest) (*a2a.T
 		count = maxWallPostCount
 	}
 
-	posts, total, err := client.GetWallPosts(groupID, count)
+	posts, total, err := client.GetWallPosts(ctx, groupID, count)
 	if err != nil {
 		return nil, fmt.Errorf("vk: get wall posts: %w", classifyVKError(err))
 	}

@@ -80,6 +80,9 @@ func (e *NATSExecutor) dispatch(ctx context.Context, req a2a.ToolRequest) (inter
 		return nil, ErrDenyListed
 	}
 
+	if dl, ok := ctx.Deadline(); ok && req.Deadline == nil {
+		req.Deadline = &dl
+	}
 	data, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("natsexec: marshal request: %w", err)

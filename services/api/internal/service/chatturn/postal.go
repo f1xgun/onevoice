@@ -468,12 +468,14 @@ func (t *Turn) recordPostsAndReviews(
 
 			status := postStatusPublished
 			var publishedAt, scheduledAt *time.Time
+			if info.scheduled {
+				scheduledAt = parseScheduleTime(tc.Arguments[info.scheduleField])
+			}
 			switch {
 			case tr.IsError:
 				status = taskStatusError
 			case info.scheduled:
 				status = "scheduled"
-				scheduledAt = parseScheduleTime(tc.Arguments[info.scheduleField])
 			default:
 				now := time.Now()
 				publishedAt = &now

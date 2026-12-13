@@ -985,3 +985,21 @@ func TestChatVerificationIntent_YandexInfoWithoutVerifiableFields(t *testing.T) 
 	require.Equal(t, "first", target)
 	require.Equal(t, domain.VerificationUnverifiable, status)
 }
+
+func TestRecordPosts_FailedVKScheduleRetainsPublishDate(t *testing.T) {
+	repo := &fakePostRepo{}
+	integrations := &fakeIntegrations{rows: []domain.Integration{
+		{Platform: a2a.AgentVK, Status: domain.IntegrationStatusActive, ExternalID: "123"},
+	}}
+	turn := &Turn{deps: Deps{Posts: repo, Integrations: integrations}}
+	turn.recordPostsAndReviews(t.Context(), uuid.NewString(), "msg",
+		[]domain.ToolCall{{ID: "c", Name: tools.VKSchedulePost, Arguments: map[string]any{"group_id": "-123", "text": "later", "publish_date": "1893456000"}}},
+		[]domain.ToolResult{{ToolCallID: "c", IsError: true, Code: "rate_limit_exceeded", Content: map[string]any{"error": "failed"}}})
+	require.Len(t, repo.created, 1)
+	post := repo.created[0]
+	require.Equal(t, taskStatusError, post.Status)
+	require.Equal(t, "123", post.PlatformResults[a2a.AgentVK].ExternalID)
+	require.NotNil(t, post.ScheduledAt)
+	require.Equal(t, int64(1893456000), post.ScheduledAt.Unix())
+	require.Nil(t, post.PublishedAt)
+}

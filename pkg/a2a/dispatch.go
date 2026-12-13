@@ -30,16 +30,19 @@ func RequestTool(ctx context.Context, nc MsgRequester, subject string, req ToolR
 	if nc == nil {
 		return nil, errors.New("nil NATS requester")
 	}
-	data, err := json.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if dl, ok := ctx.Deadline(); ok && req.Deadline == nil {
+		req.Deadline = &dl
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
 	msg, err := nc.RequestMsgWithContext(ctx, &natslib.Msg{Subject: subject, Data: data})
 	if err != nil {
 		return nil, &requestError{"nats request", "nats request to " + subject, err}

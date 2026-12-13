@@ -61,7 +61,7 @@ func (c *TelegramOwnerLinkConsumer) Subscribe(nc *natslib.Conn) (func(), error) 
 	if !c.links.Enabled() {
 		return nil, errors.New("telegram owner-link consumer: bot username unset — owner-link handshake disabled")
 	}
-	sub, err := nc.Subscribe(a2a.TelegramOwnerLinkSubject, func(msg *natslib.Msg) {
+	sub, err := nc.QueueSubscribe(a2a.TelegramOwnerLinkSubject, "api-"+a2a.TelegramOwnerLinkSubject, func(msg *natslib.Msg) {
 		var link a2a.TelegramOwnerLink
 		if err := json.Unmarshal(msg.Data, &link); err != nil {
 			slog.Warn("telegram owner-link consumer: dropping malformed handshake payload", "error", err)

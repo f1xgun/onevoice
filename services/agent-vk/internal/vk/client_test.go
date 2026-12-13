@@ -159,7 +159,7 @@ func TestClient_PublishPost_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	postID, err := c.PublishPost("-123456", "Hello")
+	postID, err := c.PublishPost(t.Context(), "-123456", "Hello")
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(12345), postID)
@@ -170,7 +170,7 @@ func TestClient_UpdateGroupInfo_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	err := c.UpdateGroupInfo("-123456", "New desc")
+	err := c.UpdateGroupInfo(t.Context(), "-123456", "New desc")
 
 	require.NoError(t, err)
 }
@@ -180,7 +180,7 @@ func TestClient_GetComments_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	comments, err := c.GetComments("-123456", 42, 10)
+	comments, err := c.GetComments(t.Context(), "-123456", 42, 10)
 
 	require.NoError(t, err)
 	require.Len(t, comments, 1)
@@ -198,7 +198,7 @@ func TestClient_PermanentError_Code5(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.PublishPost("-123456", "Hello")
+	_, err := c.PublishPost(t.Context(), "-123456", "Hello")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "User authorization failed")
@@ -209,7 +209,7 @@ func TestClient_RateLimitError_Code6(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.PublishPost("-123456", "Hello")
+	_, err := c.PublishPost(t.Context(), "-123456", "Hello")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Too many requests")
@@ -222,7 +222,7 @@ func TestClient_NetworkError(t *testing.T) {
 	_ = l.Close()
 
 	c := vk.NewWithBaseURL("test-token", "http://"+addr+"/method/")
-	_, pubErr := c.PublishPost("-123456", "Hello")
+	_, pubErr := c.PublishPost(t.Context(), "-123456", "Hello")
 
 	require.Error(t, pubErr)
 }
@@ -248,7 +248,7 @@ func TestClient_PostPhoto_Success(t *testing.T) {
 	defer restore()
 
 	c := newClient(srv)
-	postID, err := c.PostPhoto("-123456", "https://images.example.test/image.png", "My caption")
+	postID, err := c.PostPhoto(t.Context(), "-123456", "https://images.example.test/image.png", "My caption")
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(12345), postID)
@@ -271,7 +271,7 @@ func TestClient_PostPhoto_RejectsSSRF(t *testing.T) {
 	}
 	c := newClient(srv)
 	for _, raw := range disallowed {
-		_, err := c.PostPhoto("-123456", raw, "caption")
+		_, err := c.PostPhoto(t.Context(), "-123456", raw, "caption")
 		require.Error(t, err, "PostPhoto(%q) must be rejected", raw)
 		require.ErrorIs(t, err, safefetch.ErrUnsafeURL, "PostPhoto(%q) must fail closed with ErrUnsafeURL", raw)
 		assert.Contains(t, err.Error(), "download image")
@@ -292,7 +292,7 @@ func TestClient_SchedulePost_Success(t *testing.T) {
 
 	futureTS := time.Now().Add(24 * time.Hour).Unix()
 	c := vk.NewWithBaseURL("test-token", srv.URL+"/method/")
-	postID, err := c.SchedulePost("-123456", "Future post", futureTS)
+	postID, err := c.SchedulePost(t.Context(), "-123456", "Future post", futureTS)
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(54321), postID)
@@ -304,7 +304,7 @@ func TestClient_ReplyComment_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	commentID, err := c.ReplyComment("-123456", 1, 5, "Thanks!")
+	commentID, err := c.ReplyComment(t.Context(), "-123456", 1, 5, "Thanks!")
 
 	require.NoError(t, err)
 	assert.Equal(t, 777, commentID)
@@ -330,7 +330,7 @@ func TestClient_ReplyComment_SendsFromGroup(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.ReplyComment("-123456", 1, 5, "x")
+	_, err := c.ReplyComment(t.Context(), "-123456", 1, 5, "x")
 	require.NoError(t, err)
 	assert.Equal(t, "-123456", capturedOwnerID, "owner_id should keep the leading minus")
 	assert.Equal(t, "123456", capturedFromGroup, "from_group must be the positive community id, not a flag")
@@ -341,7 +341,7 @@ func TestClient_DeleteComment_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	err := c.DeleteComment("-123456", 5)
+	err := c.DeleteComment(t.Context(), "-123456", 5)
 
 	require.NoError(t, err)
 }
@@ -351,7 +351,7 @@ func TestClient_GetCommunityInfo_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	info, err := c.GetCommunityInfo("-123456")
+	info, err := c.GetCommunityInfo(t.Context(), "-123456")
 
 	require.NoError(t, err)
 	assert.Equal(t, "Test Community", info["name"])
@@ -368,7 +368,7 @@ func TestClient_GetWallPosts_Success(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	posts, total, err := c.GetWallPosts("-123456", 10)
+	posts, total, err := c.GetWallPosts(t.Context(), "-123456", 10)
 
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
@@ -388,7 +388,7 @@ func TestClient_UpdateGroupInfo_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	err := c.UpdateGroupInfo("-123456", "desc")
+	err := c.UpdateGroupInfo(t.Context(), "-123456", "desc")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "User authorization failed")
@@ -399,7 +399,7 @@ func TestClient_GetCommunityInfo_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.GetCommunityInfo("-123456")
+	_, err := c.GetCommunityInfo(t.Context(), "-123456")
 
 	require.Error(t, err)
 }
@@ -409,7 +409,7 @@ func TestClient_GetWallPosts_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, _, err := c.GetWallPosts("-123456", 10)
+	_, _, err := c.GetWallPosts(t.Context(), "-123456", 10)
 
 	require.Error(t, err)
 }
@@ -430,7 +430,8 @@ func TestClient_GetComments_SurfacesOwnerReplyFromThread(t *testing.T) {
 						"count": 2,
 						"items": []map[string]interface{}{
 							{"id": 11, "text": "Older user reply", "date": 1700000050, "from_id": 888},
-							{"id": 12, "text": "Owner answer", "date": 1700000100, "from_id": -123456},
+							{"id": 12, "text": "Root answer", "date": 1700000100, "from_id": -123456},
+							{"id": 14, "text": "Owner answer", "date": 1700000300, "from_id": -123456, "reply_to_comment": 11},
 						},
 					},
 				},
@@ -442,12 +443,12 @@ func TestClient_GetComments_SurfacesOwnerReplyFromThread(t *testing.T) {
 	defer srv.Close()
 
 	c := vk.NewWithBaseURL("test-token", srv.URL+"/method/")
-	comments, err := c.GetComments("-123456", 42, 10)
+	comments, err := c.GetComments(t.Context(), "-123456", 42, 10)
 
 	require.NoError(t, err)
 	require.Len(t, comments, 2, "top-level + the user thread reply (owner replies are excluded)")
 	assert.Equal(t, "Top-level question", comments[0]["text"])
-	assert.Equal(t, "Owner answer", comments[0]["reply"])
+	assert.Equal(t, "Root answer", comments[0]["reply"])
 	assert.Equal(t, "Older user reply", comments[1]["text"])
 	assert.Equal(t, "Owner answer", comments[1]["reply"])
 }
@@ -476,7 +477,7 @@ func TestClient_GetComments_NestedUserReplyAfterOwnerHasNoReply(t *testing.T) {
 	defer srv.Close()
 
 	c := vk.NewWithBaseURL("test-token", srv.URL+"/method/")
-	comments, err := c.GetComments("-123456", 7, 10)
+	comments, err := c.GetComments(t.Context(), "-123456", 7, 10)
 
 	require.NoError(t, err)
 	require.Len(t, comments, 2)
@@ -492,7 +493,7 @@ func TestClient_GetComments_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.GetComments("-123456", 1, 10)
+	_, err := c.GetComments(t.Context(), "-123456", 1, 10)
 
 	require.Error(t, err)
 }
@@ -502,7 +503,7 @@ func TestClient_ReplyComment_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	_, err := c.ReplyComment("-123456", 1, 5, "reply")
+	_, err := c.ReplyComment(t.Context(), "-123456", 1, 5, "reply")
 
 	require.Error(t, err)
 }
@@ -512,7 +513,7 @@ func TestClient_DeleteComment_Error(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	err := c.DeleteComment("-123456", 5)
+	err := c.DeleteComment(t.Context(), "-123456", 5)
 
 	require.Error(t, err)
 }
@@ -529,7 +530,7 @@ func TestClient_PostPhoto_InvalidGroupID(t *testing.T) {
 	defer restore()
 
 	c := newClient(srv)
-	_, err := c.PostPhoto("not-a-number", "https://images.example.test/img.png", "cap")
+	_, err := c.PostPhoto(t.Context(), "not-a-number", "https://images.example.test/img.png", "cap")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid group_id")
@@ -540,7 +541,7 @@ func TestClient_UpdateGroupInfo_InvalidGroupID(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv)
-	err := c.UpdateGroupInfo("abc", "desc")
+	err := c.UpdateGroupInfo(t.Context(), "abc", "desc")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid group_id")
@@ -585,7 +586,7 @@ func TestHTTPTimeoutMechanism_BoundsStalledPeer(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.PublishPost("-123456", "Hello")
+		_, err := c.PublishPost(t.Context(), "-123456", "Hello")
 		done <- err
 	}()
 
@@ -628,10 +629,52 @@ func TestClient_GetComments_ResolvesAuthorsFromExtendedResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	comments, err := newClient(srv).GetComments("-123456", 42, 10)
+	comments, err := newClient(srv).GetComments(t.Context(), "-123456", 42, 10)
 	require.NoError(t, err)
 	require.Len(t, comments, 8)
 	for i, want := range []string{"Иван Петров", "Мария Иванова", "Кофейня", "Удалённый аккаунт ВКонтакте", "Пользователь ВКонтакте", "Сообщество ВКонтакте", "Заблокированный аккаунт ВКонтакте", "Пользователь ВКонтакте"} {
 		assert.Equal(t, want, comments[i]["author"])
 	}
+}
+
+func TestClient_SharesBudgetByCredential(t *testing.T) {
+	c := vk.New("one")
+	require.True(t, c.SharesLimiter(vk.New("one")))
+	require.False(t, c.SharesLimiter(vk.New("two")))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.PublishPost(ctx, "-123", "test")
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = c.PostPhoto(ctx, "-123", "https://images.example.test/photo.png", "")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPostPhoto_CancellationDuringUpload(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	restore := vk.SetPhotoFetcher(func(got context.Context, _ string) ([]byte, string, error) {
+		require.Equal(t, ctx, got)
+		return []byte("photo"), "image/jpeg", nil
+	})
+	defer restore()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/method/photos.getWallUploadServer":
+			_, _ = fmt.Fprintf(w, `{"response":{"upload_url":"http://%s/upload"}}`, r.Host)
+		case "/upload":
+			assert.NoError(t, r.ParseMultipartForm(1024))
+			cancel()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Error("upload did not stop on cancellation")
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	_, err := newClient(srv).PostPhoto(ctx, "-123", "https://images.example.test/photo.png", "")
+	require.ErrorIs(t, err, context.Canceled)
 }

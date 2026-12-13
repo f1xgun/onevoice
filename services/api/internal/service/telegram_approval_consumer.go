@@ -114,7 +114,7 @@ func (c *TelegramApprovalConsumer) Subscribe(nc *natslib.Conn) (func(), error) {
 	if c.secret == "" {
 		return nil, errors.New("telegram approval consumer: TELEGRAM_APPROVAL_HMAC_SECRET unset — approval plane disabled")
 	}
-	sub, err := nc.Subscribe(a2a.TelegramApprovalCallbackSubject, func(msg *natslib.Msg) {
+	sub, err := nc.QueueSubscribe(a2a.TelegramApprovalCallbackSubject, "api-"+a2a.TelegramApprovalCallbackSubject, func(msg *natslib.Msg) {
 		var cb a2a.TelegramApprovalCallback
 		if err := json.Unmarshal(msg.Data, &cb); err != nil {
 			slog.Warn("telegram approval consumer: dropping malformed callback payload", "error", err)

@@ -14,17 +14,10 @@ import (
 	"github.com/f1xgun/onevoice/pkg/hitldedupe"
 )
 
-// dedupePingTimeout bounds the Redis liveness probe at boot. A misconfigured
-// Redis must not block agent startup: if the ping doesn't return inside this
-// window we fall back to "no HITL dedupe" instead of stalling.
 const dedupePingTimeout = 2 * time.Second
 
-// NewDedupeClient parses redisURL, dials Redis, pings to confirm connectivity,
-// and returns a *hitldedupe.DedupeClient. Any failure (empty URL, parse error,
-// dial error, ping error) is logged at warn level and returns nil — callers
-// fall back to legacy behavior without HITL dedupe rather than refusing to
-// boot. This matches the pre-extraction behavior of newDedupeClient that was
-// duplicated 4× across services/agent-*/cmd/main.go.
+// NewDedupeClient disables dedupe only for missing or invalid configuration.
+// A temporary outage must not bypass the approval gate after startup.
 func NewDedupeClient(redisURL string) *hitldedupe.DedupeClient {
 	rdb := NewRedisClient(redisURL)
 	if rdb == nil {
@@ -44,13 +37,14 @@ func NewRedisClient(redisURL string) *redis.Client {
 		slog.Warn("REDIS_URL parse failed; Redis unavailable")
 		return nil
 	}
+	// Apply the probe and receipt deadlines to socket reads and writes too.
+	opts.ContextTimeoutEnabled = true
 	rdb := redis.NewClient(opts)
 	pingCtx, cancel := context.WithTimeout(context.Background(), dedupePingTimeout)
 	defer cancel()
 	if err := rdb.Ping(pingCtx).Err(); err != nil {
-		slog.Warn("Redis ping failed; Redis unavailable", "error", err)
-		_ = rdb.Close()
-		return nil
+		slog.Warn("Redis startup ping failed; keeping client for reconnect", "error", err)
+		return rdb
 	}
 	slog.Info("Redis connected", "redis_url", redactConnURL(redisURL))
 	return rdb

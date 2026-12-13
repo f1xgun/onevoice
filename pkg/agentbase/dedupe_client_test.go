@@ -5,6 +5,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/agentbase"
 )
@@ -19,13 +20,17 @@ func TestNewDedupeClient_ParseError_ReturnsNil(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-func TestNewDedupeClient_PingFails_ReturnsNil(t *testing.T) {
+func TestNewRedisClient_ReconnectsAfterFailedStartupPing(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addr := mr.Addr()
 	mr.Close()
 
-	got := agentbase.NewDedupeClient("redis://" + addr)
-	assert.Nil(t, got, "ping against a closed miniredis must return nil, not panic")
+	client := agentbase.NewRedisClient("redis://" + addr)
+	require.NotNil(t, client)
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	require.True(t, client.Options().ContextTimeoutEnabled)
+	require.NoError(t, mr.Restart())
+	require.NoError(t, client.Ping(t.Context()).Err())
 }
 
 func TestNewDedupeClient_HappyPath_ReturnsClient(t *testing.T) {

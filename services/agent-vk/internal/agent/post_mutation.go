@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
-	"github.com/f1xgun/onevoice/pkg/agentbase"
 	"github.com/f1xgun/onevoice/pkg/tools"
 )
 
@@ -23,7 +22,7 @@ func (h *Handler) mutatePost(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 	if req.Tool == tools.VKEditPost && !textOK {
 		return nil, a2a.NewNonRetryableError(fmt.Errorf("vk: text is required"))
 	}
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentVK, supplied, req.Tool)
+	info, _, err := h.groupToken(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -36,10 +35,10 @@ func (h *Handler) mutatePost(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 	client := h.clientFactory(info.UserToken)
 	status := "deleted"
 	if req.Tool == tools.VKEditPost {
-		err = client.EditPost(groupID, id, text)
+		err = client.EditPost(ctx, groupID, id, text)
 		status = "edited"
 	} else {
-		err = client.DeletePost(groupID, id)
+		err = client.DeletePost(ctx, groupID, id)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("vk: mutate post: %w", classifyVKError(err))

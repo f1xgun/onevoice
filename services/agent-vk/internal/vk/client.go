@@ -3,13 +3,19 @@ package vk
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	vkapi "github.com/SevereCloud/vksdk/v3/api"
+	"github.com/SevereCloud/vksdk/v3/object"
 	"golang.org/x/time/rate"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -51,21 +57,25 @@ func cleanVKText(s string) string {
 	return strings.TrimSpace(vkMentionRe.ReplaceAllString(s, "$1"))
 }
 
+const maxUploadRespBytes = 1 << 20
+
 // Client wraps the VK API for the OneVoice VK agent.
 type Client struct {
 	vk      *vkapi.VK
 	limiter *rate.Limiter
 }
 
+// Clients are short-lived. Only the budget is shared, keyed without retaining tokens.
+var tokenLimiters sync.Map // [sha256.Size]byte -> *rate.Limiter
+
 // New creates a new Client with the given access token.
 // A rate limiter of 3 requests/sec (burst 1) is applied to all VK API calls.
 func New(accessToken string) *Client {
 	vk := vkapi.NewVK(accessToken)
 	vk.Client = &http.Client{Timeout: vkHTTPTimeout}
-	return &Client{
-		vk:      vk,
-		limiter: rate.NewLimiter(defaultRateLimitPerSec, defaultRateLimitBurst),
-	}
+	key := sha256.Sum256([]byte(accessToken))
+	limiter, _ := tokenLimiters.LoadOrStore(key, rate.NewLimiter(defaultRateLimitPerSec, defaultRateLimitBurst))
+	return &Client{vk: vk, limiter: limiter.(*rate.Limiter)}
 }
 
 // NewWithBaseURL creates a Client pointing at a custom API base URL (for testing).
@@ -80,34 +90,29 @@ func NewWithBaseURL(accessToken, baseURL string) *Client {
 	}
 }
 
-// wait blocks until the rate limiter allows the next request.
-func (c *Client) wait() error {
-	return c.limiter.Wait(context.Background())
-}
-
 // PublishPost publishes a post to a VK community wall.
 // groupID should be the owner_id (negative for communities, e.g. "-123456").
-func (c *Client) PublishPost(groupID, text string) (int64, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) PublishPost(ctx context.Context, groupID, text string) (int64, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return 0, err
 	}
 	resp, err := c.vk.WallPost(vkapi.Params{
 		"owner_id": groupID,
 		"message":  text,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("vk wall.post: %w", err)
 	}
 	return int64(resp.PostID), nil
 }
 
-// PostPhoto downloads an image from photoURL, uploads it to VK via UploadGroupWallPhoto,
+// PostPhoto downloads an image from photoURL, uploads it to VK,
 // then publishes a wall post with the photo attachment and optional caption.
-func (c *Client) PostPhoto(groupID, photoURL, caption string) (int64, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) PostPhoto(ctx context.Context, groupID, photoURL, caption string) (int64, error) {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	imageBytes, ct, err := photoFetcher.Get(context.Background(), photoURL)
+	imageBytes, ct, err := photoFetcher.Get(ctx, photoURL)
 	if err != nil {
 		return 0, fmt.Errorf("vk: download image: %w", err)
 	}
@@ -121,7 +126,7 @@ func (c *Client) PostPhoto(groupID, photoURL, caption string) (int64, error) {
 		return 0, fmt.Errorf("vk: invalid group_id %q: %w", groupID, err)
 	}
 
-	photos, err := c.vk.UploadGroupWallPhoto(groupIDInt, bytes.NewReader(imageBytes))
+	photos, err := c.uploadWallPhoto(ctx, groupIDInt, imageBytes)
 	if err != nil {
 		return 0, fmt.Errorf("vk photos.saveWallPhoto: %w", err)
 	}
@@ -130,28 +135,78 @@ func (c *Client) PostPhoto(groupID, photoURL, caption string) (int64, error) {
 	}
 
 	attachment := fmt.Sprintf("photo%d_%d", photos[0].OwnerID, photos[0].ID)
+	if err := c.limiter.Wait(ctx); err != nil {
+		return 0, err
+	}
 	wallResp, err := c.vk.WallPost(vkapi.Params{
 		"owner_id":    "-" + strconv.Itoa(groupIDInt),
 		"message":     caption,
 		"attachments": attachment,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("vk wall.post (photo): %w", err)
 	}
 	return int64(wallResp.PostID), nil
 }
 
+// The SDK upload helper uses Client.Post without a context. Bind each step
+// to the same deadline, including the multipart upload between VK API calls.
+func (c *Client) uploadWallPhoto(ctx context.Context, groupID int, image []byte) (vkapi.PhotosSaveWallPhotoResponse, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
+		return nil, err
+	}
+	server, err := c.vk.PhotosGetWallUploadServer(vkapi.Params{"group_id": groupID}.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("photo", "photo.jpeg")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(image); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.UploadURL, &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, err := c.vk.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vk photo upload: HTTP %d", resp.StatusCode)
+	}
+	var uploaded object.PhotosWallUploadResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxUploadRespBytes)).Decode(&uploaded); err != nil {
+		return nil, err
+	}
+	if err := c.limiter.Wait(ctx); err != nil {
+		return nil, err
+	}
+	return c.vk.PhotosSaveWallPhoto(vkapi.Params{
+		"group_id": groupID, "server": uploaded.Server, "photo": uploaded.Photo, "hash": uploaded.Hash,
+	}.WithContext(ctx))
+}
+
 // SchedulePost publishes a postponed post to a VK community wall.
 // VK holds the post and automatically publishes it at publishDate (Unix timestamp).
-func (c *Client) SchedulePost(groupID, text string, publishDate int64) (int64, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) SchedulePost(ctx context.Context, groupID, text string, publishDate int64) (int64, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return 0, err
 	}
 	resp, err := c.vk.WallPost(vkapi.Params{
 		"owner_id":     groupID,
 		"message":      text,
 		"publish_date": publishDate,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("vk wall.post (scheduled): %w", err)
 	}
@@ -160,8 +215,8 @@ func (c *Client) SchedulePost(groupID, text string, publishDate int64) (int64, e
 
 // UpdateGroupInfo updates the description of a VK community.
 // groupID may be negative (e.g. "-123456") or bare numeric string ("123456").
-func (c *Client) UpdateGroupInfo(groupID, description string) error {
-	if err := c.wait(); err != nil {
+func (c *Client) UpdateGroupInfo(ctx context.Context, groupID, description string) error {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return err
 	}
 	numericID := strings.TrimPrefix(groupID, "-")
@@ -173,7 +228,7 @@ func (c *Client) UpdateGroupInfo(groupID, description string) error {
 	_, err = c.vk.GroupsEdit(vkapi.Params{
 		"group_id":    id,
 		"description": description,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("vk groups.edit: %w", err)
 	}
@@ -183,8 +238,8 @@ func (c *Client) UpdateGroupInfo(groupID, description string) error {
 // GetComments retrieves comments from a specific VK wall post.
 // groupID should be the owner_id (negative for communities, e.g. "-123456").
 // postID is required by VK API.
-func (c *Client) GetComments(groupID string, postID, count int) ([]map[string]interface{}, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) GetComments(ctx context.Context, groupID string, postID, count int) ([]map[string]interface{}, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
 
@@ -193,7 +248,7 @@ func (c *Client) GetComments(groupID string, postID, count int) ([]map[string]in
 		"post_id":            postID,
 		"count":              count,
 		"thread_items_count": 10,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("vk wall.getComments: %w", err)
 	}
@@ -236,7 +291,11 @@ func (c *Client) GetComments(groupID string, postID, count int) ([]map[string]in
 				if t.FromID != ownerID || t.Date <= entry.date {
 					continue
 				}
-				if t.Date >= latestReplyAt {
+				target := t.ReplyToComment
+				if target == 0 {
+					target = item.ID
+				}
+				if target == entry.id && t.Date >= latestReplyAt {
 					latestReply = t.ID
 					latestReplyAt = t.Date
 					latestReplyText = t.Text
@@ -282,8 +341,8 @@ type rowSource struct {
 // which is what the integration's community access token is authorized to do.
 // Without it (or with a stray `1`, which would be club1 of vk.com itself),
 // VK rejects with "Method is not available for this profile type".
-func (c *Client) ReplyComment(groupID string, postID, commentID int, text string) (int, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) ReplyComment(ctx context.Context, groupID string, postID, commentID int, text string) (int, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return 0, err
 	}
 	fromGroup := strings.TrimPrefix(groupID, "-")
@@ -293,7 +352,7 @@ func (c *Client) ReplyComment(groupID string, postID, commentID int, text string
 		"message":          text,
 		"reply_to_comment": commentID,
 		"from_group":       fromGroup,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("vk wall.createComment: %w", err)
 	}
@@ -302,14 +361,14 @@ func (c *Client) ReplyComment(groupID string, postID, commentID int, text string
 
 // DeleteComment removes a comment from a wall post.
 // groupID should be the owner_id (negative for communities, e.g. "-123456").
-func (c *Client) DeleteComment(groupID string, commentID int) error {
-	if err := c.wait(); err != nil {
+func (c *Client) DeleteComment(ctx context.Context, groupID string, commentID int) error {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return err
 	}
 	_, err := c.vk.WallDeleteComment(vkapi.Params{
 		"owner_id":   groupID,
 		"comment_id": commentID,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("vk wall.deleteComment: %w", err)
 	}
@@ -318,8 +377,8 @@ func (c *Client) DeleteComment(groupID string, commentID int) error {
 
 // GetCommunityInfo fetches community metadata: name, description, members count, links.
 // groupID may be negative (e.g. "-123456") or bare numeric string ("123456").
-func (c *Client) GetCommunityInfo(groupID string) (map[string]interface{}, error) {
-	if err := c.wait(); err != nil {
+func (c *Client) GetCommunityInfo(ctx context.Context, groupID string) (map[string]interface{}, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
 	numericID := strings.TrimPrefix(groupID, "-")
@@ -327,7 +386,7 @@ func (c *Client) GetCommunityInfo(groupID string) (map[string]interface{}, error
 	resp, err := c.vk.GroupsGetByID(vkapi.Params{
 		"group_id": numericID,
 		"fields":   "description,members_count,status,site,links,counters",
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("vk groups.getById: %w", err)
 	}
@@ -363,14 +422,14 @@ func (c *Client) GetCommunityInfo(groupID string) (map[string]interface{}, error
 
 // GetWallPosts fetches recent wall posts with engagement stats.
 // groupID should be the owner_id (negative for communities, e.g. "-123456").
-func (c *Client) GetWallPosts(groupID string, count int) (posts []map[string]interface{}, total int, err error) {
-	if waitErr := c.wait(); waitErr != nil {
+func (c *Client) GetWallPosts(ctx context.Context, groupID string, count int) (posts []map[string]interface{}, total int, err error) {
+	if waitErr := c.limiter.Wait(ctx); waitErr != nil {
 		return nil, 0, waitErr
 	}
 	resp, err := c.vk.WallGet(vkapi.Params{
 		"owner_id": groupID,
 		"count":    count,
-	})
+	}.WithContext(ctx))
 	if err != nil {
 		return nil, 0, fmt.Errorf("vk wall.get: %w", err)
 	}

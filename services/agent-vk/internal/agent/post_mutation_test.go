@@ -11,10 +11,12 @@ import (
 	"github.com/f1xgun/onevoice/services/agent-vk/internal/agent"
 )
 
-func (m *mockVKClient) EditPost(group string, id int, text string) error {
+func (m *mockVKClient) EditPost(_ context.Context, group string, id int, text string) error {
 	return m.editPostFn(group, id, text)
 }
-func (m *mockVKClient) DeletePost(group string, id int) error { return m.deletePostFn(group, id) }
+func (m *mockVKClient) DeletePost(_ context.Context, group string, id int) error {
+	return m.deletePostFn(group, id)
+}
 
 func TestPostMutationsOwnedCommunity(t *testing.T) {
 	for _, tool := range []string{tools.VKEditPost, tools.VKDeletePost} {

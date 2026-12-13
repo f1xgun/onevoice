@@ -26,13 +26,15 @@ import (
 
 // mockTokenFetcher is a test double for TokenFetcher.
 type mockTokenFetcher struct {
+	lookupID  string
 	token     string
 	userToken string
 	extID     string
 	err       error
 }
 
-func (m *mockTokenFetcher) GetToken(_ context.Context, _, _, _, _ string) (agent.TokenInfo, error) {
+func (m *mockTokenFetcher) GetToken(_ context.Context, _, _, externalID, _ string) (agent.TokenInfo, error) {
+	m.lookupID = externalID
 	if m.err != nil {
 		return agent.TokenInfo{}, m.err
 	}
@@ -58,43 +60,43 @@ type mockVKClient struct {
 	getWallPostsFn     func(groupID string, count int) ([]map[string]interface{}, int, error)
 }
 
-func (m *mockVKClient) PublishPost(groupID, text string) (int64, error) {
+func (m *mockVKClient) PublishPost(_ context.Context, groupID, text string) (int64, error) {
 	return m.publishPostFn(groupID, text)
 }
-func (m *mockVKClient) SchedulePost(groupID, text string, publishDate int64) (int64, error) {
+func (m *mockVKClient) SchedulePost(_ context.Context, groupID, text string, publishDate int64) (int64, error) {
 	return m.schedulePostFn(groupID, text, publishDate)
 }
-func (m *mockVKClient) PostPhoto(groupID, photoURL, caption string) (int64, error) {
+func (m *mockVKClient) PostPhoto(_ context.Context, groupID, photoURL, caption string) (int64, error) {
 	if m.postPhotoFn != nil {
 		return m.postPhotoFn(groupID, photoURL, caption)
 	}
 	return 0, nil
 }
-func (m *mockVKClient) UpdateGroupInfo(groupID, description string) error {
+func (m *mockVKClient) UpdateGroupInfo(_ context.Context, groupID, description string) error {
 	return m.updateGroupInfoFn(groupID, description)
 }
-func (m *mockVKClient) GetComments(groupID string, postID, count int) ([]map[string]interface{}, error) {
+func (m *mockVKClient) GetComments(_ context.Context, groupID string, postID, count int) ([]map[string]interface{}, error) {
 	return m.getCommentsFn(groupID, postID, count)
 }
-func (m *mockVKClient) ReplyComment(groupID string, postID, commentID int, text string) (int, error) {
+func (m *mockVKClient) ReplyComment(_ context.Context, groupID string, postID, commentID int, text string) (int, error) {
 	if m.replyCommentFn != nil {
 		return m.replyCommentFn(groupID, postID, commentID, text)
 	}
 	return 0, nil
 }
-func (m *mockVKClient) DeleteComment(groupID string, commentID int) error {
+func (m *mockVKClient) DeleteComment(_ context.Context, groupID string, commentID int) error {
 	if m.deleteCommentFn != nil {
 		return m.deleteCommentFn(groupID, commentID)
 	}
 	return nil
 }
-func (m *mockVKClient) GetCommunityInfo(groupID string) (map[string]interface{}, error) {
+func (m *mockVKClient) GetCommunityInfo(_ context.Context, groupID string) (map[string]interface{}, error) {
 	if m.getCommunityInfoFn != nil {
 		return m.getCommunityInfoFn(groupID)
 	}
 	return nil, nil
 }
-func (m *mockVKClient) GetWallPosts(groupID string, count int) (posts []map[string]interface{}, total int, err error) {
+func (m *mockVKClient) GetWallPosts(_ context.Context, groupID string, count int) (posts []map[string]interface{}, total int, err error) {
 	if m.getWallPostsFn != nil {
 		return m.getWallPostsFn(groupID, count)
 	}
@@ -552,7 +554,7 @@ func TestClassifyVKError_Nil_ReturnsNil(t *testing.T) {
 
 func TestHandler_SchedulePost(t *testing.T) {
 	futureTS := time.Now().Add(24 * time.Hour).Unix()
-	tokens := &mockTokenFetcher{token: "tok", extID: "-123456"}
+	tokens := &mockTokenFetcher{token: "tok", extID: "123456"}
 	vkClient := &mockVKClient{
 		schedulePostFn: func(groupID, text string, publishDate int64) (int64, error) {
 			assert.Equal(t, "-123456", groupID)
@@ -579,6 +581,8 @@ func TestHandler_SchedulePost(t *testing.T) {
 	assert.True(t, resp.Success)
 	assert.Equal(t, float64(999), resp.Result["post_id"])
 	assert.Equal(t, true, resp.Result["scheduled"])
+	assert.Equal(t, "123456", tokens.lookupID)
+	assert.Equal(t, "-123456", resp.Result["external_id"])
 }
 
 func TestHandler_SchedulePost_RFC3339(t *testing.T) {
@@ -1590,4 +1594,21 @@ func TestReviewToolsRejectReplacementCommunity(t *testing.T) {
 			require.Equal(t, "channel_not_found", a2a.CodeOf(err))
 		})
 	}
+}
+
+func TestGetCommentsSyncLimit(t *testing.T) {
+	client := &mockVKClient{
+		getWallPostsFn: func(string, int) ([]map[string]any, int, error) {
+			return []map[string]any{{"id": 42, "comments": 60}}, 1, nil
+		},
+		getCommentsFn: func(_ string, postID, count int) ([]map[string]any, error) {
+			require.Equal(t, 42, postID)
+			require.Equal(t, 50, count)
+			return []map[string]any{{"id": 1}}, nil
+		},
+	}
+	h := agent.NewHandler(&mockTokenFetcher{extID: "123", token: "test"}, newFactory(client), "", nil)
+	resp, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.VKGetComments, Args: map[string]any{"limit": float64(50)}})
+	require.NoError(t, err)
+	require.Equal(t, 1, resp.Result["count"])
 }

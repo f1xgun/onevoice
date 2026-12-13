@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	natslib "github.com/nats-io/nats.go"
@@ -13,6 +15,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/authz"
 	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/pkg/tools"
 )
 
 type mutationPostRepo struct {
@@ -168,4 +171,49 @@ func TestPostMutationDefiniteRejectionKeepsPublished(t *testing.T) {
 			require.Contains(t, got.PlatformResults["telegram"].Error, tc.name)
 		})
 	}
+}
+
+func TestRetryScheduledVKPost(t *testing.T) {
+	biz := uuid.New()
+	ctx := authz.WithBusinessContext(t.Context(), authz.BusinessContext{BusinessID: biz, Permissions: []authz.Permission{authz.PermContentCreate}})
+	for _, offset := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(offset.String(), func(t *testing.T) {
+			at := time.Now().Add(offset).Truncate(time.Second)
+			repo := &mutationPostRepo{post: domain.Post{
+				ID: "p", BusinessID: biz.String(), Content: "later", Status: taskStatusError, ScheduledAt: &at,
+				PlatformResults: map[string]domain.PlatformResult{a2a.AgentVK: {ExternalID: "-123", Status: taskStatusError}},
+			}}
+			requester := &mutationRequester{response: &a2a.ToolResponse{Success: true, Result: map[string]any{"post_id": 42, "scheduled": true}}}
+			svc := WithPostDispatcher(NewPostService(repo, nil), requester)
+			post, err := svc.Mutate(ctx, biz, "p", postActionRetry, nil)
+			if offset < 0 {
+				require.ErrorIs(t, err, domain.ErrPostConflict)
+				require.ErrorContains(t, err, "scheduled time has already passed")
+				require.False(t, repo.claimed)
+				require.Zero(t, requester.calls)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tools.VKSchedulePost, requester.req.Tool)
+			require.Equal(t, map[string]any{"group_id": "-123", "strict_target": true, "text": "later", "publish_date": strconv.FormatInt(at.Unix(), 10)}, requester.req.Args)
+			require.Equal(t, postStatusScheduled, post.Status)
+			require.Equal(t, postStatusScheduled, post.PlatformResults[a2a.AgentVK].Status)
+			require.Equal(t, "42", post.PlatformResults[a2a.AgentVK].PostID)
+			require.Equal(t, &at, repo.completed.ScheduledAt)
+			require.Nil(t, repo.completed.PublishedAt)
+		})
+	}
+	t.Run("scheduled_vk_post_with_media_rejected", func(t *testing.T) {
+		at := time.Now().Add(time.Hour).Truncate(time.Second)
+		repo := &mutationPostRepo{post: domain.Post{
+			ID: "p", BusinessID: biz.String(), Content: "later", MediaURLs: []string{"https://cdn.example/a.jpg"}, Status: taskStatusError, ScheduledAt: &at,
+			PlatformResults: map[string]domain.PlatformResult{a2a.AgentVK: {ExternalID: "-123", Status: taskStatusError}},
+		}}
+		requester := &mutationRequester{}
+		svc := WithPostDispatcher(NewPostService(repo, nil), requester)
+		_, err := svc.Mutate(ctx, biz, "p", postActionRetry, nil)
+		require.ErrorIs(t, err, domain.ErrPostConflict)
+		require.False(t, repo.claimed)
+		require.Zero(t, requester.calls)
+	})
 }

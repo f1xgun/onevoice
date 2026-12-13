@@ -55,6 +55,10 @@ func (m *MockOAuthIntegrationService) UpdateMetadata(ctx context.Context, integr
 	return args.Error(0)
 }
 
+func (m *MockOAuthIntegrationService) SetMetadataKeys(ctx context.Context, integrationID uuid.UUID, keys map[string]any) error {
+	return m.Called(ctx, integrationID, keys).Error(0)
+}
+
 func (m *MockOAuthIntegrationService) UpdateExternalID(ctx context.Context, integrationID uuid.UUID, externalID string) error {
 	args := m.Called(ctx, integrationID, externalID)
 	return args.Error(0)

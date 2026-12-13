@@ -331,10 +331,15 @@ func (h *OAuthHandler) runYandexListCompaniesRefresh(
 ) {
 	defer cancel()
 
+	placeholder := target.ExternalID == "" || target.ExternalID == "default" || strings.HasPrefix(target.ExternalID, "pending:")
+	args := map[string]any{"external_id": target.ExternalID}
+	if !placeholder {
+		args["strict_target"] = true
+	}
 	req := a2a.ToolRequest{
 		TaskID:     uuid.NewString(),
 		Tool:       tools.YandexBusinessListCompanies,
-		Args:       map[string]any{},
+		Args:       args,
 		BusinessID: businessID.String(),
 	}
 	resp, callErr := h.requestYandexCompanies(ctx, req)
@@ -342,7 +347,7 @@ func (h *OAuthHandler) runYandexListCompaniesRefresh(
 		slog.Info("yandex name refresh: agent call failed", "integration_id", integrationID, "error", callErr)
 		return
 	}
-	if resp == nil || resp.Error != "" {
+	if resp == nil || !resp.Success || resp.Error != "" {
 		errMsg := ""
 		if resp != nil {
 			errMsg = resp.Error
@@ -352,40 +357,32 @@ func (h *OAuthHandler) runYandexListCompaniesRefresh(
 	}
 
 	companiesRaw, _ := resp.Result["companies"].([]any)
-	if len(companiesRaw) == 0 {
-		slog.Info("yandex name refresh: agent returned no companies", "integration_id", integrationID)
+	if placeholder && len(companiesRaw) != 1 {
 		return
 	}
-	first, _ := companiesRaw[0].(map[string]any)
-	permalink, _ := first["permalink"].(string)
-	name, _ := first["name"].(string)
-	permalink = strings.TrimSpace(permalink)
-	name = strings.TrimSpace(name)
-
-	if permalink != "" && permalink != target.ExternalID {
-		if updateErr := h.integrationService.UpdateExternalID(ctx, integrationID, permalink); updateErr != nil {
-			slog.Error("yandex name refresh: failed to persist healed external_id",
-				"integration_id", integrationID, "from", target.ExternalID, "to", permalink, "error", updateErr)
-		} else {
-			slog.Info("yandex name refresh: healed external_id",
-				"integration_id", integrationID, "from", target.ExternalID, "to", permalink)
-			target.ExternalID = permalink
+	for _, raw := range companiesRaw {
+		company, _ := raw.(map[string]any)
+		permalink, _ := company["permalink"].(string)
+		permalink = strings.TrimSpace(permalink)
+		if permalink == "" || (!placeholder && permalink != target.ExternalID) {
+			continue
 		}
-	}
-
-	if name != "" {
-		metadata := map[string]any{}
-		for k, v := range target.Metadata {
-			metadata[k] = v
+		if placeholder {
+			if err := h.integrationService.UpdateExternalID(ctx, integrationID, permalink); err != nil {
+				slog.ErrorContext(ctx, "yandex name refresh: failed to persist healed external_id",
+					"integration_id", integrationID, "error", err)
+				return
+			}
 		}
-		metadata["business_name"] = name
-		if updateErr := h.integrationService.UpdateMetadata(ctx, integrationID, metadata); updateErr != nil {
-			slog.Error("yandex name refresh: failed to persist business_name",
-				"integration_id", integrationID, "error", updateErr)
+		name, _ := company["name"].(string)
+		if name = strings.TrimSpace(name); name == "" {
 			return
 		}
-		slog.Info("yandex name refresh: persisted",
-			"integration_id", integrationID, "name", name, "external_id", target.ExternalID)
+		if err := h.integrationService.SetMetadataKeys(ctx, integrationID, map[string]any{"business_name": name}); err != nil {
+			slog.ErrorContext(ctx, "yandex name refresh: failed to persist business_name",
+				"integration_id", integrationID, "error", err)
+		}
+		return
 	}
 }
 

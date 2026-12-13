@@ -402,31 +402,40 @@ func TestAgent_Stop_NoInflight(t *testing.T) {
 }
 
 func TestAgent_PropagatesRequestDeadline(t *testing.T) {
-	for _, offset := range []time.Duration{-time.Second, 20 * time.Millisecond} {
-		t.Run(offset.String(), func(t *testing.T) {
-			transport := &fakeTransport{}
-			done := make(chan error, 1)
-			deadline := time.Now().Add(offset)
-			agent := a2a.NewAgent(a2a.AgentYandexBusiness, transport, func(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
-				got, ok := ctx.Deadline()
-				if !ok || !got.Equal(deadline) {
-					done <- errors.New("request deadline not propagated")
-					return nil, ctx.Err()
-				}
-				<-ctx.Done()
-				done <- ctx.Err()
-				return nil, ctx.Err()
-			})
-			require.NoError(t, agent.Start(context.Background()))
-			payload, err := json.Marshal(a2a.ToolRequest{TaskID: "deadline", Deadline: &deadline})
-			require.NoError(t, err)
-			transport.Trigger(a2a.Subject(a2a.AgentYandexBusiness), "reply", payload)
-			select {
-			case err := <-done:
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-			case <-time.After(time.Second):
-				t.Fatal("agent ignored deadline")
-			}
-		})
-	}
+	transport := &fakeTransport{}
+	deadline := time.Now().Add(time.Minute)
+	var got time.Time
+	agent := a2a.NewAgent(a2a.AgentYandexBusiness, transport, func(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
+		got, _ = ctx.Deadline()
+		return a2a.OK(req, nil), nil
+	})
+	require.NoError(t, agent.Start(t.Context()))
+	payload, err := json.Marshal(a2a.ToolRequest{Deadline: &deadline})
+	require.NoError(t, err)
+	transport.Trigger(transport.subscribed, "reply", payload)
+	agent.Stop()
+	require.True(t, got.Equal(deadline))
+}
+
+func TestAgent_ExpiredRequestNeverExecutes(t *testing.T) {
+	var reply []byte
+	transport := &fakeTransport{publishFn: func(_ string, data []byte) error {
+		reply = data
+		return nil
+	}}
+	calls := 0
+	agent := a2a.NewAgent(a2a.AgentVK, transport, func(context.Context, a2a.ToolRequest) (*a2a.ToolResponse, error) {
+		calls++
+		return nil, nil
+	})
+	require.NoError(t, agent.Start(t.Context()))
+	deadline := time.Now().Add(-time.Second)
+	payload, err := json.Marshal(a2a.ToolRequest{TaskID: "expired", Deadline: &deadline})
+	require.NoError(t, err)
+	transport.Trigger(transport.subscribed, "reply", payload)
+	agent.Stop()
+	require.Zero(t, calls)
+	var resp a2a.ToolResponse
+	require.NoError(t, json.Unmarshal(reply, &resp))
+	require.Equal(t, a2a.ToolResponse{TaskID: "expired", Code: "transient", Error: "request deadline exceeded"}, resp)
 }
