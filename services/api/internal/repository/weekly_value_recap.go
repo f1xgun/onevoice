@@ -17,6 +17,19 @@ import (
 
 type weeklyValueRecapRepository struct{ pool pgxPool }
 
+type weeklyRecapTxKey struct{}
+
+func WithWeeklyRecapTx(ctx context.Context, tx pgx.Tx) context.Context {
+	return context.WithValue(ctx, weeklyRecapTxKey{}, tx)
+}
+
+func (r *weeklyValueRecapRepository) db(ctx context.Context) pgxPool {
+	if tx, ok := ctx.Value(weeklyRecapTxKey{}).(pgx.Tx); ok {
+		return tx
+	}
+	return r.pool
+}
+
 func NewWeeklyValueRecapRepository(pool pgxPool) domain.WeeklyValueRecapRepository {
 	return &weeklyValueRecapRepository{pool: pool}
 }
@@ -25,6 +38,17 @@ func (r *weeklyValueRecapRepository) Upsert(ctx context.Context, recap domain.We
 	if recap.BusinessID == uuid.Nil || recap.WeekStart.IsZero() || recap.WeekEnd.IsZero() {
 		return fmt.Errorf("upsert weekly value recap: business and week are required")
 	}
+	if tx, ok := ctx.Value(weeklyRecapTxKey{}).(pgx.Tx); ok {
+		// A nested pgx transaction is a savepoint on the same connection.
+		// One tenant's SQL error must not abort the rest of the sweep.
+		return pgx.BeginFunc(ctx, tx, func(savepoint pgx.Tx) error {
+			return upsertWeeklyRecap(ctx, savepoint, recap)
+		})
+	}
+	return upsertWeeklyRecap(ctx, r.pool, recap)
+}
+
+func upsertWeeklyRecap(ctx context.Context, db pgxPool, recap domain.WeeklyValueRecap) error {
 	const q = `INSERT INTO weekly_value_recaps
 		(business_id, week_start, week_end, published_posts, dispatched_review_replies, completed_syncs)
 		VALUES ($1,$2,$3,$4,$5,$6)
@@ -32,7 +56,7 @@ func (r *weeklyValueRecapRepository) Upsert(ctx context.Context, recap domain.We
 		week_end=EXCLUDED.week_end, published_posts=EXCLUDED.published_posts,
 		dispatched_review_replies=EXCLUDED.dispatched_review_replies,
 		completed_syncs=EXCLUDED.completed_syncs`
-	if _, err := r.pool.Exec(ctx, q, recap.BusinessID, recap.WeekStart, recap.WeekEnd,
+	if _, err := db.Exec(ctx, q, recap.BusinessID, recap.WeekStart, recap.WeekEnd,
 		recap.PublishedPosts, recap.DispatchedReviewReplies, recap.CompletedSyncs); err != nil {
 		return fmt.Errorf("upsert weekly value recap: %w", err)
 	}
@@ -56,7 +80,7 @@ func (r *weeklyValueRecapRepository) GetForWeek(ctx context.Context, businessID 
 }
 
 func (r *weeklyValueRecapRepository) EnumerateActiveBusinessIDs(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := r.pool.Query(ctx, `SELECT id FROM businesses WHERE deleted_at IS NULL ORDER BY id`)
+	rows, err := r.db(ctx).Query(ctx, `SELECT id FROM businesses WHERE deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate recap businesses: %w", err)
 	}

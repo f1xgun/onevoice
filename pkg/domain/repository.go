@@ -45,7 +45,7 @@ type BusinessRepository interface {
 	// UpdateLogoURL writes only the logo_url column. A logo upload uses this so
 	// it never carries forward a stale profile snapshot, and a concurrent
 	// profile edit (Update) never reverts a freshly uploaded logo.
-	UpdateLogoURL(ctx context.Context, id uuid.UUID, url string) error
+	UpdateLogoURL(ctx context.Context, id uuid.UUID, url string) (*Business, string, error)
 	// UpdateSettingsKeys writes only the supplied settings sub-keys via a
 	// targeted jsonb_set, preserving every other key in the settings JSONB.
 	UpdateSettingsKeys(ctx context.Context, businessID uuid.UUID, keys map[string]interface{}) error

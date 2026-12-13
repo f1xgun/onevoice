@@ -24,6 +24,7 @@ const pendingToolCallTTL = 24 * time.Hour
 // continuation so concurrent /resume calls cannot double-bill it.
 const (
 	statusPending   = "pending"
+	statusExpired   = "expired"
 	statusResolving = "resolving"
 	statusResuming  = "resuming"
 )
@@ -137,8 +138,8 @@ func virtualizeExpiry(doc *domain.PendingToolCallBatch) {
 	if doc.Status != statusPending && doc.Status != statusResolving && doc.Status != statusResuming {
 		return
 	}
-	if time.Now().UTC().After(doc.ExpiresAt) {
-		doc.Status = "expired"
+	if !time.Now().UTC().Before(doc.ExpiresAt) {
+		doc.Status = statusExpired
 	}
 }
 
@@ -210,10 +211,17 @@ func (r *pendingToolCallRepo) ListPendingByBusiness(ctx context.Context, busines
 	return out, nil
 }
 
+func liveBatchFilter(id, status string, now time.Time) bson.M {
+	return bson.M{"_id": id, "status": status, "$or": bson.A{
+		bson.M{"expires_at": bson.M{"$gt": now}},
+		bson.M{"expires_at": bson.M{"$exists": false}},
+	}}
+}
+
 // AtomicResolve makes the verdicts visible in the same write that enables resume.
 func (r *pendingToolCallRepo) AtomicResolve(ctx context.Context, batchID string, calls []domain.PendingCall) (*domain.PendingToolCallBatch, error) {
 	now := time.Now().UTC()
-	filter := bson.M{"_id": batchID, "status": statusPending}
+	filter := liveBatchFilter(batchID, statusPending, now)
 	update := bson.M{"$set": bson.M{"status": statusResolving, "calls": calls, "resolved_at": now, "updated_at": now}}
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 
@@ -221,13 +229,12 @@ func (r *pendingToolCallRepo) AtomicResolve(ctx context.Context, batchID string,
 	err := r.coll.FindOneAndUpdate(ctx, filter, update, opts).Decode(&doc)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			var probe domain.PendingToolCallBatch
-			probeErr := r.coll.FindOne(ctx, bson.M{"_id": batchID}).Decode(&probe)
+			probe, probeErr := r.GetByBatchID(ctx, batchID)
 			if probeErr != nil {
-				if errors.Is(probeErr, mongo.ErrNoDocuments) {
-					return nil, domain.ErrBatchNotFound
-				}
 				return nil, probeErr
+			}
+			if probe.Status == statusExpired {
+				return nil, domain.ErrBatchExpired
 			}
 			return nil, domain.ErrBatchNotPending
 		}
@@ -241,11 +248,11 @@ func (r *pendingToolCallRepo) AtomicResolve(ctx context.Context, batchID string,
 // most one /resume claim the batch's billed LLM step. The filter constraint IS
 // the serialization — a concurrent caller matches nothing and gets
 // ErrBatchNotResolving (the winner already moved the batch to "resuming", or it
-// has since resolved/expired). A missing _id yields ErrBatchNotFound.
+// has since resolved). Expired batches yield ErrBatchExpired and missing IDs yield ErrBatchNotFound.
 //
 // See docs/pkg/hitlstore.md.
 func (r *pendingToolCallRepo) AtomicTransitionResolvingToResuming(ctx context.Context, batchID string) (*domain.PendingToolCallBatch, error) {
-	filter := bson.M{"_id": batchID, "status": statusResolving}
+	filter := liveBatchFilter(batchID, statusResolving, time.Now().UTC())
 	update := bson.M{"$set": bson.M{"status": statusResuming, "updated_at": time.Now().UTC()}}
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 
@@ -253,13 +260,12 @@ func (r *pendingToolCallRepo) AtomicTransitionResolvingToResuming(ctx context.Co
 	err := r.coll.FindOneAndUpdate(ctx, filter, update, opts).Decode(&doc)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			var probe domain.PendingToolCallBatch
-			probeErr := r.coll.FindOne(ctx, bson.M{"_id": batchID}).Decode(&probe)
+			probe, probeErr := r.GetByBatchID(ctx, batchID)
 			if probeErr != nil {
-				if errors.Is(probeErr, mongo.ErrNoDocuments) {
-					return nil, domain.ErrBatchNotFound
-				}
 				return nil, probeErr
+			}
+			if probe.Status == statusExpired {
+				return nil, domain.ErrBatchExpired
 			}
 			return nil, domain.ErrBatchNotResolving
 		}
@@ -347,7 +353,7 @@ func (r *pendingToolCallRepo) MarkExpired(ctx context.Context, batchID string) e
 	res, err := r.coll.UpdateOne(ctx,
 		bson.M{"_id": batchID},
 		bson.M{"$set": bson.M{
-			"status":     "expired",
+			"status":     statusExpired,
 			"updated_at": now,
 		}},
 	)
@@ -422,7 +428,7 @@ func (r *pendingToolCallRepo) ReconcileOrphanPreparing(ctx context.Context, olde
 			"created_at": bson.M{"$lt": cutoff},
 		},
 		bson.M{"$set": bson.M{
-			"status":     "expired",
+			"status":     statusExpired,
 			"expires_at": now,
 			"updated_at": now,
 		}},

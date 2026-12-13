@@ -11,13 +11,9 @@ import (
 // holding the agent's NATS reply for too long.
 const defaultHTTPTimeout = 15 * time.Second
 
-// Default Google Business Profile API hosts. Each is overridable per Client
-// for tests so this file lists the production defaults; production callers
-// never override.
 const (
-	defaultAccountsBaseURL     = "https://mybusinessaccountmanagement.googleapis.com"
-	defaultBusinessInfoBaseURL = "https://mybusinessbusinessinformation.googleapis.com"
-	defaultReviewsBaseURL      = "https://mybusiness.googleapis.com"
+	maxGBPRespBytes       = 5 << 20
+	defaultReviewsBaseURL = "https://mybusiness.googleapis.com"
 )
 
 // Review pagination limits. Google's reviews endpoint caps page size at

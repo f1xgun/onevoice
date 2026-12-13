@@ -86,7 +86,7 @@ func (r *postRepository) GetByID(ctx context.Context, id string) (*domain.Post, 
 // ClaimOperation serializes mutations on the existing business-scoped post.
 // A claim is never expired automatically: a crashed dispatch may have landed.
 func (r *postRepository) ClaimOperation(ctx context.Context, businessID, id, previousStatus, operationID string) (bool, error) {
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "business_id": businessID, "status": previousStatus, "operation_id": bson.M{"$in": bson.A{"", nil}}}, bson.M{"$set": bson.M{"status": "processing", "operation_id": operationID}})
+	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "business_id": businessID, "status": previousStatus, "operation_id": bson.M{"$in": bson.A{"", nil}}}, bson.M{"$set": bson.M{"status": "processing", "operation_id": operationID, "claimed_at": time.Now().UTC()}})
 	if err != nil {
 		return false, fmt.Errorf("claim post operation: %w", err)
 	}
@@ -95,7 +95,7 @@ func (r *postRepository) ClaimOperation(ctx context.Context, businessID, id, pre
 
 // CompleteOperation updates this post only while its durable claim still matches.
 func (r *postRepository) CompleteOperation(ctx context.Context, post *domain.Post, operationID string) error {
-	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": post.ID, "business_id": post.BusinessID, "operation_id": operationID}, bson.M{"$set": bson.M{"content": post.Content, "platform_results": post.PlatformResults, "status": post.Status, "published_at": post.PublishedAt}, "$unset": bson.M{"operation_id": "", "claimed_at": ""}})
+	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": post.ID, "business_id": post.BusinessID, "status": "processing", "operation_id": operationID}, bson.M{"$set": bson.M{"content": post.Content, "platform_results": post.PlatformResults, "status": post.Status, "published_at": post.PublishedAt}, "$unset": bson.M{"operation_id": "", "claimed_at": ""}})
 	if err != nil {
 		return fmt.Errorf("complete post operation: %w", err)
 	}
@@ -118,4 +118,24 @@ func (r *postRepository) ReconcileMutation(ctx context.Context, businessID, plat
 		return fmt.Errorf("reconcile post mutation: %w", err)
 	}
 	return nil
+}
+
+// SettleStaleManualOperations preserves the operation ID for reconciliation.
+// A previously scheduled post may still have scheduled_at after publication.
+func (r *postRepository) SettleStaleManualOperations(ctx context.Context, staleBefore time.Time) (int64, error) {
+	filter := bson.M{
+		"status":     "processing",
+		"claimed_at": bson.M{"$lt": staleBefore},
+		"$or": bson.A{
+			bson.M{"scheduled_at": nil},
+			bson.M{"platform_results.telegram.status": bson.M{"$in": bson.A{"published", "error"}}},
+			bson.M{"platform_results.telegram": bson.M{"$exists": false}},
+		},
+	}
+	update := bson.M{"$set": bson.M{"status": "uncertain"}, "$unset": bson.M{"claimed_at": ""}}
+	res, err := r.collection.UpdateMany(ctx, filter, update)
+	if err != nil {
+		return 0, fmt.Errorf("settle interrupted post operations: %w", err)
+	}
+	return res.ModifiedCount, nil
 }

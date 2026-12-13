@@ -87,6 +87,16 @@ func (v *TaskVerification) Enqueue(businessID, taskID string, attempt int64) err
 }
 
 func (v *TaskVerification) recoverAndEnqueue(ctx context.Context, pendingBefore time.Time) {
+	if repo, ok := v.repo.(interface {
+		SettleStaleRunningRetries(context.Context, time.Time) (int64, error)
+	}); ok {
+		settleCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		_, err := repo.SettleStaleRunningRetries(settleCtx, time.Now().UTC().Add(-verificationRunningStaleAfter))
+		stop()
+		if err != nil && ctx.Err() == nil {
+			slog.ErrorContext(ctx, "task retry recovery failed", "error", err)
+		}
+	}
 	available := cap(v.jobs) - len(v.jobs)
 	if available == 0 || ctx.Err() != nil {
 		return

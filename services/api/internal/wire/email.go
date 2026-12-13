@@ -122,12 +122,18 @@ func drainOutboxOnce(ctx context.Context, log *slog.Logger, repo *repository.Ema
 		metrics.OutboxPendingRows.Set(float64(pending))
 	}
 
-	rows, err := repo.DrainPending(ctx, outboxBatchLimit)
-	if err != nil {
-		log.ErrorContext(ctx, "email_outbox: drain query failed", "error", err)
-		return
-	}
-	for _, row := range rows {
+	for range outboxBatchLimit {
+		if ctx.Err() != nil {
+			return
+		}
+		row, err := repo.ClaimNextPending(ctx)
+		if err != nil {
+			log.ErrorContext(ctx, "email_outbox: claim failed", "error", err)
+			return
+		}
+		if row == nil {
+			return
+		}
 		jobID, sendErr := sender.Send(ctx, email.Message{
 			To:       row.ToEmail,
 			Subject:  row.Subject,
@@ -137,19 +143,21 @@ func drainOutboxOnce(ctx context.Context, log *slog.Logger, repo *repository.Ema
 		if sendErr == nil {
 			metrics.EmailsSentTotal.WithLabelValues(sendResult(sender)).Inc()
 			markCtx, cancel := context.WithTimeout(context.Background(), outboxPersistTimeout)
-			if mErr := repo.MarkSent(markCtx, row.ID, jobID); mErr != nil {
+			if mErr := repo.MarkSent(markCtx, row.ID, jobID, row.ClaimedAt); mErr != nil {
 				metrics.OutboxStrandedSentRows.Inc()
-				log.ErrorContext(ctx, "email_outbox: mark_sent failed after successful delivery — backing off and scrubbing body to avoid duplicate re-send", "id", row.ID, "error", mErr)
-				if sErr := repo.RescheduleStrandedSent(markCtx, row.ID, row.Attempts, maxAttempts); sErr != nil {
-					log.ErrorContext(ctx, "email_outbox: reschedule stranded-sent failed — row may be re-sent on next tick (duplicate email risk)", "id", row.ID, "error", sErr)
+				log.ErrorContext(ctx, "email_outbox: mark_sent failed after delivery", "id", row.ID, "error", mErr)
+				retryCtx, stop := context.WithTimeout(context.Background(), outboxPersistTimeout)
+				if sErr := repo.MarkSentStranded(retryCtx, row.ID, row.ClaimedAt); sErr != nil {
+					log.ErrorContext(ctx, "email_outbox: failed to persist delivered row", "id", row.ID, "error", sErr)
 				}
+				stop()
 			}
 			cancel()
 			continue
 		}
 		if errors.Is(sendErr, email.ErrPermanent) {
 			metrics.EmailsDeadLetteredTotal.Inc()
-			if mErr := repo.MarkFailed(ctx, row.ID, sendErr.Error()); mErr != nil {
+			if mErr := repo.MarkFailed(ctx, row.ID, sendErr.Error(), row.ClaimedAt); mErr != nil {
 				log.ErrorContext(ctx, "email_outbox: mark_failed failed", "id", row.ID, "error", mErr)
 			}
 			continue
@@ -159,7 +167,7 @@ func drainOutboxOnce(ctx context.Context, log *slog.Logger, repo *repository.Ema
 		} else {
 			metrics.EmailsRescheduledTotal.Inc()
 		}
-		if rErr := repo.Reschedule(ctx, row.ID, row.Attempts, sendErr.Error(), maxAttempts); rErr != nil {
+		if rErr := repo.Reschedule(ctx, row.ID, row.Attempts, sendErr.Error(), maxAttempts, row.ClaimedAt); rErr != nil {
 			log.ErrorContext(ctx, "email_outbox: reschedule failed", "id", row.ID, "error", rErr)
 		}
 	}

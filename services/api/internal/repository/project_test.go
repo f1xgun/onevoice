@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
@@ -383,6 +385,8 @@ func TestProjectRepository_HardDeleteCascade(t *testing.T) {
 
 	mockPool, err := pgxmock.NewPool()
 	require.NoError(t, err)
+	mockPool.ExpectBegin()
+	mockPool.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mockPool.ExpectExec(`DELETE FROM projects WHERE`).
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("DELETE", 1))
@@ -395,6 +399,7 @@ func TestProjectRepository_HardDeleteCascade(t *testing.T) {
 		pendingColl: pendingColl,
 	}
 
+	mockPool.ExpectCommit()
 	deletedConvos, deletedMessages, err := repo.HardDeleteCascade(ctx, projectID)
 	require.NoError(t, err)
 	assert.Equal(t, 2, deletedConvos)
@@ -471,6 +476,8 @@ func TestProjectRepository_HardDeleteCascade_AbortsOnDecodeError(t *testing.T) {
 	// orphaning assertions below — not a nil-pool panic — be the failure signal.
 	mockPool, err := pgxmock.NewPool()
 	require.NoError(t, err)
+	mockPool.ExpectBegin()
+	mockPool.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	mockPool.ExpectExec(`DELETE FROM projects WHERE`).
 		WithArgs(pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("DELETE", 1)).
@@ -484,6 +491,7 @@ func TestProjectRepository_HardDeleteCascade_AbortsOnDecodeError(t *testing.T) {
 		pendingColl: db.Collection("pending_tool_calls"),
 	}
 
+	mockPool.ExpectRollback()
 	deletedConvos, deletedMessages, err := repo.HardDeleteCascade(ctx, projectID)
 	require.Error(t, err, "decode error must abort the cascade")
 	assert.Equal(t, 0, deletedConvos)
@@ -496,4 +504,23 @@ func TestProjectRepository_HardDeleteCascade_AbortsOnDecodeError(t *testing.T) {
 	msgCount, err := msgColl.CountDocuments(ctx, bson.M{"conversation_id": bson.M{"$in": bson.A{int64(1), "good"}}})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), msgCount, "no message may be deleted (and none may be orphaned) before a clean enumeration")
+}
+
+func TestProjectLocksSortDeduplicateAndReuseTransaction(t *testing.T) {
+	repo, pool := newTestProjectRepoPG(t)
+	defer pool.Close()
+	first, last := uuid.UUID{1}, uuid.UUID{2}
+	pool.ExpectBegin()
+	for _, id := range []uuid.UUID{first, last} {
+		digest := sha256.Sum256([]byte("project:" + id.String()))
+		pool.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(int64(binary.BigEndian.Uint64(digest[:]))).WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	}
+	pool.ExpectExec("DELETE FROM projects").WithArgs(last.String()).WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	pool.ExpectCommit()
+	err := repo.WithProjectLocks(t.Context(), []uuid.UUID{last, first, last}, func(ctx context.Context) error {
+		repo.pool = nil
+		return repo.Delete(ctx, last)
+	})
+	require.NoError(t, err)
+	require.NoError(t, pool.ExpectationsWereMet())
 }

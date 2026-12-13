@@ -136,13 +136,42 @@ func isRateLimitMessage(msg string) bool {
 		strings.Contains(msg, "429")
 }
 
-func (h *Handler) getClient(ctx context.Context, req a2a.ToolRequest) (GBPClient, string, error) {
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentGoogleBusiness, "", req.Tool)
+func (h *Handler) getClient(ctx context.Context, req a2a.ToolRequest, target string) (GBPClient, string, error) {
+	for _, field := range []string{"location_name", "external_id"} {
+		if raw, present := req.Args[field]; present {
+			id, ok := raw.(string)
+			if !ok || !gbp.ValidLocation(id) || (target != "" && target != id) {
+				return nil, "", a2a.NewNonRetryableError(fmt.Errorf("invalid or conflicting location target"))
+			}
+			target = id
+		}
+	}
+	strict, _ := req.Args["strict_target"].(bool)
+	if strict && target == "" {
+		return nil, "", a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("missing location target")))
+	}
+	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentGoogleBusiness, target, req.Tool)
 	if err != nil {
 		return nil, "", err
 	}
-	client := h.clientFactory(info.AccessToken)
-	return client, info.ExternalID, nil
+	location := info.ExternalID
+	if strings.HasPrefix(location, "locations/") {
+		account, _ := info.Metadata["account_id"].(string)
+		location = strings.TrimRight(account, "/") + "/" + location
+	}
+	if !gbp.ValidLocation(location) || (target != "" && location != target) {
+		return nil, "", a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("target does not belong to this location")))
+	}
+	return h.clientFactory(info.AccessToken), location, nil
+}
+
+func starRatingToInt(stars string) int {
+	for i, label := range [...]string{"ONE", "TWO", "THREE", "FOUR", "FIVE"} {
+		if stars == label {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
@@ -155,7 +184,7 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 		limit = gbp.DefaultReviewLimit
 	}
 
-	client, locationName, err := h.getClient(ctx, req)
+	client, locationName, err := h.getClient(ctx, req, "")
 	if err != nil {
 		return nil, err
 	}
@@ -168,10 +197,11 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 	reviews := make([]map[string]interface{}, 0, len(resp.Reviews))
 	for _, r := range resp.Reviews {
 		review := map[string]interface{}{
-			"review_id":  r.ReviewID,
-			"name":       r.Name,
-			"author":     r.Reviewer.DisplayName,
-			"rating":     r.StarRating,
+			"review_id": r.ReviewID,
+			"name":      r.Name,
+			"author":    r.Reviewer.DisplayName,
+			"id":        r.Name, "text": r.Comment,
+			"rating": starRatingToInt(r.StarRating), "star_rating": r.StarRating,
 			"comment":    r.Comment,
 			"created_at": r.CreateTime,
 			"has_reply":  r.ReviewReply != nil,
@@ -202,13 +232,13 @@ func (h *Handler) replyReview(ctx context.Context, req a2a.ToolRequest) (*a2a.To
 		return nil, a2a.NewNonRetryableError(fmt.Errorf("text is required"))
 	}
 
-	client, locationName, err := h.getClient(ctx, req)
+	target := gbp.ReviewLocation(reviewName)
+	if target == "" {
+		return nil, a2a.NewNonRetryableError(fmt.Errorf("invalid review_name"))
+	}
+	client, _, err := h.getClient(ctx, req, target)
 	if err != nil {
 		return nil, err
-	}
-
-	if locationName == "" || !strings.HasPrefix(reviewName, locationName+"/reviews/") {
-		return nil, a2a.NewNonRetryableError(fmt.Errorf("review_name does not belong to this location"))
 	}
 
 	reply, err := client.ReplyReview(ctx, reviewName, text)

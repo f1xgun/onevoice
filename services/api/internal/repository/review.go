@@ -293,9 +293,14 @@ const staleReplyPublishingTTL = 5 * time.Minute
 
 // ClaimReplyForPublishing freezes the attempted payload and dedupe key before
 // dispatch so a crash after a platform send can be retried with the same key.
-func (r *reviewRepository) ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string) error {
+func (r *reviewRepository) ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string, automatic bool) error {
 	now := time.Now().UTC()
 	filter := bson.M{"_id": review.ID, "business_id": review.BusinessID, "reply_status": review.ReplyStatus}
+	if automatic {
+		filter["text"] = review.Text
+		filter["rating"] = review.Rating
+		filter["draft_reply"] = replyText
+	}
 	switch review.ReplyStatus {
 	case domain.ReviewReplyStatusPending, domain.ReviewReplyStatusError, domain.ReviewReplyStatusSkipped:
 		// A stale reader must not reuse a receipt for a newer failed payload.

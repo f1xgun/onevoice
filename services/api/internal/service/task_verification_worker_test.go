@@ -22,8 +22,16 @@ import (
 
 type verificationTaskRepo struct {
 	domain.AgentTaskRepository
-	mu   sync.Mutex
-	task domain.AgentTask
+	mu          sync.Mutex
+	task        domain.AgentTask
+	settlements int
+}
+
+func (r *verificationTaskRepo) SettleStaleRunningRetries(context.Context, time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.settlements++
+	return 1, nil
 }
 
 func (r *verificationTaskRepo) ClaimRecoverableVerifications(_ context.Context, _, _ time.Time, _ int64, limit int) ([]domain.AgentTask, error) {
@@ -186,6 +194,7 @@ func TestTaskVerificationRecoversAtStartupAndOnTick(t *testing.T) {
 		require.Equal(t, domain.VerificationVerified, repo.task.VerificationStatus)
 		require.EqualValues(t, 3, repo.task.VerificationAttempt)
 		require.Equal(t, 2, reader.calls)
+		require.Equal(t, 2, repo.settlements)
 	})
 }
 

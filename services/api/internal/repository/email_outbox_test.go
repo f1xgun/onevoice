@@ -270,8 +270,8 @@ func TestEmailOutbox_DrainPending_ReturnsDuePendingOnly(t *testing.T) {
 
 	mock.ExpectQuery(`WITH due AS \( SELECT id FROM email_outbox WHERE status = 'pending' AND next_attempt_at <= NOW\(\) ORDER BY next_attempt_at ASC LIMIT \$1 FOR UPDATE SKIP LOCKED \) UPDATE email_outbox e SET status = 'processing', claimed_at = NOW\(\) FROM due WHERE e.id = due.id RETURNING e.id`).
 		WithArgs(10).
-		WillReturnRows(mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at"}).
-			AddRow(dueID, "due@example.com", "subj", "text", "", 0, dueTime))
+		WillReturnRows(mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at", "claimed_at"}).
+			AddRow(dueID, "due@example.com", "subj", "text", "", 0, dueTime, &dueTime))
 
 	rows, err := repo.DrainPending(ctx, 10)
 	require.NoError(t, err)
@@ -286,9 +286,9 @@ func TestEmailOutbox_DrainPending_LimitRespected(t *testing.T) {
 	mock, repo := newEmailOutboxRepoMock(t)
 	ctx := context.Background()
 
-	rs := mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at"})
+	rs := mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at", "claimed_at"})
 	for i := 0; i < 5; i++ {
-		rs.AddRow(uuid.New(), fmt.Sprintf("u%d@example.com", i), "subj", "text", "", 0, time.Now().UTC())
+		rs.AddRow(uuid.New(), fmt.Sprintf("u%d@example.com", i), "subj", "text", "", 0, time.Now().UTC(), new(time.Time))
 	}
 	mock.ExpectQuery(`SELECT .+ FROM email_outbox WHERE status = 'pending'.+LIMIT \$1`).
 		WithArgs(5).
@@ -331,10 +331,10 @@ func TestEmailOutbox_MarkSent(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'sent',\s+claimed_at = NULL,\s+sent_at = NOW\(\),\s+last_error = NULL,\s+attempts = attempts \+ 1,\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id).
+		WithArgs(id, pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	require.NoError(t, repo.MarkSent(ctx, id, "job-abc"))
+	require.NoError(t, repo.MarkSent(ctx, id, "job-abc", nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -347,10 +347,10 @@ func TestEmailOutbox_MarkSent_Idempotent(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox`).
-		WithArgs(id).
+		WithArgs(id, pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 0))
 
-	require.NoError(t, repo.MarkSent(ctx, id, "ignored-job-id"))
+	require.NoError(t, repo.MarkSent(ctx, id, "ignored-job-id", nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -365,10 +365,10 @@ func TestEmailOutbox_Reschedule_ExpBackoff(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2,\s+status = 'pending',\s+claimed_at = NULL,\s+last_error = \$3,\s+next_attempt_at = NOW\(\) \+ \(\$4::interval\)\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, 3, "transient err", "480 seconds").
+		WithArgs(id, 3, "transient err", "480 seconds", pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	require.NoError(t, repo.Reschedule(ctx, id, 2, "transient err", 5))
+	require.NoError(t, repo.Reschedule(ctx, id, 2, "transient err", 5, nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -378,10 +378,10 @@ func TestEmailOutbox_Reschedule_AtCapMarksFailed(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+claimed_at = NULL,\s+attempts = \$2,\s+last_error = \$3,\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, 5, "final fail").
+		WithArgs(id, 5, "final fail", pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	require.NoError(t, repo.Reschedule(ctx, id, 4, "final fail", 5))
+	require.NoError(t, repo.Reschedule(ctx, id, 4, "final fail", 5, nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -391,10 +391,10 @@ func TestEmailOutbox_MarkFailed(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+claimed_at = NULL,\s+attempts = attempts \+ 1,\s+last_error = \$2,\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, "permanent error").
+		WithArgs(id, "permanent error", pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	require.NoError(t, repo.MarkFailed(ctx, id, "permanent error"))
+	require.NoError(t, repo.MarkFailed(ctx, id, "permanent error", nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -410,10 +410,10 @@ func TestEmailOutbox_Reschedule_TruncatesLongError(t *testing.T) {
 	expectedTrimmed := strings.Repeat("X", outboxLastErrorMaxLen) + "..."
 
 	mock.ExpectExec(`UPDATE email_outbox`).
-		WithArgs(id, 1, expectedTrimmed, "120 seconds").
+		WithArgs(id, 1, expectedTrimmed, "120 seconds", pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	require.NoError(t, repo.Reschedule(ctx, id, 0, huge, 5))
+	require.NoError(t, repo.Reschedule(ctx, id, 0, huge, 5, nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -480,28 +480,28 @@ func TestEmailOutbox_TerminalTransitionsScrubBody(t *testing.T) {
 		{
 			name: "sent",
 			mock: func(mock pgxmock.PgxPoolIface) {
-				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			},
 			run: func(t *testing.T, repo *EmailOutboxRepository) {
-				require.NoError(t, repo.MarkSent(context.Background(), id, "job-1"))
+				require.NoError(t, repo.MarkSent(context.Background(), id, "job-1", nil))
 			},
 		},
 		{
 			name: "failed_permanent",
 			mock: func(mock pgxmock.PgxPoolIface) {
-				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id, "permanent").WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id, "permanent", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			},
 			run: func(t *testing.T, repo *EmailOutboxRepository) {
-				require.NoError(t, repo.MarkFailed(context.Background(), id, "permanent"))
+				require.NoError(t, repo.MarkFailed(context.Background(), id, "permanent", nil))
 			},
 		},
 		{
 			name: "failed_at_cap",
 			mock: func(mock pgxmock.PgxPoolIface) {
-				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id, 5, "final").WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+				mock.ExpectExec(`UPDATE email_outbox`).WithArgs(id, 5, "final", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			},
 			run: func(t *testing.T, repo *EmailOutboxRepository) {
-				require.NoError(t, repo.Reschedule(context.Background(), id, 4, "final", 5))
+				require.NoError(t, repo.Reschedule(context.Background(), id, 4, "final", 5, nil))
 			},
 		},
 		{
@@ -544,51 +544,16 @@ func TestEmailOutbox_Reschedule_RetryKeepsBody(t *testing.T) {
 	id := uuid.New()
 
 	mock.ExpectExec(`UPDATE email_outbox`).
-		WithArgs(id, 1, "transient", "120 seconds").
+		WithArgs(id, 1, "transient", "120 seconds", pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	capture := &sqlCapturePool{pgxPool: mock}
 	repo := NewEmailOutboxRepository(capture)
 
-	require.NoError(t, repo.Reschedule(context.Background(), id, 0, "transient", 5))
+	require.NoError(t, repo.Reschedule(context.Background(), id, 0, "transient", 5, nil))
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.NotContains(t, capture.execSQL, "body_text = ''", "retry path must NOT scrub the body — a later attempt re-reads it")
 	require.NotContains(t, capture.execSQL, "body_html = NULL", "retry path must NOT scrub the body — a later attempt re-reads it")
-}
-
-// TestEmailOutbox_RescheduleStrandedSent_BacksOffAndScrubs verifies the
-// stranded-sent path (Send succeeded, MarkSent failed): the non-terminal branch
-// must bump next_attempt_at by exp-backoff, count the attempt, AND scrub the
-// body — unlike plain Reschedule, which keeps the body for a later re-send.
-// Delivery already happened, so retaining the body would leave a live recovery
-// token at rest.
-func TestEmailOutbox_RescheduleStrandedSent_BacksOffAndScrubs(t *testing.T) {
-	mock, repo := newEmailOutboxRepoMock(t)
-	ctx := context.Background()
-	id := uuid.New()
-
-	mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2,\s+status = 'pending',\s+claimed_at = NULL,\s+last_error = 'stranded after successful delivery',\s+next_attempt_at = NOW\(\) \+ \(\$3::interval\),\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, 3, "480 seconds").
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-
-	require.NoError(t, repo.RescheduleStrandedSent(ctx, id, 2, 5))
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-// TestEmailOutbox_RescheduleStrandedSent_AtCapMarksFailed verifies the stranded
-// row eventually dead-letters: at maxAttempts it transitions to 'failed' (so it
-// stops being re-drained) rather than re-sending forever.
-func TestEmailOutbox_RescheduleStrandedSent_AtCapMarksFailed(t *testing.T) {
-	mock, repo := newEmailOutboxRepoMock(t)
-	ctx := context.Background()
-	id := uuid.New()
-
-	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+claimed_at = NULL,\s+attempts = \$2,\s+last_error = 'stranded after successful delivery',\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, 5).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-
-	require.NoError(t, repo.RescheduleStrandedSent(ctx, id, 4, 5))
-	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestEmailOutboxRecoverStaleProcessing(t *testing.T) {

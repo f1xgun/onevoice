@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v4"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2619,4 +2620,73 @@ func TestSetMetadataKeys_DelegatesOnlySelectedKeys(t *testing.T) {
 	svc := NewIntegrationService(repo, testEnvelope(t, testEncryptor(t)), nil, nil, audit.Nop())
 	require.NoError(t, svc.SetMetadataKeys(t.Context(), id, map[string]any{"business_name": "Selected"}))
 	require.True(t, called)
+}
+
+type refreshTxRepo struct {
+	*mockIntegrationRepository
+	readTx, writeTx pgx.Tx
+}
+
+func (r *refreshTxRepo) GetByIDInTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*domain.Integration, error) {
+	r.readTx = tx
+	return r.getByIDFunc(ctx, id)
+}
+
+func (r *refreshTxRepo) UpdateInTx(_ context.Context, tx pgx.Tx, _ *domain.Integration) error {
+	r.writeTx = tx
+	return nil
+}
+
+func TestGoogleRefreshLockAndFailureClassification(t *testing.T) {
+	for _, locked := range []bool{true, false} {
+		for _, cause := range []error{nil, domain.ErrServiceUnavailable, domain.ErrTokenExpired} {
+			t.Run(fmt.Sprintf("locked=%v/error=%v", locked, cause), func(t *testing.T) {
+				enc := testEncryptor(t)
+				refresh, err := enc.Encrypt([]byte("refresh"))
+				require.NoError(t, err)
+				past := time.Now().Add(-time.Hour)
+				row := domain.Integration{ID: uuid.New(), BusinessID: uuid.New(), Platform: a2a.AgentGoogleBusiness, ExternalID: "locations/2", Metadata: map[string]any{"account_id": "accounts/1"}, Status: "active", TokenExpiresAt: &past, EncryptedRefreshToken: refresh}
+				other := row
+				other.ID = uuid.New()
+				other.ExternalID = "locations/other"
+				repo := &refreshTxRepo{mockIntegrationRepository: &mockIntegrationRepository{
+					listByBusinessAndPlatformFunc: func(context.Context, uuid.UUID, string) ([]domain.Integration, error) {
+						return []domain.Integration{other, row}, nil
+					},
+					getByIDFunc: func(_ context.Context, id uuid.UUID) (*domain.Integration, error) {
+						require.Equal(t, row.ID, id)
+						return &row, nil
+					},
+					updateFunc: func(context.Context, *domain.Integration) error { return nil },
+				}}
+				refresher := &mockTokenRefresher{refreshFunc: func(context.Context, string) (string, string, int64, error) { return "fresh", "", 3600, cause }}
+				var pool pgxmock.PgxPoolIface
+				if locked {
+					pool, err = pgxmock.NewPool()
+					require.NoError(t, err)
+					defer pool.Close()
+					pool.ExpectBegin()
+					pool.ExpectQuery("SELECT pg_try_advisory_xact_lock").WithArgs(pgxmock.AnyArg()).WillReturnRows(pool.NewRows([]string{"locked"}).AddRow(true))
+					if cause != nil {
+						pool.ExpectRollback()
+					} else {
+						pool.ExpectCommit()
+					}
+				}
+				svc := NewIntegrationService(repo, testEnvelope(t, enc), pool, refresher, audit.Nop())
+				token, err := svc.GetDecryptedToken(t.Context(), row.BusinessID, row.Platform, "accounts/1/locations/2", "test")
+				require.ErrorIs(t, err, cause)
+				if cause == nil {
+					require.Equal(t, "fresh", token.AccessToken)
+				}
+				if locked {
+					require.NoError(t, pool.ExpectationsWereMet())
+					require.NotNil(t, repo.readTx)
+					if cause == nil {
+						require.Same(t, repo.readTx, repo.writeTx)
+					}
+				}
+			})
+		}
+	}
 }

@@ -415,3 +415,29 @@ func TestAgentTaskClaimForRetryHasOneWinner(t *testing.T) {
 	require.NoError(t, repo.Dismiss(ctx, task.BusinessID, task.ID))
 	require.ErrorIs(t, repo.ClaimForRetry(ctx, task.BusinessID, task.ID), domain.ErrAgentTaskNotFailed)
 }
+
+func TestStaleRetrySettlementPreservesApproval(t *testing.T) {
+	repo := NewAgentTaskRepository(setupMongoTestDB(t)).(*agentTaskRepository)
+	ctx := t.Context()
+	task := &domain.AgentTask{BusinessID: "biz", Status: "error", DispatchApprovalID: "approval"}
+	require.NoError(t, repo.Create(ctx, task))
+	require.NoError(t, repo.ClaimForRetry(ctx, "biz", task.ID))
+	current, err := repo.GetByID(ctx, "biz", task.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current.ClaimedAt)
+	count, err := repo.SettleStaleRunningRetries(ctx, *current.ClaimedAt)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	for _, want := range []int64{1, 0} {
+		count, err := repo.SettleStaleRunningRetries(ctx, current.ClaimedAt.Add(time.Minute))
+		require.NoError(t, err)
+		require.Equal(t, want, count)
+	}
+	got, err := repo.GetByID(ctx, "biz", task.ID)
+	require.NoError(t, err)
+	require.Equal(t, "error", got.Status)
+	require.Equal(t, "retry_interrupted", got.ErrorCode)
+	require.Equal(t, "retry interrupted before confirmation", got.Error)
+	require.Equal(t, "approval", got.DispatchApprovalID)
+	require.Nil(t, got.ClaimedAt)
+}

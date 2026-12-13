@@ -78,7 +78,7 @@ func (f *fakeIntegrationBusinessService) Update(context.Context, *domain.Busines
 	panic("not implemented")
 }
 
-func (f *fakeIntegrationBusinessService) UpdateLogoURL(context.Context, uuid.UUID, string, uuid.UUID) (*domain.Business, error) {
+func (f *fakeIntegrationBusinessService) UpdateLogoURL(context.Context, uuid.UUID, string, uuid.UUID) (*domain.Business, string, error) {
 	panic("not implemented")
 }
 

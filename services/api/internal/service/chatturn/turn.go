@@ -144,7 +144,7 @@ func New(deps Deps) *Turn {
 //
 // Returns the terminal outcome. The handler maps it to an HTTP status code
 // only when nothing has been written to the wire yet (e.g., the gate-error
-// 500 or the OrchestratorUnavailable 502 paths); once SSE bytes start
+// 503 or the OrchestratorUnavailable 502 paths); once SSE bytes start
 // flowing, the body is committed and status-code mapping is moot.
 func (t *Turn) Run(
 	ctx context.Context,
@@ -156,7 +156,10 @@ func (t *Turn) Run(
 		return OutcomeConversationNotFound, nil
 	}
 
-	action, activeMsg, batch, batchID := t.gateOnRequest(ctx, req.ConversationID, req.ResumeBatchID)
+	action, activeMsg, batch, batchID, err := t.gateOnRequest(ctx, req.ConversationID, req.ResumeBatchID)
+	if err != nil {
+		return OutcomePreStreamError, err
+	}
 	switch action {
 	case gateRejoinResume:
 		return t.streamResume(ctx, w, req.ConversationID, activeMsg, batchID)
@@ -182,19 +185,20 @@ func (t *Turn) Run(
 		if errors.Is(err, domain.ErrBusinessNotFound) {
 			return OutcomeBusinessNotFound, err
 		}
-		slog.ErrorContext(ctx, "chatturn: enrich failed", "error", err)
-		return OutcomeError, fmt.Errorf("chatturn: enrich: %w", err)
+		return OutcomePreStreamError, fmt.Errorf("chatturn: enrich: %w", err)
 	}
 	// Reserve first, but keep the user first in history even at BSON millisecond precision.
 	streamStartID := streamStartMessageID()
 	enriched.userMessage.CreatedAt = time.Now()
 	streamStartAt := enriched.userMessage.CreatedAt.Add(time.Millisecond)
-	if err := t.reserveAssistantPlaceholder(ctx, req.ConversationID, streamStartID, streamStartAt); err != nil {
-		if errors.Is(err, domain.ErrActiveTurnExists) {
+	reserveErr := t.reserveAssistantPlaceholder(ctx, req.ConversationID, streamStartID, streamStartAt)
+	reserved := reserveErr == nil
+	if !reserved {
+		if errors.Is(reserveErr, domain.ErrActiveTurnExists) {
 			return OutcomeTurnInProgress, nil
 		}
 		slog.WarnContext(ctx, "chatturn: failed to reserve in_progress assistant placeholder",
-			"error", err, "conversation_id", req.ConversationID, "message_id", streamStartID)
+			"error", reserveErr, "conversation_id", req.ConversationID, "message_id", streamStartID)
 	}
 	if perr := t.persistUserMessage(ctx, enriched.userMessage); perr != nil {
 		slog.ErrorContext(ctx, "chatturn: failed to persist user message", "error", perr)
@@ -212,11 +216,11 @@ func (t *Turn) Run(
 	if streamErr != nil && state.pauseEvent == nil && state.streamErrCode == "" &&
 		!errors.Is(streamErr, context.Canceled) && strings.Contains(streamErr.Error(), "stream chat") {
 		state.streamErrCode = "ORCHESTRATOR_UNAVAILABLE"
-		t.persistAfterStream(ctx, req, enriched, streamStartID, streamStartAt, state)
+		t.persistAfterStream(ctx, req, enriched, streamStartID, streamStartAt, state, reserved)
 		return OutcomeOrchestratorUnavailable, streamErr
 	}
 
-	t.persistAfterStream(ctx, req, enriched, streamStartID, streamStartAt, state)
+	t.persistAfterStream(ctx, req, enriched, streamStartID, streamStartAt, state, reserved)
 	if t.deps.Posts != nil || t.deps.Reviews != nil || t.deps.Audit != nil {
 		sideCtx, cancel := t.persistContext(ctx)
 		defer cancel()
@@ -294,7 +298,7 @@ func (t *Turn) persistAfterStream(
 	enriched *enrichmentResult,
 	streamStartID string,
 	streamStartAt time.Time,
-	state *streamState,
+	state *streamState, reserved bool,
 ) {
 	if state.pauseEvent != nil {
 		saveCtx, cancel := t.persistContext(parentCtx)
@@ -335,7 +339,7 @@ func (t *Turn) persistAfterStream(
 			Status:         domain.MessageStatusPendingApproval,
 			CreatedAt:      streamStartAt,
 		}
-		if err := t.persistAssistantPause(saveCtx, assistantMsg); err != nil {
+		if err := t.finalizeAssistantMessage(saveCtx, assistantMsg, reserved); err != nil {
 			slog.WarnContext(saveCtx, "chatturn: failed to persist assistant pending_approval message",
 				"error", err, "conversation_id", req.ConversationID, "batch_id", state.pauseEvent.BatchID)
 		}
@@ -366,7 +370,7 @@ func (t *Turn) persistAfterStream(
 		assistantMsg.Status = domain.MessageStatusError
 		assistantMsg.ErrorCode = state.streamErrCode
 	}
-	if err := t.persistAssistantComplete(saveCtx, assistantMsg); err != nil {
+	if err := t.finalizeAssistantMessage(saveCtx, assistantMsg, reserved); err != nil {
 		slog.ErrorContext(saveCtx, "chatturn: failed to save assistant message", "error", err)
 	}
 	if state.streamErrCode == "" && (state.assistantText.Len() > 0 || len(state.toolCalls) > 0) {

@@ -70,10 +70,8 @@ type BusinessService interface {
 	// Update applies a business profile edit; actorUserID is threaded through
 	// for the service-layer audit emission. It does not touch logo_url.
 	Update(ctx context.Context, business *domain.Business, actorUserID uuid.UUID) (*domain.Business, error)
-	// UpdateLogoURL writes only the logo_url via a targeted column update and
-	// returns the re-read row, so a concurrent profile edit cannot revert the
-	// new logo (and vice versa).
-	UpdateLogoURL(ctx context.Context, businessID uuid.UUID, url string, actorUserID uuid.UUID) (*domain.Business, error)
+	// UpdateLogoURL atomically returns the updated business and the prior logo URL.
+	UpdateLogoURL(ctx context.Context, businessID uuid.UUID, url string, actorUserID uuid.UUID) (*domain.Business, string, error)
 	// UpdateSettingsKeys writes only the named settings sub-keys (schedule,
 	// voiceTone, specialDates) via a targeted jsonb_set and returns the re-read
 	// row. Sibling settings sub-keys (incl. tool_approvals) are preserved so a
@@ -696,19 +694,17 @@ func (h *BusinessHandler) UploadLogo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	priorLogoURL := business.LogoURL
 	newLogoURL := h.storage.PublicURL(key)
-	updatedBusiness, err := h.businessService.UpdateLogoURL(r.Context(), bc.BusinessID, newLogoURL, bc.UserID)
+	updatedBusiness, priorLogoURL, err := h.businessService.UpdateLogoURL(r.Context(), bc.BusinessID, newLogoURL, bc.UserID)
 	if err != nil {
+		h.deleteLogo(r.Context(), key)
 		slog.ErrorContext(r.Context(), "upload logo: update business failed", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
 	if priorKey := h.storage.KeyFromPublicURL(priorLogoURL); priorKey != "" && priorKey != key {
-		if delErr := h.storage.Delete(r.Context(), priorKey); delErr != nil {
-			slog.WarnContext(r.Context(), "upload logo: delete prior object failed (non-fatal)", "key", priorKey, "error", delErr)
-		}
+		h.deleteLogo(r.Context(), priorKey)
 	}
 
 	if h.syncer != nil {
@@ -716,4 +712,12 @@ func (h *BusinessHandler) UploadLogo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, updatedBusiness)
+}
+
+func (h *BusinessHandler) deleteLogo(ctx context.Context, key string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := h.storage.Delete(cleanup, key); err != nil {
+		slog.WarnContext(ctx, "upload logo: object cleanup failed", "key", key, "error", err)
+	}
 }

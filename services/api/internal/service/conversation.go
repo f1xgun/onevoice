@@ -123,6 +123,17 @@ const defaultMessageListLimit = 200
 // legacy/malformed messages without allowing an unbounded reload fan-out.
 const maxOrphanApprovalLookups = 16
 
+type ProjectLocker interface {
+	WithProjectLocks(context.Context, []uuid.UUID, func(context.Context) error) error
+}
+
+func (s *ConversationService) WithProjectLocks(ctx context.Context, ids []uuid.UUID, fn func(context.Context) error) error {
+	if locker, ok := s.projectRepo.(ProjectLocker); ok && len(ids) > 0 {
+		return locker.WithProjectLocks(ctx, ids, fn)
+	}
+	return fn(ctx)
+}
+
 // MoveToProject moves a conversation to a project (or no project) and returns the post-move row.
 // See docs/services/conversation.md.
 func (s *ConversationService) MoveToProject(
@@ -148,6 +159,37 @@ func (s *ConversationService) MoveToProject(
 		return nil, err
 	}
 
+	var ids []uuid.UUID
+	for _, id := range []*string{conv.ProjectID, canonicalProjectID} {
+		if id != nil && *id != "" {
+			if parsed, err := uuid.Parse(*id); err == nil {
+				ids = append(ids, parsed)
+			}
+		}
+	}
+	var updated *domain.Conversation
+	err = s.WithProjectLocks(ctx, ids, func(ctx context.Context) error {
+		if _, ok := s.projectRepo.(ProjectLocker); ok {
+			current, err := s.convRepo.GetByID(ctx, conversationID)
+			if err != nil {
+				return err
+			}
+			if !sameProject(current.ProjectID, conv.ProjectID) {
+				return fmt.Errorf("conversation project changed during move")
+			}
+		}
+		var moveErr error
+		updated, moveErr = s.moveLocked(ctx, conversationID, businessID, canonicalProjectID)
+		return moveErr
+	})
+	return updated, err
+}
+
+func sameProject(a, b *string) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+func (s *ConversationService) moveLocked(ctx context.Context, conversationID string, businessID uuid.UUID, canonicalProjectID *string) (*domain.Conversation, error) {
 	destName := i18n.Tr(ctx, "api.conversation.move.default_destination")
 	if canonicalProjectID != nil && *canonicalProjectID != "" {
 		projUUID, parseErr := uuid.Parse(*canonicalProjectID)

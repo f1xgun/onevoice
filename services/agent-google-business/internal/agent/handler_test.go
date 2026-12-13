@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,10 +24,16 @@ import (
 )
 
 type mockTokenFetcher struct {
-	err error
+	target string
+	info   *TokenInfo
+	err    error
 }
 
-func (m *mockTokenFetcher) GetToken(_ context.Context, _, _, _, _ string) (TokenInfo, error) {
+func (m *mockTokenFetcher) GetToken(_ context.Context, _, _, target, _ string) (TokenInfo, error) {
+	if m.info != nil {
+		m.target = target
+		return *m.info, nil
+	}
 	if m.err != nil {
 		return TokenInfo{}, m.err
 	}
@@ -113,6 +120,11 @@ func TestHandler_GetReviews_Success(t *testing.T) {
 
 	reviews := result["reviews"].([]map[string]interface{})
 	assert.Equal(t, "rev-1", reviews[0]["review_id"])
+	fixture, err := os.ReadFile("testdata/review.json")
+	require.NoError(t, err)
+	actual, err := json.Marshal(reviews[0])
+	require.NoError(t, err)
+	require.JSONEq(t, string(fixture), string(actual))
 	assert.Equal(t, false, reviews[0]["has_reply"])
 	assert.Equal(t, true, reviews[1]["has_reply"])
 	assert.Equal(t, "Thanks for feedback!", reviews[1]["reply"])
@@ -495,4 +507,30 @@ func TestHandler_Handle_ApprovalID_InFlight_ReturnsDuplicateError(t *testing.T) 
 	assert.Contains(t, resp.Error, "duplicate: already in flight")
 	assert.Equal(t, int64(0), atomic.LoadInt64(&client.replyCalls),
 		"in-flight claim must short-circuit before tool dispatch")
+}
+
+func TestGoogleLocationTargeting(t *testing.T) {
+	const location = "accounts/other/locations/456"
+	tokens := &mockTokenFetcher{info: &TokenInfo{ExternalID: "locations/456", Metadata: map[string]any{"account_id": "accounts/other"}}}
+	client := &mockGBPClient{replyResp: &gbp.ReviewReply{}, reviews: &gbp.ListReviewsResponse{}}
+	h := newTestHandler(tokens, client)
+	for _, field := range []string{"external_id", "location_name"} {
+		_, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.GoogleBusinessGetReviews, Args: map[string]any{field: location, "strict_target": true}})
+		require.NoError(t, err)
+		require.Equal(t, location, tokens.target)
+	}
+	_, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.GoogleBusinessGetReviews, Args: map[string]any{"external_id": "accounts/other/locations/123", "strict_target": true}})
+	require.Error(t, err)
+	tokens.target = ""
+	_, err = h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.GoogleBusinessReplyReview, Args: map[string]any{"review_name": location + "/reviews/123", "text": "reply"}})
+	require.NoError(t, err)
+	require.Equal(t, location, tokens.target)
+	for _, id := range []string{"..", "x/y", "x?", "x#", "x y", "x\n", "", "x%2e"} {
+		tokens.target = ""
+		_, err = h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.GoogleBusinessReplyReview, Args: map[string]any{"review_name": location + "/reviews/" + id, "text": "reply"}})
+		require.Error(t, err)
+		_, err = h.Handle(t.Context(), a2a.ToolRequest{Tool: tools.GoogleBusinessGetReviews, Args: map[string]any{"location_name": "accounts/a/locations/" + id}})
+		require.Error(t, err)
+		require.Empty(t, tokens.target)
+	}
 }

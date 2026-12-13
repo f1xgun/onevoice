@@ -52,7 +52,7 @@ func (r *postRepository) RecoverStaleProcessing(ctx context.Context, cutoff time
 		"status":                                "processing",
 		"platform_results.telegram.external_id": bson.M{"$exists": true, "$ne": ""},
 		"$or": bson.A{
-			bson.M{"claimed_at": bson.M{"$lt": cutoff}},
+			bson.M{"claimed_at": bson.M{"$lt": cutoff}, "scheduled_at": bson.M{"$ne": nil}, "platform_results.telegram.status": bson.M{"$nin": bson.A{"published", "error"}}},
 			bson.M{
 				"claimed_at":   bson.M{"$exists": false},
 				"scheduled_at": bson.M{"$lt": cutoff},

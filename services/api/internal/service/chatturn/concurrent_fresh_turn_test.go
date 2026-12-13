@@ -142,13 +142,15 @@ func TestConcurrentFreshTurn_SecondGateRejectsInFlightTurn(t *testing.T) {
 
 	const convID = "conv-concurrent"
 
-	preAction, _, _, _ := turn.gateOnRequest(context.Background(), convID, "")
+	preAction, _, _, _, gateErr := turn.gateOnRequest(context.Background(), convID, "")
+	require.NoError(t, gateErr)
 	require.Equal(t, gateFresh, preAction,
 		"with no in-flight turn the first request must gate as a fresh turn")
 
 	require.NoError(t, turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-1", time.Now()))
 
-	secondAction, activeMsg, _, _ := turn.gateOnRequest(context.Background(), convID, "")
+	secondAction, activeMsg, _, _, gateErr := turn.gateOnRequest(context.Background(), convID, "")
+	require.NoError(t, gateErr)
 	assert.Equal(t, gateRejectInProgress, secondAction,
 		"a second fresh turn arriving while the first is in flight must be rejected, not run a second parallel fresh turn or heal the in-flight placeholder")
 	require.NotNil(t, activeMsg, "the gate must surface the in-flight placeholder")
@@ -230,7 +232,8 @@ func TestConcurrentFreshTurn_StalePlaceholderIsHealed(t *testing.T) {
 	stale := time.Now().Add(-streamBudget - time.Minute)
 	require.NoError(t, turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-stale", stale))
 
-	action, activeMsg, _, _ := turn.gateOnRequest(context.Background(), convID, "")
+	action, activeMsg, _, _, gateErr := turn.gateOnRequest(context.Background(), convID, "")
+	require.NoError(t, gateErr)
 	assert.Equal(t, gateHealStranded, action,
 		"an in_progress placeholder older than the stream budget belongs to a crashed turn and must be healed, not block the conversation forever")
 	require.NotNil(t, activeMsg)
@@ -254,9 +257,10 @@ func TestReserveThenFinalize_NoStrandedActiveMessage(t *testing.T) {
 	state.assistantText.WriteString("final answer")
 	req := TurnRequest{ConversationID: convID}
 	enriched := &enrichmentResult{business: &domain.Business{}}
-	turn.persistAfterStream(context.Background(), req, enriched, "placeholder-9", start, state)
+	turn.persistAfterStream(context.Background(), req, enriched, "placeholder-9", start, state, true)
 
-	action, _, _, _ := turn.gateOnRequest(context.Background(), convID, "")
+	action, _, _, _, gateErr := turn.gateOnRequest(context.Background(), convID, "")
+	require.NoError(t, gateErr)
 	assert.Equal(t, gateFresh, action,
 		"after the turn finalizes its placeholder the conversation must accept a new fresh turn")
 
@@ -279,7 +283,7 @@ func TestReserveThenFinalize_NoStrandedActiveMessage(t *testing.T) {
 // the Update fail with ErrMessageNotFound, no row is written, and this test fails.
 func TestFinalize_AbsentPlaceholder_PersistsViaCreate(t *testing.T) {
 	repo := newStatefulMsgRepo()
-	turn := &Turn{deps: Deps{Messages: repo, Pending: noBatchPendingRepo{}}}
+	turn := &Turn{deps: Deps{Conversations: &freshTurnConvRepo{conv: &domain.Conversation{}}, Messages: repo, Pending: noBatchPendingRepo{}}}
 
 	const convID = "conv-absent"
 	start := time.Now()
@@ -290,7 +294,7 @@ func TestFinalize_AbsentPlaceholder_PersistsViaCreate(t *testing.T) {
 	state.assistantText.WriteString("answer that must not be dropped")
 	req := TurnRequest{ConversationID: convID}
 	enriched := &enrichmentResult{business: &domain.Business{}}
-	turn.persistAfterStream(context.Background(), req, enriched, "absent-1", start, state)
+	turn.persistAfterStream(context.Background(), req, enriched, "absent-1", start, state, false)
 
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
@@ -306,7 +310,7 @@ func TestFinalize_AbsentPlaceholder_PersistsViaCreate(t *testing.T) {
 // dropping it.
 func TestFinalize_AbsentPlaceholder_Pause_PersistsViaCreate(t *testing.T) {
 	repo := newStatefulMsgRepo()
-	turn := &Turn{deps: Deps{Messages: repo, Pending: noBatchPendingRepo{}}}
+	turn := &Turn{deps: Deps{Conversations: &freshTurnConvRepo{conv: &domain.Conversation{}}, Messages: repo, Pending: noBatchPendingRepo{}}}
 
 	const convID = "conv-absent-pause"
 	start := time.Now()
@@ -321,7 +325,7 @@ func TestFinalize_AbsentPlaceholder_Pause_PersistsViaCreate(t *testing.T) {
 	}
 	req := TurnRequest{ConversationID: convID}
 	enriched := &enrichmentResult{business: &domain.Business{}}
-	turn.persistAfterStream(context.Background(), req, enriched, "absent-pause-1", start, state)
+	turn.persistAfterStream(context.Background(), req, enriched, "absent-pause-1", start, state, false)
 
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
@@ -394,4 +398,73 @@ func TestConcurrentFreshTurn_OnlyOneReservationWins(t *testing.T) {
 	require.Equal(t, req.Message, user.Content)
 	require.Equal(t, domain.MessageStatusComplete, assistant.Status)
 	assert.Less(t, user.CreatedAt.UnixMilli(), assistant.CreatedAt.UnixMilli())
+}
+
+type historyMessages struct {
+	domain.MessageRepository
+	rows []domain.Message
+}
+
+func (m historyMessages) ListByConversationID(context.Context, string, int, int) ([]domain.Message, error) {
+	return m.rows, nil
+}
+
+func TestTurnLoadHistorySkipsEmptyAssistant(t *testing.T) {
+	convID := "conv-skip-empty"
+	rows := []domain.Message{
+		{ID: "u1", ConversationID: convID, Role: "user", Content: "hello"},
+		{ID: "a1", ConversationID: convID, Role: "assistant", Content: "hi there"},
+		{ID: "u2", ConversationID: convID, Role: "user", Content: "still there?"},
+		{ID: "a2", ConversationID: convID, Role: "assistant", Content: ""},
+		{ID: "u3", ConversationID: convID, Role: "user", Content: "?"},
+		{ID: "a3", ConversationID: convID, Role: "assistant", Content: "", ToolCalls: []domain.ToolCall{{ID: "tc-1", Name: "x"}}},
+	}
+	h := &Turn{deps: Deps{Messages: historyMessages{rows: rows}}}
+	got := h.loadHistory(context.Background(), convID)
+
+	require.Len(t, got, 5, "5 entries: 3 user + 1 non-empty assistant + 1 tool-call assistant; empty bare assistant dropped")
+	assert.Equal(t, "user", got[0]["role"])
+	assert.Equal(t, "assistant", got[1]["role"])
+	assert.Equal(t, "hi there", got[1]["content"])
+	assert.Equal(t, "user", got[2]["role"])
+	assert.Equal(t, "user", got[3]["role"], "after dropping empty assistant, the two user turns are now adjacent — expected; LLM tolerates this")
+	assert.Equal(t, "assistant", got[4]["role"])
+	assert.Empty(t, got[4]["content"], "tool-call assistant content stays empty (the tool_calls metadata isn't in this projection)")
+}
+
+func TestDeletedConversationDoesNotRecreateAssistant(t *testing.T) {
+	repo := newStatefulMsgRepo()
+	req := TurnRequest{BusinessID: uuid.New(), UserID: uuid.New(), ConversationID: "conv", Message: "hello"}
+	conv := &freshTurnConvRepo{conv: &domain.Conversation{ID: "conv", BusinessID: req.BusinessID.String(), UserID: req.UserID.String()}}
+	opened, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(opened)
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"done\"}\n\n"))
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	turn := New(Deps{Business: ownershipStubBusiness{}, Integrations: ownershipStubInteg{}, Projects: ownershipStubProject{},
+		Conversations: conv, Messages: repo, Pending: noBatchPendingRepo{}, Orch: orchestratorclient.New(server.URL, server.Client())})
+	done := make(chan error, 1)
+	go func() {
+		_, err := turn.Run(t.Context(), httptest.NewRecorder(), req, nil)
+		done <- err
+	}()
+	select {
+	case <-opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream never opened")
+	}
+	repo.mu.Lock()
+	clear(repo.all)
+	repo.mu.Unlock()
+	unblock()
+	require.NoError(t, <-done)
+	require.Empty(t, repo.all, "reserved assistant was recreated during finalization")
+	conv.conv = nil
+	turn.persistAfterStream(t.Context(), req, &enrichmentResult{}, "msg", time.Now(), newStreamState(), false)
+	require.Empty(t, repo.all, "fallback inserted without a parent")
 }

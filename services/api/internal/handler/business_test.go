@@ -105,12 +105,12 @@ func (m *MockBusinessService) Update(ctx context.Context, business *domain.Busin
 	return args.Get(0).(*domain.Business), args.Error(1)
 }
 
-func (m *MockBusinessService) UpdateLogoURL(ctx context.Context, businessID uuid.UUID, url string, actorUserID uuid.UUID) (*domain.Business, error) {
+func (m *MockBusinessService) UpdateLogoURL(ctx context.Context, businessID uuid.UUID, url string, actorUserID uuid.UUID) (*domain.Business, string, error) {
 	args := m.Called(ctx, businessID, url, actorUserID)
 	if args.Get(0) == nil {
-		return nil, args.Error(1)
+		return nil, "", args.Error(2)
 	}
-	return args.Get(0).(*domain.Business), args.Error(1)
+	return args.Get(0).(*domain.Business), args.String(1), args.Error(2)
 }
 
 func (m *MockBusinessService) UpdateSettingsKeys(ctx context.Context, businessID uuid.UUID, keys map[string]interface{}, actorUserID uuid.UUID) (*domain.Business, error) {
@@ -1157,7 +1157,7 @@ func TestBusinessHandler_UploadLogo(t *testing.T) {
 			ID:      testBusinessID,
 			Name:    "Cafe",
 			LogoURL: "/media/businesses/x/logo.png",
-		}, nil)
+		}, "", nil)
 
 		h, err := NewBusinessHandler(mockSvc, nil, mockUp)
 		require.NoError(t, err)
@@ -1179,6 +1179,26 @@ func TestBusinessHandler_UploadLogo(t *testing.T) {
 		mockUp.AssertExpectations(t)
 	})
 
+	t.Run("failed logo replacement deletes only uploaded key", func(t *testing.T) {
+		svc := new(MockBusinessService)
+		up := new(mockUploader)
+		svc.On("GetByID", mock.Anything, testBusinessID).Return(&domain.Business{ID: testBusinessID, LogoURL: "old"}, nil)
+		var key string
+		up.On("Upload", mock.Anything, mock.Anything, pngMagic, int64(len(pngMagic)), "image/png").Run(func(args mock.Arguments) { key = args.String(1) }).Return(nil)
+		up.On("PublicURL", mock.Anything).Return("new")
+		svc.On("UpdateLogoURL", mock.Anything, testBusinessID, "new", mock.Anything).Return(nil, "", domain.ErrBusinessNotFound)
+		up.On("Delete", mock.Anything, mock.MatchedBy(func(k string) bool { return k == key && k != "" })).Return(nil).Once()
+		h, err := NewBusinessHandler(svc, nil, up)
+		require.NoError(t, err)
+		body, ct := buildLogoMultipart(t, pngMagic)
+		req := httptest.NewRequest(http.MethodPut, "/logo", body)
+		req.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		h.UploadLogo(w, withBizCtx(req, bizPerms(testBusinessID, testUserID)))
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		up.AssertExpectations(t)
+	})
+
 	t.Run("replacing an existing logo deletes the prior object", func(t *testing.T) {
 		mockSvc := new(MockBusinessService)
 		mockUp := new(mockUploader)
@@ -1188,7 +1208,7 @@ func TestBusinessHandler_UploadLogo(t *testing.T) {
 		existing := &domain.Business{
 			ID:      testBusinessID,
 			Name:    "Cafe",
-			LogoURL: priorURL,
+			LogoURL: "/media/stale.png",
 		}
 		mockSvc.On("GetByID", mock.Anything, testBusinessID).Return(existing, nil)
 		mockUp.On("Upload", mock.Anything, mock.Anything, pngMagic, int64(len(pngMagic)), "image/png").Return(nil)
@@ -1199,7 +1219,7 @@ func TestBusinessHandler_UploadLogo(t *testing.T) {
 			ID:      testBusinessID,
 			Name:    "Cafe",
 			LogoURL: "/media/businesses/x/logo-222.png",
-		}, nil)
+		}, priorURL, nil)
 
 		h, err := NewBusinessHandler(mockSvc, nil, mockUp)
 		require.NoError(t, err)

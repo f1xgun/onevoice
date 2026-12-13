@@ -60,6 +60,10 @@ func (h *InternalTokenHandler) GetToken(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusNotFound, "integration not found")
 			return
 		}
+		if errors.Is(err, domain.ErrServiceUnavailable) {
+			writeJSONError(w, http.StatusServiceUnavailable, "service temporarily unavailable")
+			return
+		}
 		if errors.Is(err, domain.ErrTokenExpired) {
 			writeJSONError(w, http.StatusGone, "token expired, refresh failed")
 			return

@@ -210,6 +210,11 @@ const acceptedEditRatio = 0.1
 // autoPublishCtxKey marks a publishReply call as originating from the review-
 // reply autopilot.
 type autoPublishCtxKey struct{}
+type autoPublishSnapshot struct {
+	Text   string
+	Rating int
+	Draft  string
+}
 
 // withAutoPublishSignal tags ctx as an autopilot auto-publish. publishReply then
 // records NO owner-edit feedback for it: an automatic send is neither accepted
@@ -217,14 +222,14 @@ type autoPublishCtxKey struct{}
 // unedited" would bias the few-shot exemplar selection toward the model's own
 // unreviewed output — a self-reinforcing drift that also amplifies a poisoned
 // draft. Manual and bulk-approve replies (a real owner action) keep the signal.
-func withAutoPublishSignal(ctx context.Context) context.Context {
-	return context.WithValue(ctx, autoPublishCtxKey{}, true)
+func withAutoPublishSignal(ctx context.Context, snapshot autoPublishSnapshot) context.Context {
+	return context.WithValue(ctx, autoPublishCtxKey{}, snapshot)
 }
 
 // isAutoPublishSignal reports whether ctx was tagged by withAutoPublishSignal.
 func isAutoPublishSignal(ctx context.Context) bool {
-	v, _ := ctx.Value(autoPublishCtxKey{}).(bool)
-	return v
+	_, ok := ctx.Value(autoPublishCtxKey{}).(autoPublishSnapshot)
+	return ok
 }
 
 // draftReplyFeedback derives the owner-edit signal by comparing the AI draft to
@@ -265,6 +270,9 @@ func (s *reviewService) Reply(ctx context.Context, businessID uuid.UUID, id, rep
 		return domain.ErrReviewNotFound
 	}
 
+	if snapshot, auto := ctx.Value(autoPublishCtxKey{}).(autoPublishSnapshot); auto && (snapshot.Text != review.Text || snapshot.Rating != review.Rating || snapshot.Draft != review.DraftReply || snapshot.Draft != replyText) {
+		return domain.ErrReviewAlreadyAnswered
+	}
 	if (isAutoPublishSignal(ctx) && review.ReplyStatus == domain.ReviewReplyStatusSkipped) || review.ReplyStatus == domain.ReviewReplyStatusReplied ||
 		(review.ReplyText != "" && review.ReplyStatus != domain.ReviewReplyStatusError && review.ReplyStatus != domain.ReviewReplyStatusPublishing) {
 		return domain.ErrReviewAlreadyAnswered
@@ -339,7 +347,7 @@ func (s *reviewService) RetryReply(ctx context.Context, businessID uuid.UUID, id
 // The Mongo repository claims and completes publication using the same owner.
 // Legacy in-memory repositories support only UpdateReply.
 type replyPublicationRepository interface {
-	ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string) error
+	ClaimReplyForPublishing(ctx context.Context, review *domain.Review, opID, replyText, approvalID string, automatic bool) error
 	CompleteReply(ctx context.Context, id, opID, replyText, status, approvalID string, feedback *domain.ReviewDraftFeedback) error
 }
 
@@ -361,7 +369,7 @@ func (s *reviewService) publishReply(ctx context.Context, review *domain.Review,
 	var opID string
 	if supportsClaim {
 		opID = uuid.NewString()
-		if err := repo.ClaimReplyForPublishing(ctx, review, opID, replyText, approvalID); err != nil {
+		if err := repo.ClaimReplyForPublishing(ctx, review, opID, replyText, approvalID, isAutoPublishSignal(ctx)); err != nil {
 			return fmt.Errorf("claim reply: %w", err)
 		}
 	} else if review.ReplyStatus == domain.ReviewReplyStatusPublishing {

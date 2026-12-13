@@ -39,33 +39,24 @@ func (t *Turn) persistUserMessage(ctx context.Context, msg *domain.Message) erro
 
 // finalizeAssistantMessage updates the reserved row. A transient reservation
 // failure can leave it absent, in which case Create preserves the answer.
-func (t *Turn) finalizeAssistantMessage(ctx context.Context, msg *domain.Message) error {
+func (t *Turn) finalizeAssistantMessage(ctx context.Context, msg *domain.Message, reserved bool) error {
 	err := t.deps.Messages.Update(ctx, msg)
 	if errors.Is(err, domain.ErrMessageNotFound) {
-		slog.WarnContext(ctx, "chatturn: assistant placeholder absent at finalize, inserting (reservation likely failed)",
-			"message_id", msg.ID, "conversation_id", msg.ConversationID)
+		if reserved {
+			slog.InfoContext(ctx, "chatturn: reserved assistant removed during stream", "message_id", msg.ID)
+			return nil
+		}
+		parent, lookupErr := t.deps.Conversations.GetByID(ctx, msg.ConversationID)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if parent == nil {
+			return domain.ErrConversationNotFound
+		}
 		err = t.deps.Messages.Create(ctx, msg)
 	}
 	t.bumpLastMessageAt(ctx, msg)
 	return err
-}
-
-// persistAssistantPause finalizes the reserved assistant Message at the
-// tool_approval_required pause point. Status=PendingApproval; ToolCalls
-// already carry ApprovalID=<batch>-<call> + Status=Pending. Upserts by _id: the
-// reservation already inserted the row, but a failed reservation falls back to
-// Create so the message is never dropped.
-func (t *Turn) persistAssistantPause(ctx context.Context, msg *domain.Message) error {
-	return t.finalizeAssistantMessage(ctx, msg)
-}
-
-// persistAssistantComplete finalizes the reserved assistant Message at done /
-// error. The caller has already merged streamErrContent into msg.Content via the
-// i18n wrapper so chat history renders in the writer's language forever. Upserts
-// by _id: the reservation already inserted the row, but a failed reservation
-// falls back to Create so the message is never dropped.
-func (t *Turn) persistAssistantComplete(ctx context.Context, msg *domain.Message) error {
-	return t.finalizeAssistantMessage(ctx, msg)
 }
 
 // bumpLastMessageAt advances the conversation's recency sort key to the just-

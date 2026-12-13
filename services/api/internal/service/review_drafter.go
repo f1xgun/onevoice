@@ -219,6 +219,11 @@ func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid
 	return nil
 }
 
+const draftReplyTimeout = 60 * time.Second
+const draftFailureTimeout = 5 * time.Second
+
+var ErrReviewDraftAlreadyClaimed = errors.New("review draft already claimed")
+
 // DraftReviewByID drafts a reply for a single review the caller has already
 // resolved and authorized (the batch-draft endpoint passes a review it loaded
 // under RequireBusinessAccess + soft-delete gate). It funnels through the exact
@@ -229,7 +234,7 @@ func (d *ReviewDrafter) GenerateForBusiness(ctx context.Context, businessID uuid
 // re-load them per review.
 //
 // It returns generateOne's outcome directly: the claim compare-and-swap means a
-// review another pass is already drafting returns nil without a second LLM
+// review another pass is already drafting returns ErrReviewDraftAlreadyClaimed without a second LLM
 // call, so a batch never double-meters a review the sync ticker is mid-drafting.
 func (d *ReviewDrafter) DraftReviewByID(ctx context.Context, business *domain.Business, review *domain.Review, examples []domain.Review) error {
 	return d.generateOne(ctx, business, review, examples, false)
@@ -260,6 +265,9 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 		return fmt.Errorf("claim row: %w", err)
 	}
 	if !claimed {
+		if !allowAutopilot {
+			return ErrReviewDraftAlreadyClaimed
+		}
 		return nil
 	}
 
@@ -290,15 +298,19 @@ func (d *ReviewDrafter) generateOne(ctx context.Context, business *domain.Busine
 	if d.planResolver != nil {
 		reqBody.Tier = d.planResolver.Resolve(ctx, business.ID).RateLimitTier
 	}
-	draft, err := d.callOrchestrator(ctx, reqBody)
+	draftCtx, cancel := context.WithTimeout(ctx, draftReplyTimeout)
+	draft, err := d.callOrchestrator(draftCtx, reqBody)
+	cancel()
 	if err != nil {
+		saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), draftFailureTimeout)
+		defer stop()
 		var status *orchestratorclient.HTTPStatusError
 		var updErr error
 		if errors.As(err, &status) && status.StatusCode >= http.StatusBadRequest &&
 			status.StatusCode < http.StatusInternalServerError && status.StatusCode != http.StatusTooManyRequests {
-			updErr = d.reviewRepo.FailDraftPermanently(ctx, review.ID, err.Error())
+			updErr = d.reviewRepo.FailDraftPermanently(saveCtx, review.ID, err.Error())
 		} else {
-			updErr = d.reviewRepo.UpdateDraft(ctx, review.ID, "", domain.ReviewDraftStatusFailed, err.Error(), false)
+			updErr = d.reviewRepo.UpdateDraft(saveCtx, review.ID, "", domain.ReviewDraftStatusFailed, err.Error(), false)
 		}
 		if updErr != nil {
 			slog.Warn("review draft: failed to persist failure status",
@@ -384,7 +396,7 @@ func (d *ReviewDrafter) publishAutomaticReply(ctx context.Context, businessID uu
 			return
 		}
 	}
-	if err := d.autoPublisher.Reply(withAutoPublishSignal(ctx), business.ID, review.ID, draft); err != nil {
+	if err := d.autoPublisher.Reply(withAutoPublishSignal(ctx, autoPublishSnapshot{Text: review.Text, Rating: review.Rating, Draft: draft}), business.ID, review.ID, draft); err != nil {
 		slog.Warn("review autopilot: auto-publish failed, leaving draft for HITL",
 			"review_id", review.ID,
 			"business_id", business.ID,

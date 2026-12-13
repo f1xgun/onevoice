@@ -267,6 +267,14 @@ func runServers(ctx context.Context, log *slog.Logger, cfg *config.Config, handl
 		log.Warn("task verification workers did not drain within timeout", "timeout", verificationDrainTimeout)
 	}
 
+	if closer, ok := svcs.AuditLogger.(interface{ Close(context.Context) error }); ok {
+		drainCtx, cancel := context.WithTimeout(context.Background(), workerDrainTimeout)
+		defer cancel()
+		if err := closer.Close(drainCtx); err != nil {
+			log.Warn("audit drain incomplete", "error", err)
+		}
+	}
+
 	if srvErr != nil {
 		return fmt.Errorf("server forced to shutdown: %w", srvErr)
 	}

@@ -168,7 +168,7 @@ func TestGoogleCallback_SingleLocation_AutoConnects(t *testing.T) {
 		locTitle, _ := p.Metadata["location_title"].(string)
 		return p.BusinessID == businessID &&
 			p.Platform == "google_business" &&
-			p.ExternalID == "locations/456" &&
+			p.ExternalID == "accounts/123/locations/456" &&
 			p.AccessToken == "google_access_token" &&
 			p.RefreshToken == "google_refresh_token" &&
 			acctID == "accounts/123" &&
@@ -463,7 +463,7 @@ func TestGoogleSelectLocation_ConnectsAndCleansUp(t *testing.T) {
 		locTitle, _ := p.Metadata["location_title"].(string)
 		return p.BusinessID == businessID &&
 			p.Platform == "google_business" &&
-			p.ExternalID == "locations/2" &&
+			p.ExternalID == "accounts/1/locations/2" &&
 			p.AccessToken == "tok" &&
 			p.RefreshToken == "ref" &&
 			p.ExpiresAt != nil && p.ExpiresAt.Equal(time.Date(2030, 2, 3, 4, 5, 6, 0, time.UTC)) &&

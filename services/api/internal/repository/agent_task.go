@@ -94,9 +94,9 @@ func (r *agentTaskRepository) Update(ctx context.Context, task *domain.AgentTask
 	update := bson.M{"$set": set}
 	switch task.Status {
 	case taskStatusDone:
-		update["$unset"] = bson.M{"error": "", "error_code": ""}
+		update["$unset"] = bson.M{"error": "", "error_code": "", "claimed_at": ""}
 	case domain.AgentTaskStatusError:
-		update["$unset"] = bson.M{"verification_status": "", "verification_mismatches": "", "verification_error_code": "", "verification_checked_at": ""}
+		update["$unset"] = bson.M{"claimed_at": "", "verification_status": "", "verification_mismatches": "", "verification_error_code": "", "verification_checked_at": ""}
 	}
 
 	res, err := r.collection.UpdateOne(
@@ -260,7 +260,7 @@ func (r *agentTaskRepository) ClaimForRetry(ctx context.Context, businessID, tas
 		"status":       domain.AgentTaskStatusError,
 		"dismissed_at": bson.M{"$in": bson.A{nil, ""}},
 	}
-	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"status": domain.AgentTaskStatusRunning}})
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"status": domain.AgentTaskStatusRunning, "claimed_at": time.Now().UTC()}})
 	if err != nil {
 		return fmt.Errorf("claim task retry: %w", err)
 	}
@@ -459,4 +459,17 @@ func (r *agentTaskRepository) ResolveOriginConversationIDs(ctx context.Context, 
 		}
 	}
 	return resolved, nil
+}
+
+// SettleStaleRunningRetries records an unknown dispatch outcome without replaying it.
+func (r *agentTaskRepository) SettleStaleRunningRetries(ctx context.Context, staleBefore time.Time) (int64, error) {
+	filter := bson.M{"status": domain.AgentTaskStatusRunning, "claimed_at": bson.M{"$lt": staleBefore}}
+	update := bson.M{"$set": bson.M{"status": domain.AgentTaskStatusError, "error_code": "retry_interrupted",
+		"error": "retry interrupted before confirmation", "completed_at": time.Now().UTC()},
+		"$unset": bson.M{"claimed_at": ""}}
+	res, err := r.collection.UpdateMany(ctx, filter, update)
+	if err != nil {
+		return 0, fmt.Errorf("settle interrupted retries: %w", err)
+	}
+	return res.ModifiedCount, nil
 }

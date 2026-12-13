@@ -88,6 +88,7 @@ type Services struct {
 	ProductMetrics            *productmetrics.Collector
 	Reconciler                *service.ReconciliationService
 	TaskHub                   *taskhub.Hub
+	detachTaskHub             func()
 	ObjectStorage             *storage.MinioClient
 
 	// OrchClient is the shared orchestrator HTTP client (chat / resume /
@@ -201,6 +202,9 @@ type Services struct {
 func (s *Services) Close() {
 	if s == nil {
 		return
+	}
+	if s.detachTaskHub != nil {
+		s.detachTaskHub()
 	}
 	if s.postSchedulerCancel != nil {
 		s.postSchedulerCancel()
@@ -693,6 +697,14 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 		log.Warn("telegram owner-link handshake disabled (no TELEGRAM_BOT_USERNAME) — mint endpoint returns 404")
 	}
 
+	if h.NATS != nil {
+		detach, err := s.TaskHub.AttachNATS(h.NATS)
+		if err != nil {
+			log.WarnContext(ctx, "task event fan-out unavailable", "error", err)
+		} else {
+			s.detachTaskHub = detach
+		}
+	}
 	return s, nil
 }
 

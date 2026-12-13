@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,23 +100,6 @@ func (h *ConversationHandler) CreateConversation(w http.ResponseWriter, r *http.
 		writeJSONError(w, http.StatusBadRequest, "invalid project id")
 		return
 	}
-	if projectID != nil && *projectID != "" {
-		projUUID, parseErr := uuid.Parse(*projectID)
-		if parseErr != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid project id")
-			return
-		}
-		if _, projErr := h.projectService.GetByID(r.Context(), bc.BusinessID, projUUID); projErr != nil {
-			if errors.Is(projErr, domain.ErrProjectNotFound) {
-				writeJSONError(w, http.StatusNotFound, "project not found")
-				return
-			}
-			slog.ErrorContext(r.Context(), "create conversation: failed to resolve project", "error", projErr)
-			writeJSONError(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
-	}
-
 	now := time.Now()
 	conversation := &domain.Conversation{
 		ID:          primitive.NewObjectID().Hex(),
@@ -128,7 +112,25 @@ func (h *ConversationHandler) CreateConversation(w http.ResponseWriter, r *http.
 		UpdatedAt:   now,
 	}
 
-	if err := h.conversationRepo.Create(r.Context(), conversation); err != nil {
+	create := func(ctx context.Context) error {
+		if projectID != nil && *projectID != "" {
+			if _, err := h.projectService.GetByID(ctx, bc.BusinessID, uuid.MustParse(*projectID)); err != nil {
+				return err
+			}
+		}
+		return h.conversationRepo.Create(ctx, conversation)
+	}
+	var createErr error
+	if locker, ok := h.conversationService.(service.ProjectLocker); ok && projectID != nil && *projectID != "" {
+		createErr = locker.WithProjectLocks(r.Context(), []uuid.UUID{uuid.MustParse(*projectID)}, create)
+	} else {
+		createErr = create(r.Context())
+	}
+	if errors.Is(createErr, domain.ErrProjectNotFound) {
+		writeJSONError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if err := createErr; err != nil {
 		slog.ErrorContext(r.Context(), "failed to create conversation", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return

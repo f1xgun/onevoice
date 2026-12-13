@@ -302,6 +302,9 @@ func (s *HITLService) Resolve(ctx context.Context, in ResolveInput) (*ResolveRes
 
 	resolved, err := s.pendingRepo.AtomicResolve(ctx, in.BatchID, finalized)
 	if err != nil {
+		if errors.Is(err, domain.ErrBatchExpired) {
+			return nil, ErrHITLBatchExpired
+		}
 		if errors.Is(err, domain.ErrBatchNotPending) {
 			return nil, ErrHITLBatchAlreadyResolving
 		}

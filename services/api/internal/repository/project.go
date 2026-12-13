@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,7 +127,7 @@ func (r *projectRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.
 		return nil, fmt.Errorf("build select: %w", err)
 	}
 
-	p, err := scanProject(r.pool.QueryRow(ctx, sql, args...))
+	p, err := scanProject(r.projectDB(ctx).QueryRow(ctx, sql, args...))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrProjectNotFound
@@ -233,7 +236,7 @@ func (r *projectRepository) Delete(ctx context.Context, id uuid.UUID) error {
 		return fmt.Errorf("build delete: %w", err)
 	}
 
-	tag, err := r.pool.Exec(ctx, sql, args...)
+	tag, err := r.projectDB(ctx).Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("delete project: %w", err)
 	}
@@ -282,8 +285,16 @@ func (r *projectRepository) CountConversationsByID(ctx context.Context, id uuid.
 // gone are simply re-counted as 0, but the Postgres row still vanishes). This
 // is the "best-effort atomic" guarantee.
 func (r *projectRepository) HardDeleteCascade(ctx context.Context, id uuid.UUID) (deletedConversations, deletedMessages int, err error) {
-	projectIDStr := id.String()
+	err = r.WithProjectLocks(ctx, []uuid.UUID{id}, func(ctx context.Context) error {
+		var cascadeErr error
+		deletedConversations, deletedMessages, cascadeErr = r.deleteLocked(ctx, id)
+		return cascadeErr
+	})
+	return deletedConversations, deletedMessages, err
+}
 
+func (r *projectRepository) deleteLocked(ctx context.Context, id uuid.UUID) (deletedConversations, deletedMessages int, err error) {
+	projectIDStr := id.String()
 	var convIDs []string
 	cursor, findErr := r.convColl.Find(ctx, bson.M{"project_id": projectIDStr})
 	if findErr != nil {
@@ -322,7 +333,7 @@ func (r *projectRepository) HardDeleteCascade(ctx context.Context, id uuid.UUID)
 	}
 	msgCount := msgRes.DeletedCount
 
-	convRes, convErr := r.convColl.DeleteMany(ctx, bson.M{"_id": bson.M{"$in": convIDs}})
+	convRes, convErr := r.convColl.DeleteMany(ctx, bson.M{"project_id": projectIDStr, "_id": bson.M{"$in": convIDs}})
 	if convErr != nil {
 		return 0, int(msgCount), fmt.Errorf("delete cascade conversations: %w", convErr)
 	}
@@ -331,4 +342,38 @@ func (r *projectRepository) HardDeleteCascade(ctx context.Context, id uuid.UUID)
 		return int(convRes.DeletedCount), int(msgCount), fmt.Errorf("delete project row: %w", delErr)
 	}
 	return int(convRes.DeletedCount), int(msgCount), nil
+}
+
+type projectTxKey struct{}
+
+func (r *projectRepository) projectDB(ctx context.Context) pgxPool {
+	if tx, ok := ctx.Value(projectTxKey{}).(pgx.Tx); ok {
+		return tx
+	}
+	return r.pool
+}
+
+// WithProjectLocks orders source and destination identically for opposite moves.
+func (r *projectRepository) WithProjectLocks(ctx context.Context, ids []uuid.UUID, fn func(context.Context) error) error {
+	if len(ids) == 0 {
+		return fn(ctx)
+	}
+	ids = slices.Clone(ids)
+	slices.SortFunc(ids, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin project locks: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, id := range slices.Compact(ids) {
+		sum := sha256.Sum256([]byte("project:" + id.String()))
+		key := int64(binary.BigEndian.Uint64(sum[:])) //nolint:gosec // PostgreSQL uses all 64 bits as a signed advisory key.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+			return fmt.Errorf("lock project: %w", err)
+		}
+	}
+	if err := fn(context.WithValue(ctx, projectTxKey{}, tx)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

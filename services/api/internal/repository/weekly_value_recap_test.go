@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pashagolub/pgxmock/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -65,4 +67,30 @@ func TestWeeklyValueRecapPostgresDedupeAndTenantIsolation(t *testing.T) {
 		(business_id,week_start,week_end,published_posts,dispatched_review_replies,completed_syncs)
 		VALUES ($1,$2,$3,-1,0,0)`, a, week.Add(336*time.Hour), week.Add(504*time.Hour))
 	require.Error(t, err, "the production migration must reject negative counts")
+}
+
+func TestRecapUsesOnlyLockTransaction(t *testing.T) {
+	conn, err := pgxmock.NewConn()
+	require.NoError(t, err)
+	defer func() { _ = conn.Close(t.Context()) }()
+	conn.ExpectBegin()
+	tx, err := conn.Begin(t.Context())
+	require.NoError(t, err)
+	repo := NewWeeklyValueRecapRepository(nil)
+	ctx := WithWeeklyRecapTx(t.Context(), tx)
+	id := uuid.New()
+	now := time.Now()
+	end := now.AddDate(0, 0, 7)
+	conn.ExpectQuery("SELECT id FROM businesses").WillReturnRows(conn.NewRows([]string{"id"}).AddRow(id))
+	conn.ExpectBegin()
+	conn.ExpectExec("INSERT INTO weekly_value_recaps").WithArgs(id, now, end, 0, 0, 0).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	conn.ExpectCommit()
+	conn.ExpectRollback().WillReturnError(pgx.ErrTxClosed)
+	conn.ExpectCommit()
+	ids, err := repo.EnumerateActiveBusinessIDs(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{id}, ids)
+	require.NoError(t, repo.Upsert(ctx, domain.WeeklyValueRecap{BusinessID: id, WeekStart: now, WeekEnd: end}))
+	require.NoError(t, tx.Commit(ctx))
+	require.NoError(t, conn.ExpectationsWereMet())
 }

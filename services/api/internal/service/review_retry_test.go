@@ -294,6 +294,7 @@ func TestReply_SkippedAllowsManualBlocksAutopilot(t *testing.T) {
 		Platform:    a2a.AgentTelegram,
 		ExternalID:  "-1001_5",
 		ReplyStatus: domain.ReviewReplyStatusSkipped,
+		DraftReply:  "auto thanks",
 		PlatformMeta: map[string]interface{}{
 			"chat_id":    int64(-1001),
 			"message_id": int64(5),
@@ -304,7 +305,7 @@ func TestReply_SkippedAllowsManualBlocksAutopilot(t *testing.T) {
 	svc := &reviewService{repo: repo, nc: nc, dispatchTimeout: time.Second}
 
 	// Autopilot must still refuse skipped reviews.
-	err := svc.Reply(withAutoPublishSignal(context.Background()), biz, skipped.ID, "auto thanks")
+	err := svc.Reply(withAutoPublishSignal(context.Background(), autoPublishSnapshot{Text: skipped.Text, Rating: skipped.Rating, Draft: skipped.DraftReply}), biz, skipped.ID, "auto thanks")
 	require.ErrorIs(t, err, domain.ErrReviewAlreadyAnswered)
 	require.Zero(t, nc.calls)
 

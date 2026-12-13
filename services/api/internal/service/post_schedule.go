@@ -180,7 +180,15 @@ func (s *postService) checkScheduledTarget(ctx context.Context, business, extern
 
 // PublishDue claims each due record once. Interrupted sends are never requeued.
 func (s *postService) PublishDue(ctx context.Context) (int, error) {
-	if _, err := s.repo.RecoverStaleProcessing(ctx, time.Now().UTC().Add(-stalePostClaimAge)); err != nil {
+	cutoff := time.Now().UTC().Add(-stalePostClaimAge)
+	if repo, ok := s.repo.(interface {
+		SettleStaleManualOperations(context.Context, time.Time) (int64, error)
+	}); ok {
+		if _, err := repo.SettleStaleManualOperations(ctx, cutoff); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := s.repo.RecoverStaleProcessing(ctx, cutoff); err != nil {
 		return 0, fmt.Errorf("recover stale scheduled posts: %w", err)
 	}
 	if s.dispatch == nil {

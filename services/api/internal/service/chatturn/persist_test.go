@@ -65,8 +65,9 @@ func TestPersistPaths_BumpLastMessageAt(t *testing.T) {
 		persist func(*Turn, context.Context, *domain.Message) error
 	}{
 		{"user", (*Turn).persistUserMessage},
-		{"pause", (*Turn).persistAssistantPause},
-		{"complete", (*Turn).persistAssistantComplete},
+		{"assistant", func(turn *Turn, ctx context.Context, msg *domain.Message) error {
+			return turn.finalizeAssistantMessage(ctx, msg, true)
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -107,7 +108,7 @@ func TestPersistAfterStream_Pause_PersistsApprovalRequiredToolCalls(t *testing.T
 	}
 	req := TurnRequest{ConversationID: "conv-1", Locale: language.Russian}
 
-	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-1", time.Now(), state)
+	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-1", time.Now(), state, true)
 
 	require.Len(t, repo.updated, 1, "pause branch must finalize exactly one message")
 	msg := repo.updated[0]
@@ -149,7 +150,7 @@ func TestPersistAfterStream_Pause_MergesAutoAndPendingCalls(t *testing.T) {
 	}
 	req := TurnRequest{ConversationID: "conv-2", Locale: language.English}
 
-	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-2", time.Now(), state)
+	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-2", time.Now(), state, true)
 
 	require.Len(t, repo.updated, 1)
 	msg := repo.updated[0]
@@ -188,7 +189,7 @@ func TestPersistAfterStream_Pause_DedupesCallInBothStreams(t *testing.T) {
 	}
 	req := TurnRequest{ConversationID: "conv-3", Locale: language.Russian}
 
-	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-3", time.Now(), state)
+	turn.persistAfterStream(context.Background(), req, &enrichmentResult{}, "msg-3", time.Now(), state, true)
 
 	require.Len(t, repo.updated, 1)
 	msg := repo.updated[0]
@@ -250,7 +251,7 @@ func TestPersistAfterStream_ErrorOutcome(t *testing.T) {
 			turn.dispatchEvent(context.Background(), "", state, sse.Event{Type: "text", Content: tc.text})
 			turn.dispatchEvent(context.Background(), "", state, sse.Event{Type: "error", Content: tc.content, Code: tc.code})
 			turn.persistAfterStream(context.Background(), TurnRequest{ConversationID: "conv-error"},
-				&enrichmentResult{}, "reply", time.Now(), state)
+				&enrichmentResult{}, "reply", time.Now(), state, true)
 			require.Len(t, repo.updated, 1)
 			msg := repo.updated[0]
 			assert.Equal(t, domain.MessageStatusError, msg.Status)

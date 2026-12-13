@@ -58,19 +58,16 @@ const (
 
 // gateOnRequest selects an action from the conversation's active message + pending batches.
 // See docs/services/chatturn-hitl.md.
-func (t *Turn) gateOnRequest(ctx context.Context, conversationID, headerBatchID string) (gateAction, *domain.Message, *domain.PendingToolCallBatch, string) {
+func (t *Turn) gateOnRequest(ctx context.Context, conversationID, headerBatchID string) (gateAction, *domain.Message, *domain.PendingToolCallBatch, string, error) {
 	activeMsg, activeErr := t.deps.Messages.FindByConversationActive(ctx, conversationID)
 	if activeErr != nil && !errors.Is(activeErr, domain.ErrMessageNotFound) {
-		slog.WarnContext(ctx, "chatturn: FindByConversationActive failed, falling through",
-			"error", activeErr, "conversation_id", conversationID)
-		activeMsg = nil
+		return gateFresh, nil, nil, "", fmt.Errorf("find active message: %w", activeErr)
 	}
 
 	if activeMsg != nil && headerBatchID == "" {
 		batches, berr := t.deps.Pending.ListPendingByConversation(ctx, conversationID)
 		if berr != nil {
-			slog.WarnContext(ctx, "chatturn: ListPendingByConversation failed",
-				"error", berr, "conversation_id", conversationID)
+			return gateFresh, nil, nil, "", fmt.Errorf("list pending batches: %w", berr)
 		}
 		var resolving, pending *domain.PendingToolCallBatch
 		for _, b := range batches {
@@ -99,26 +96,26 @@ func (t *Turn) gateOnRequest(ctx context.Context, conversationID, headerBatchID 
 
 		switch {
 		case resolving != nil:
-			return gateRejoinResume, activeMsg, resolving, resolving.ID
+			return gateRejoinResume, activeMsg, resolving, resolving.ID, nil
 		case pending != nil:
-			return gateReemitApproval, activeMsg, pending, ""
+			return gateReemitApproval, activeMsg, pending, "", nil
 		case t.isRecentInProgress(activeMsg):
 			// A fresh turn's in_progress placeholder that is still within the
 			// stream budget: the first turn is in flight. Reject the second
 			// concurrent fresh turn rather than running it in parallel.
-			return gateRejectInProgress, activeMsg, nil, ""
+			return gateRejectInProgress, activeMsg, nil, "", nil
 		default:
 			// A stale in_progress placeholder (crashed/dropped turn) or a
 			// resolved-HITL message that never wrote back: heal and proceed so a
 			// crashed turn never wedges the conversation forever.
-			return gateHealStranded, activeMsg, nil, ""
+			return gateHealStranded, activeMsg, nil, "", nil
 		}
 	}
 
 	if activeMsg != nil && headerBatchID != "" {
-		return gateRejoinResume, activeMsg, nil, headerBatchID
+		return gateRejoinResume, activeMsg, nil, headerBatchID, nil
 	}
-	return gateFresh, nil, nil, ""
+	return gateFresh, nil, nil, "", nil
 }
 
 // isRecentInProgress reports whether msg is a fresh-turn in_progress placeholder
@@ -406,7 +403,7 @@ func (t *Turn) runResumeStream(
 		if errors.Is(claimErr, domain.ErrBatchNotResolving) {
 			return OutcomeResumeInProgress, nil
 		}
-		if errors.Is(claimErr, domain.ErrBatchNotFound) {
+		if errors.Is(claimErr, domain.ErrBatchExpired) || errors.Is(claimErr, domain.ErrBatchNotFound) {
 			t.sseInlineError(w)
 			return OutcomeInlineError, nil
 		}

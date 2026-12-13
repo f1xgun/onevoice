@@ -162,6 +162,14 @@ func (r *integrationRepository) activeQuery() squirrel.SelectBuilder {
 }
 
 func (r *integrationRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Integration, error) {
+	return r.getByID(ctx, r.pool, id)
+}
+
+func (r *integrationRepository) GetByIDInTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*domain.Integration, error) {
+	return r.getByID(ctx, tx, id)
+}
+
+func (r *integrationRepository) getByID(ctx context.Context, db pgxPool, id uuid.UUID) (*domain.Integration, error) {
 	sql, args, err := r.activeQuery().
 		Where(squirrel.Eq{"id": id}).
 		ToSql()
@@ -169,7 +177,7 @@ func (r *integrationRepository) GetByID(ctx context.Context, id uuid.UUID) (*dom
 		return nil, fmt.Errorf("build select: %w", err)
 	}
 
-	integration, err := scanIntegration(r.pool.QueryRow(ctx, sql, args...))
+	integration, err := scanIntegration(db.QueryRow(ctx, sql, args...))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, domain.ErrIntegrationNotFound
@@ -225,6 +233,14 @@ func (r *integrationRepository) ListByBusinessID(ctx context.Context, businessID
 // (or absent) row affects zero rows and returns ErrIntegrationNotFound rather
 // than resurrecting a tombstoned integration via a stale object.
 func (r *integrationRepository) Update(ctx context.Context, integration *domain.Integration) error {
+	return r.update(ctx, r.pool, integration)
+}
+
+func (r *integrationRepository) UpdateInTx(ctx context.Context, tx pgx.Tx, integration *domain.Integration) error {
+	return r.update(ctx, tx, integration)
+}
+
+func (r *integrationRepository) update(ctx context.Context, db pgxPool, integration *domain.Integration) error {
 	integration.UpdatedAt = time.Now()
 
 	sql, args, err := r.sb.
@@ -247,7 +263,7 @@ func (r *integrationRepository) Update(ctx context.Context, integration *domain.
 		return fmt.Errorf("build update: %w", err)
 	}
 
-	cmdTag, err := r.pool.Exec(ctx, sql, args...)
+	cmdTag, err := db.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("update integration: %w", err)
 	}
@@ -474,7 +490,7 @@ func (r *integrationRepository) MarkTokenExpired(ctx context.Context, businessID
 	if err != nil {
 		return 0, err
 	}
-	if affected > 0 || externalID == "" {
+	if affected > 0 || externalID == "" || platform == a2a.AgentGoogleBusiness {
 		return affected, nil
 	}
 
@@ -500,12 +516,14 @@ func (r *integrationRepository) markTokenExpiredWhere(ctx context.Context, busin
 		"status":      domain.IntegrationStatusActive,
 		"deleted_at":  nil,
 	}
-	if externalID != "" {
+	query := r.sb.Update("integrations")
+	if platform == a2a.AgentGoogleBusiness && strings.HasPrefix(externalID, "accounts/") {
+		query = query.Where("(external_id = ? OR (external_id LIKE 'locations/%' AND rtrim(metadata->>'account_id', '/') || '/' || external_id = ?))", externalID, externalID)
+	} else if externalID != "" {
 		where["external_id"] = externalID
 	}
 
-	sql, args, err := r.sb.
-		Update("integrations").
+	sql, args, err := query.
 		Set("status", domain.IntegrationStatusTokenExpired).
 		Set("updated_at", time.Now()).
 		Where(where).
