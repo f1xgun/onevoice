@@ -162,17 +162,30 @@ func (r *EmailOutboxRepository) CancelPendingBusinessT7ByRecipient(ctx context.C
 	return nil
 }
 
-// DrainPending returns up to `limit` rows where status='pending' AND
-// next_attempt_at <= NOW, ordered oldest-first. Single-worker assumption —
-// switch to FOR UPDATE SKIP LOCKED if multiple replicas drain concurrently.
+// RecoverStaleProcessing makes an abandoned batch eligible for at-least-once delivery.
+func (r *EmailOutboxRepository) RecoverStaleProcessing(ctx context.Context, staleBefore time.Time) (int64, error) {
+	const q = `UPDATE email_outbox SET status = 'pending', claimed_at = NULL
+		WHERE status = 'processing' AND claimed_at < $1`
+	tag, err := r.pool.Exec(ctx, q, staleBefore)
+	if err != nil {
+		return 0, fmt.Errorf("email_outbox: recover stale claims: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// DrainPending atomically claims up to limit due messages across all replicas.
 func (r *EmailOutboxRepository) DrainPending(ctx context.Context, limit int) ([]OutboxRow, error) {
 	const q = `
-		SELECT id, to_email, subject, body_text, COALESCE(body_html, ''), attempts, created_at
-		FROM email_outbox
-		WHERE status = 'pending'
-		  AND next_attempt_at <= NOW()
-		ORDER BY next_attempt_at ASC
-		LIMIT $1`
+		WITH due AS (
+			SELECT id FROM email_outbox
+			WHERE status = 'pending' AND next_attempt_at <= NOW()
+			ORDER BY next_attempt_at ASC
+			LIMIT $1 FOR UPDATE SKIP LOCKED
+		)
+		UPDATE email_outbox e
+		SET status = 'processing', claimed_at = NOW()
+		FROM due WHERE e.id = due.id
+		RETURNING e.id, e.to_email, e.subject, e.body_text, COALESCE(e.body_html, ''), e.attempts, e.created_at`
 	rows, err := r.pool.Query(ctx, q, limit)
 	if err != nil {
 		return nil, fmt.Errorf("email_outbox: drain query: %w", err)
@@ -205,9 +218,7 @@ func (r *EmailOutboxRepository) CountPending(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// MarkSent transitions a row to status='sent' atomically. The WHERE clause
-// `AND status='pending'` makes this idempotent under at-least-once worker
-// semantics — a concurrent winner becomes a silent no-op for the loser.
+// MarkSent accepts a claimed or pending row and leaves terminal rows untouched.
 //
 // The same UPDATE scrubs body_text/body_html: a delivered row may embed a
 // live plaintext recovery link (?token=…) whose token table stores only the
@@ -218,12 +229,13 @@ func (r *EmailOutboxRepository) MarkSent(ctx context.Context, id uuid.UUID, prov
 	const q = `
 		UPDATE email_outbox
 		   SET status = 'sent',
+		       claimed_at = NULL,
 		       sent_at = NOW(),
 		       last_error = NULL,
 		       attempts = attempts + 1,
 		       body_text = '',
 		       body_html = NULL
-		 WHERE id = $1 AND status = 'pending'`
+		 WHERE id = $1 AND status IN ('pending', 'processing')`
 	if _, err := r.pool.Exec(ctx, q, id); err != nil {
 		return fmt.Errorf("email_outbox: mark sent: %w", err)
 	}
@@ -244,11 +256,12 @@ func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, cu
 		const q = `
 			UPDATE email_outbox
 			   SET status = 'failed',
+			       claimed_at = NULL,
 			       attempts = $2,
 			       last_error = $3,
 			       body_text = '',
 			       body_html = NULL
-			 WHERE id = $1 AND status = 'pending'`
+			 WHERE id = $1 AND status IN ('pending', 'processing')`
 		if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr)); err != nil {
 			return fmt.Errorf("email_outbox: reschedule->failed: %w", err)
 		}
@@ -258,9 +271,11 @@ func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, cu
 	const q = `
 		UPDATE email_outbox
 		   SET attempts = $2,
+		       status = 'pending',
+		       claimed_at = NULL,
 		       last_error = $3,
 		       next_attempt_at = NOW() + ($4::interval)
-		 WHERE id = $1 AND status = 'pending'`
+		 WHERE id = $1 AND status IN ('pending', 'processing')`
 	if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr), fmt.Sprintf("%d seconds", int(backoff.Seconds()))); err != nil {
 		return fmt.Errorf("email_outbox: reschedule: %w", err)
 	}
@@ -268,7 +283,7 @@ func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, cu
 }
 
 // RescheduleStrandedSent handles the row whose Send succeeded but whose
-// MarkSent persist failed, leaving it in 'pending'. Unlike Reschedule it always
+// MarkSent persist failed, leaving it claimed. Unlike Reschedule it always
 // scrubs body_text/body_html: delivery already happened, so the body — and the
 // live recovery token it may carry — is no longer needed and must not linger at
 // rest. It still bumps next_attempt_at by exp-backoff (so the row is not
@@ -280,11 +295,12 @@ func (r *EmailOutboxRepository) RescheduleStrandedSent(ctx context.Context, id u
 		const q = `
 			UPDATE email_outbox
 			   SET status = 'failed',
+			       claimed_at = NULL,
 			       attempts = $2,
 			       last_error = 'stranded after successful delivery',
 			       body_text = '',
 			       body_html = NULL
-			 WHERE id = $1 AND status = 'pending'`
+			 WHERE id = $1 AND status IN ('pending', 'processing')`
 		if _, err := r.pool.Exec(ctx, q, id, newAttempts); err != nil {
 			return fmt.Errorf("email_outbox: reschedule stranded->failed: %w", err)
 		}
@@ -294,11 +310,13 @@ func (r *EmailOutboxRepository) RescheduleStrandedSent(ctx context.Context, id u
 	const q = `
 		UPDATE email_outbox
 		   SET attempts = $2,
+		       status = 'pending',
+		       claimed_at = NULL,
 		       last_error = 'stranded after successful delivery',
 		       next_attempt_at = NOW() + ($3::interval),
 		       body_text = '',
 		       body_html = NULL
-		 WHERE id = $1 AND status = 'pending'`
+		 WHERE id = $1 AND status IN ('pending', 'processing')`
 	if _, err := r.pool.Exec(ctx, q, id, newAttempts, fmt.Sprintf("%d seconds", int(backoff.Seconds()))); err != nil {
 		return fmt.Errorf("email_outbox: reschedule stranded: %w", err)
 	}
@@ -306,18 +324,19 @@ func (r *EmailOutboxRepository) RescheduleStrandedSent(ctx context.Context, id u
 }
 
 // MarkFailed forces a row to 'failed' immediately (permanent failure path).
-// The status='pending' guard means a concurrent MarkSent wins, preserving
+// The status guard preserves a previously committed MarkSent, ensuring
 // "successful delivery is final". 'failed' is terminal, so the same UPDATE
 // scrubs body_text/body_html to avoid keeping a usable recovery token at rest.
 func (r *EmailOutboxRepository) MarkFailed(ctx context.Context, id uuid.UUID, lastErr string) error {
 	const q = `
 		UPDATE email_outbox
 		   SET status = 'failed',
+		       claimed_at = NULL,
 		       attempts = attempts + 1,
 		       last_error = $2,
 		       body_text = '',
 		       body_html = NULL
-		 WHERE id = $1 AND status = 'pending'`
+		 WHERE id = $1 AND status IN ('pending', 'processing')`
 	if _, err := r.pool.Exec(ctx, q, id, truncateOutboxErr(lastErr)); err != nil {
 		return fmt.Errorf("email_outbox: mark failed: %w", err)
 	}

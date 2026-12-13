@@ -949,3 +949,17 @@ func TestReplyToDiscussionAndCanonicalPermalink(t *testing.T) {
 		assert.Equal(t, "https://t.me/mychannel/7", resp.Result["url"])
 	}
 }
+
+func TestReviewToolsRejectReplacementChannel(t *testing.T) {
+	sender := &fakeSender{}
+	h := newHandlerWithSender(&firstActiveTokenFetcher{token: "token", ownExternalID: "-11"}, sender)
+	for _, tool := range []string{tools.TelegramGetReviews, tools.TelegramReplyToComment} {
+		t.Run(tool, func(t *testing.T) {
+			_, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tool, BusinessID: "biz", Args: map[string]any{
+				"channel_id": "-99", "strict_target": true, "chat_id": "-11", "message_id": float64(7), "text": "reply",
+			}})
+			require.Equal(t, "channel_not_found", a2a.CodeOf(err))
+			require.False(t, sender.replyCalled)
+		})
+	}
+}

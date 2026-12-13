@@ -165,25 +165,23 @@ func (c *Checker) probeYandex(ctx context.Context, integ domain.Integration, now
 	if c.dispatch == nil {
 		return Result{Status: StatusUnknown, ReasonCode: ReasonInconclusive, CheckedAt: now}
 	}
+	args := map[string]interface{}{}
+	if integ.ExternalID != "" {
+		args["external_id"] = integ.ExternalID
+		args["strict_target"] = true
+	}
 	req := a2a.ToolRequest{
 		TaskID:     uuid.NewString(),
 		Tool:       tools.YandexBusinessGetInfo,
-		Args:       map[string]interface{}{},
+		Args:       args,
 		BusinessID: integ.BusinessID.String(),
 	}
 	resp, err := c.dispatch.RequestTool(ctx, a2a.Subject(a2a.AgentYandexBusiness), req, yandexProbeTimeout)
+	if err == nil {
+		err = a2a.ResponseError(resp)
+	}
 	if err != nil {
 		if a2a.CodeOf(err) == codeIntegrationTokenInvalid {
-			return Result{Status: StatusBroken, ReasonCode: ReasonYandexSessionExpiry, CheckedAt: now}
-		}
-		return Result{Status: StatusUnknown, ReasonCode: ReasonInconclusive, CheckedAt: now}
-	}
-	if resp == nil || !resp.Success {
-		code := ""
-		if resp != nil {
-			code = resp.Code
-		}
-		if code == codeIntegrationTokenInvalid {
 			return Result{Status: StatusBroken, ReasonCode: ReasonYandexSessionExpiry, CheckedAt: now}
 		}
 		return Result{Status: StatusUnknown, ReasonCode: ReasonInconclusive, CheckedAt: now}

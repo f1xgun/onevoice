@@ -14,13 +14,14 @@ import (
 
 func TestSpecialDatesDispatchDoesNotSendWeeklyHours(t *testing.T) {
 	id := uuid.New()
-	pub := &fakeTaskPublisher{}
+	pub := &fakeTaskPublisher{resp: &a2a.ToolResponse{Success: true}}
 	rec := &fakeTaskRecorder{}
 	syncer := newYandexOnlySyncer(&fakeIntegrations{list: []domain.Integration{{Platform: a2a.AgentYandexBusiness, Status: domain.IntegrationStatusActive, ExternalID: "123"}}}, rec, pub)
 	change := domain.SpecialDateHoursChange{Previous: []domain.SpecialDateHours{{Date: "2026-11-04", Closed: true}}, Current: []domain.SpecialDateHours{}}
 	syncer.SyncSpecialDatesContext(context.Background(), &domain.Business{ID: id, Settings: map[string]interface{}{"schedule": "must not be sent"}}, change)
 	require.Len(t, pub.calls, 1)
 	require.Equal(t, "123", pub.calls[0].Args["external_id"])
+	require.Equal(t, true, pub.calls[0].Args["strict_target"])
 	require.NotContains(t, pub.calls[0].Args, "hours")
 	var actual domain.SpecialDateHoursChange
 	require.NoError(t, json.Unmarshal([]byte(pub.calls[0].Args["special_dates"].(string)), &actual))

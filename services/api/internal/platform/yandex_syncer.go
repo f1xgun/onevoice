@@ -50,15 +50,19 @@ func NewYandexSyncer(taskPublisher TaskPublisher) *YandexSyncer {
 // only called when there is real work to do). The dispatcher also records
 // the AgentTask; SyncSchedule only performs the RPC and returns errors.
 func (y *YandexSyncer) SyncSchedule(ctx context.Context, b *domain.Business, integ domain.Integration) error {
-	return y.updateHours(ctx, b, map[string]interface{}{"external_id": integ.ExternalID, "hours": scheduleToYandexJSON(b.Settings)})
+	return y.updateHours(ctx, b, integ.ExternalID, map[string]interface{}{"hours": scheduleToYandexJSON(b.Settings)})
 }
 
-func (y *YandexSyncer) updateHours(ctx context.Context, b *domain.Business, args map[string]interface{}) error {
+func (y *YandexSyncer) updateHours(ctx context.Context, b *domain.Business, externalID string, args map[string]interface{}) error {
 	if y.taskPublisher == nil {
 		slog.WarnContext(ctx, "platform sync: yandex_business: task publisher not configured")
 		return errYandexPublisherUnconfigured
 	}
 
+	args["external_id"] = externalID
+	if externalID != "" {
+		args["strict_target"] = true
+	}
 	req := a2a.ToolRequest{
 		TaskID:     uuid.New().String(),
 		Tool:       tools.YandexBusinessUpdateHours,
@@ -72,10 +76,10 @@ func (y *YandexSyncer) updateHours(ctx context.Context, b *domain.Business, args
 			"business_id", b.ID, "error", err)
 		return err
 	}
-	if resp != nil && resp.Error != "" {
+	if err := a2a.ResponseError(resp); err != nil {
 		slog.WarnContext(ctx, "platform sync: yandex_business: agent returned error",
-			"business_id", b.ID, "error", resp.Error)
-		return errors.New(resp.Error)
+			"business_id", b.ID, "error", err)
+		return err
 	}
 	return nil
 }

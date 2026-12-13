@@ -14,6 +14,7 @@ import (
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/tools"
+	platformsync "github.com/f1xgun/onevoice/services/api/internal/platform"
 	"github.com/f1xgun/onevoice/services/api/internal/service/valuetelemetry"
 )
 
@@ -49,13 +50,14 @@ func labelsMatch(got []*dto.LabelPair, want map[string]string) bool {
 	return true
 }
 
-// fakeIntegrations records MarkTokenExpired calls so the test can assert the
-// token-health flip fires only on integration_token_invalid. The embedded
-// IntegrationLister leaves ListByBusinessID nil — the postal path never calls
-// it.
+// fakeIntegrations supplies connected branches and records token expiry calls.
 type fakeIntegrations struct {
-	IntegrationLister
+	rows   []domain.Integration
 	marked []markCall
+}
+
+func (f *fakeIntegrations) ListByBusinessID(context.Context, uuid.UUID) ([]domain.Integration, error) {
+	return f.rows, nil
 }
 
 type markCall struct {
@@ -908,4 +910,78 @@ func TestScheduledReceiptDoesNotCreateDuplicatePost(t *testing.T) {
 	turn := &Turn{deps: Deps{Posts: repo}}
 	turn.recordPostsAndReviews(context.Background(), "business", "message", []domain.ToolCall{{ID: "call", Name: tools.TelegramSendChannelPost, Arguments: map[string]interface{}{"text": "text"}}}, []domain.ToolResult{{ToolCallID: "call", Content: map[string]interface{}{"status": "scheduled", "post_record_id": "record", "api_owned_schedule": true, "external_id": "@own"}}})
 	require.Zero(t, repo.creates)
+}
+
+func TestChatVerificationIntent_YandexTarget(t *testing.T) {
+	biz := uuid.NewString()
+	branches := []domain.Integration{
+		{Platform: a2a.AgentVK, ExternalID: "other", Status: domain.IntegrationStatusActive},
+		{Platform: a2a.AgentYandexBusiness, ExternalID: "old", Status: "disconnected"},
+		{Platform: a2a.AgentYandexBusiness, ExternalID: "first", Status: domain.IntegrationStatusActive},
+		{Platform: a2a.AgentYandexBusiness, ExternalID: "second", Status: domain.IntegrationStatusActive},
+	}
+	for _, tc := range []struct {
+		name                        string
+		active                      int
+		externalID, permalink, want string
+	}{
+		{"explicit external ID wins", 2, "second", "first", "second"},
+		{"permalink", 2, "", "second", "second"},
+		{"unowned", 2, "foreign", "first", ""},
+		{"disconnected", 1, "", "old", ""},
+		{"other platform", 2, "other", "", ""},
+		{"ambiguous", 2, "", "", ""},
+		{"sole active branch", 1, "", "", "first"},
+		{"none active", 0, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := &Turn{deps: Deps{Integrations: &fakeIntegrations{rows: branches[:2+tc.active]}}}
+			args := map[string]any{"hours": "09-18", "description": "new"}
+			if tc.externalID != "" {
+				args["external_id"] = tc.externalID
+			}
+			if tc.permalink != "" {
+				args["permalink"] = tc.permalink
+			}
+			for tool, want := range map[string]map[string]string{
+				tools.YandexBusinessUpdateHours: {platformsync.FieldSchedule: "09-18"},
+				tools.YandexBusinessUpdateInfo:  {platformsync.FieldDescription: "new"},
+			} {
+				expected, target, status := turn.chatVerificationIntent(t.Context(), biz, tool, args)
+				require.Equal(t, tc.want, target, tool)
+				if tc.want == "" {
+					require.Equal(t, domain.VerificationUnverifiable, status, tool)
+				} else {
+					require.Equal(t, domain.VerificationPending, status, tool)
+					require.Equal(t, want, expected, tool)
+				}
+			}
+			permalink, _ := args["permalink"].(string)
+			require.Equal(t, tc.permalink, permalink)
+		})
+	}
+}
+
+func TestChatVerificationIntent_VK(t *testing.T) {
+	turn := &Turn{}
+	args := map[string]any{"group_id": "42", "title": "New", "description": "", "phone": "", "website": "example.org"}
+	expected, target, status := turn.chatVerificationIntent(t.Context(), uuid.NewString(), tools.VKUpdateGroupInfo, args)
+	want, group, state := platformsync.VerificationIntent(a2a.AgentVK, "update_group_info", args)
+	require.Equal(t, want, expected)
+	require.Equal(t, group, target)
+	require.Equal(t, state, status)
+	for _, incomplete := range []map[string]any{{"title": "New"}, {"group_id": "", "title": "New"}, {"group_id": "42"}} {
+		_, _, status = turn.chatVerificationIntent(t.Context(), uuid.NewString(), tools.VKUpdateGroupInfo, incomplete)
+		require.Equal(t, domain.VerificationUnverifiable, status)
+	}
+}
+
+func TestChatVerificationIntent_YandexInfoWithoutVerifiableFields(t *testing.T) {
+	turn := &Turn{deps: Deps{Integrations: &fakeIntegrations{rows: []domain.Integration{
+		{Platform: a2a.AgentYandexBusiness, ExternalID: "first", Status: domain.IntegrationStatusActive},
+	}}}}
+	expected, target, status := turn.chatVerificationIntent(t.Context(), uuid.NewString(), tools.YandexBusinessUpdateInfo, map[string]any{"title": "New"})
+	require.Empty(t, expected)
+	require.Equal(t, "first", target)
+	require.Equal(t, domain.VerificationUnverifiable, status)
 }

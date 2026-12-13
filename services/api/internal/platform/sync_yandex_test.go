@@ -159,6 +159,7 @@ func TestSyncBusiness_PublishesYandexHours(t *testing.T) {
 	assert.Equal(t, tools.YandexBusinessUpdateHours, got.Tool)
 	assert.Equal(t, businessID.String(), got.BusinessID)
 	assert.Equal(t, "permalink-123", got.Args["external_id"])
+	assert.Equal(t, true, got.Args["strict_target"])
 	hoursArg, ok := got.Args["hours"].(string)
 	require.True(t, ok, "args.hours must be a string")
 	assert.Contains(t, hoursArg, "monday", "hours JSON must contain English day keys for the agent")
@@ -233,4 +234,16 @@ func TestSyncBusiness_AgentReturnsError_RecordsErrorTask(t *testing.T) {
 	require.Len(t, tasks, 1)
 	assert.Equal(t, "error", tasks[0].Status)
 	assert.Contains(t, tasks[0].Error, "nats timeout")
+}
+
+func TestYandexSyncSchedulePreservesAgentCode(t *testing.T) {
+	for _, code := range []string{"integration_token_invalid", "rate_limit_exceeded", "channel_not_found"} {
+		t.Run(code, func(t *testing.T) {
+			pub := &fakeTaskPublisher{resp: &a2a.ToolResponse{Code: code, Error: "rejected"}}
+			err := NewYandexSyncer(pub).SyncSchedule(context.Background(), &domain.Business{ID: uuid.New()}, domain.Integration{})
+			require.EqualError(t, err, "agent error: rejected")
+			require.Equal(t, code, a2a.CodeOf(err))
+			require.NotContains(t, pub.calls[0].Args, "strict_target")
+		})
+	}
 }

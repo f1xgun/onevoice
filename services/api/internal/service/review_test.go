@@ -449,6 +449,14 @@ func TestBuildPlatformReply_VK(t *testing.T) {
 	if args["post_id"].(float64) != 11 || args["comment_id"].(float64) != 42 || args["text"].(string) != "Спасибо!" {
 		t.Errorf("args = %+v", args)
 	}
+	require.NotContains(t, args, "group_id")
+	require.NotContains(t, args, "strict_target")
+	r.PlatformMeta = map[string]any{"group_id": "123"}
+	_, targeted, err := buildPlatformReply(r, args["text"].(string))
+	require.NoError(t, err)
+	args["group_id"] = "123"
+	args["strict_target"] = true
+	require.Equal(t, args, targeted)
 }
 
 func TestBuildPlatformReply_VKMalformedExternalID(t *testing.T) {
@@ -486,6 +494,14 @@ func TestBuildPlatformReply_Telegram(t *testing.T) {
 	if args["text"].(string) != "hi" {
 		t.Errorf("text = %v", args["text"])
 	}
+	require.NotContains(t, args, "channel_id")
+	require.NotContains(t, args, "strict_target")
+	r.PlatformMeta["channel_id"] = "@channel"
+	_, targeted, err := buildPlatformReply(r, args["text"].(string))
+	require.NoError(t, err)
+	args["channel_id"] = "@channel"
+	args["strict_target"] = true
+	require.Equal(t, args, targeted)
 }
 
 func TestBuildPlatformReply_TelegramMissingMeta(t *testing.T) {
@@ -516,7 +532,7 @@ func TestReviewFromMap_TelegramPopulatesPlatformMeta(t *testing.T) {
 		"text":       "Отличный сервис",
 		"created_at": "2026-06-12T10:00:00Z",
 	}
-	review := reviewFromMap(m, "biz-1", a2a.AgentTelegram)
+	review := reviewFromMap(m, "biz-1", a2a.AgentTelegram, "")
 
 	chatID, ok := metaInt(review.PlatformMeta, "chat_id")
 	if !ok || chatID != -1003615540583 {
@@ -542,8 +558,7 @@ func TestReviewFromMap_TelegramPopulatesPlatformMeta(t *testing.T) {
 	}
 }
 
-// VK comments address replies via external_id (<post>_<comment>), not chat
-// coordinates, so reviewFromMap must not invent a platform_meta for them.
+// A legacy VK comment without a source group needs only its post and comment IDs.
 func TestReviewFromMap_VKHasNoPlatformMeta(t *testing.T) {
 	m := map[string]interface{}{
 		"id":      float64(42),
@@ -552,7 +567,7 @@ func TestReviewFromMap_VKHasNoPlatformMeta(t *testing.T) {
 		"text":    "комментарий",
 		"date":    float64(1_700_000_000),
 	}
-	review := reviewFromMap(m, "biz-1", a2a.AgentVK)
+	review := reviewFromMap(m, "biz-1", a2a.AgentVK, "")
 	if review.PlatformMeta != nil {
 		t.Errorf("expected nil PlatformMeta for VK, got %+v", review.PlatformMeta)
 	}
@@ -570,6 +585,14 @@ func TestBuildPlatformReply_Yandex(t *testing.T) {
 	if args["review_id"].(string) != "yreview-77" || args["text"].(string) != "thx" {
 		t.Errorf("args = %+v", args)
 	}
+	require.NotContains(t, args, "external_id")
+	require.NotContains(t, args, "strict_target")
+	r.PlatformMeta = map[string]any{"external_id": "456"}
+	_, targeted, err := buildPlatformReply(r, args["text"].(string))
+	require.NoError(t, err)
+	args["external_id"] = "456"
+	args["strict_target"] = true
+	require.Equal(t, args, targeted)
 }
 
 func TestBuildPlatformReply_YandexEmptyExternal(t *testing.T) {
@@ -617,7 +640,7 @@ func TestDedupeReviewsByExternalID(t *testing.T) {
 		"not a map, dropped",
 	}
 
-	out := dedupeReviewsByExternalID(raw, "biz-1", a2a.AgentYandexBusiness)
+	out := dedupeReviewsByExternalID(raw, "biz-1", a2a.AgentYandexBusiness, "")
 
 	if len(out) != 2 {
 		t.Fatalf("expected 2 reviews after dedupe, got %d: %+v", len(out), out)

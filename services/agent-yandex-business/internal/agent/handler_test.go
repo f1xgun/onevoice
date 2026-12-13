@@ -539,3 +539,17 @@ func TestBranchToolsResolveRequestedIntegration(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewToolsRejectReplacementBranch(t *testing.T) {
+	for _, tool := range []string{tools.YandexBusinessGetReviews, tools.YandexBusinessReplyReview} {
+		t.Run(tool, func(t *testing.T) {
+			pool := &stubPool{browser: &stubBrowser{}}
+			h := agent.NewHandler(&fakeTokenFetcher{token: "cookies"}, pool, nil)
+			_, err := h.Handle(t.Context(), a2a.ToolRequest{Tool: tool, BusinessID: "biz", Args: map[string]any{
+				"external_id": "999", "strict_target": true, "review_id": "r1", "text": "reply",
+			}})
+			require.Equal(t, "channel_not_found", a2a.CodeOf(err))
+			require.Empty(t, pool.lastPermalink)
+		})
+	}
+}

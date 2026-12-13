@@ -400,6 +400,18 @@ func approvalButtonLabels(locale string) (approve, reject string) {
 	return "Одобрить", "Отклонить"
 }
 
+func (h *Handler) reviewToken(ctx context.Context, req a2a.ToolRequest) (TokenInfo, error) {
+	channel, _ := req.Args["channel_id"].(string)
+	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, channel, req.Tool)
+	if err != nil {
+		return TokenInfo{}, err
+	}
+	if strict, _ := req.Args[strictTargetArg].(bool); strict && channel != info.ExternalID {
+		return TokenInfo{}, a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("telegram: original connected channel is unavailable")))
+	}
+	return info, nil
+}
+
 func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
 	limit, err := a2a.GetIntParam(req.Args, "limit", domain.TelegramReviewLimitDefault)
 	if err != nil {
@@ -413,8 +425,7 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 		limit = domain.TelegramReviewLimitMax
 	}
 
-	channel, _ := req.Args["channel_id"].(string)
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, channel, req.Tool)
+	info, err := h.reviewToken(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +512,6 @@ func resolveReplyTarget(supplied, resolved string, metadata map[string]any) (str
 func (h *Handler) replyToComment(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
 	text, _ := req.Args["text"].(string)
 	chatIDStr, _ := req.Args["chat_id"].(string)
-	channelIDStr, _ := req.Args["channel_id"].(string)
 
 	var messageID int
 	switch v := req.Args["message_id"].(type) {
@@ -520,7 +530,7 @@ func (h *Handler) replyToComment(ctx context.Context, req a2a.ToolRequest) (*a2a
 
 	slog.Info("telegram agent: reply_to_comment", "chat_id", chatIDStr, "message_id", messageID, "text_len", len(text))
 
-	info, err := agentbase.FetchToken(ctx, h.tokens, req.BusinessID, a2a.AgentTelegram, channelIDStr, req.Tool)
+	info, err := h.reviewToken(ctx, req)
 	if err != nil {
 		return nil, err
 	}

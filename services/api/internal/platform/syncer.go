@@ -6,6 +6,7 @@ package platform
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -217,22 +218,36 @@ func (s *Syncer) SyncBusiness(business *domain.Business) {
 // SyncBusinessContext runs the fan-out under a lifecycle-owned context. Each
 // platform operation applies its own bound (including Yandex's 90 seconds).
 func (s *Syncer) SyncBusinessContext(ctx context.Context, business *domain.Business) {
-	integrations, err := s.integrations.ListByBusinessID(ctx, business.ID)
-	if err != nil {
-		slog.ErrorContext(ctx, "platform sync: failed to list integrations", "business_id", business.ID, "error", err)
-		return
+	if err := s.ExecuteBusinessSync(ctx, business); err != nil {
+		slog.ErrorContext(ctx, "platform sync failed", "business_id", business.ID, "error", err)
 	}
+}
 
-	for _, integ := range integrations {
-		if integ.Status != domain.IntegrationStatusActive {
-			continue
-		}
-		platImpl, ok := s.perPlatform[integ.Platform]
-		if !ok {
-			continue
-		}
-		s.dispatchCapabilities(ctx, business, integ, platImpl)
+func (s *Syncer) ExecuteBusinessSync(ctx context.Context, business *domain.Business) error {
+	return s.forActiveIntegrations(ctx, business.ID, func(integ domain.Integration, impl any) {
+		s.dispatchCapabilities(ctx, business, integ, impl)
+	})
+}
+
+// Capability failures are recorded on their AgentTasks. Retrying the whole
+// fan-out for one revoked token would duplicate every other platform's work.
+func (s *Syncer) forActiveIntegrations(ctx context.Context, id uuid.UUID, dispatch func(domain.Integration, any)) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	integrations, err := s.integrations.ListByBusinessID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("list integrations: %w", err)
+	}
+	for _, integ := range integrations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if impl, ok := s.perPlatform[integ.Platform]; ok && integ.Status == domain.IntegrationStatusActive {
+			dispatch(integ, impl)
+		}
+	}
+	return ctx.Err()
 }
 
 // dispatchCapabilities runs each capability the platform impl supports. The
@@ -291,19 +306,17 @@ func (s *Syncer) dispatchCapabilities(ctx context.Context, b *domain.Business, i
 
 // SyncScheduleContext repairs only supported weekly hours, without other profile fields.
 func (s *Syncer) SyncScheduleContext(ctx context.Context, business *domain.Business) {
-	integrations, err := s.integrations.ListByBusinessID(ctx, business.ID)
-	if err != nil {
-		slog.ErrorContext(ctx, "schedule sync: list integrations", "business_id", business.ID, "error", err)
-		return
+	if err := s.ExecuteScheduleSync(ctx, business); err != nil {
+		slog.ErrorContext(ctx, "schedule sync failed", "business_id", business.ID, "error", err)
 	}
-	for _, integration := range integrations {
-		if integration.Status != domain.IntegrationStatusActive {
-			continue
+}
+
+func (s *Syncer) ExecuteScheduleSync(ctx context.Context, business *domain.Business) error {
+	return s.forActiveIntegrations(ctx, business.ID, func(integ domain.Integration, impl any) {
+		if schedule, ok := impl.(ScheduleSyncer); ok {
+			s.dispatchSchedule(ctx, business, integ, schedule)
 		}
-		if schedule, ok := s.perPlatform[integration.Platform].(ScheduleSyncer); ok {
-			s.dispatchSchedule(ctx, business, integration, schedule)
-		}
-	}
+	})
 }
 
 func (s *Syncer) dispatchSchedule(ctx context.Context, b *domain.Business, integ domain.Integration, schedule ScheduleSyncer) {
@@ -319,6 +332,9 @@ func (s *Syncer) dispatchSchedule(ctx context.Context, b *domain.Business, integ
 // AgentTask creation, and taskhub publish. Lifted from the prior recordTask
 // helper — preserves the existing AgentTask shape verbatim.
 func (s *Syncer) runWithTask(ctx context.Context, b *domain.Business, integ domain.Integration, dispatch capabilityDispatch) {
+	if ctx.Err() != nil {
+		return
+	}
 	started := time.Now()
 	input := dispatch.input(nil)
 	expected, target, verificationStatus := VerificationIntent(integ.Platform, dispatch.taskType, input)

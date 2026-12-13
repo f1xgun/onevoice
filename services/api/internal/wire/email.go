@@ -36,8 +36,8 @@ const outboxBatchLimit = 25
 // outboxPersistTimeout bounds the post-delivery status UPDATE. The transition
 // runs on a non-cancelable context (context.Background) so a SIGTERM that
 // cancels the worker ctx in the window between a successful Send and its
-// persist can't strand a just-delivered row in 'pending' — the next tick (or
-// next boot) would otherwise re-Send it and the recipient gets a duplicate,
+// persist can't strand a just-delivered claim. Stale recovery would otherwise
+// re-Send it and the recipient gets a duplicate,
 // as Unisender has no idempotency key.
 const outboxPersistTimeout = 5 * time.Second
 
@@ -80,16 +80,14 @@ func BuildEmailSender(log *slog.Logger, cfg *config.Config) (email.Sender, error
 // email_outbox every pollInterval. Pattern mirrors StartRetentionSweep
 // in wire/policy_sweep.go.
 //
-// Lifecycle is bound to ctx: SIGTERM cancels the worker. In-flight
-// rows stay in 'pending' state (the atomic UPDATE WHERE
-// status='pending' guarantees at-least-once delivery on restart per
-// T-INF-02).
+// SIGTERM cancels the worker. Stale claims are recovered on later ticks
+// for at-least-once delivery per T-INF-02.
 //
 // The worker is registered on wg so the shutdown sequence can join it before
 // the database pools close. Without that join a Send completing in the
 // SIGTERM window would run MarkSent (intentionally on a detached context)
-// against an already-closed *pgxpool.Pool, leaving the row 'pending' and
-// re-sending the email on the next boot.
+// against an already-closed *pgxpool.Pool, risking duplicate delivery
+// after stale recovery.
 func StartOutboxWorker(ctx context.Context, wg *sync.WaitGroup, log *slog.Logger, repo *repository.EmailOutboxRepository, sender email.Sender, pollInterval time.Duration, maxAttempts int) {
 	wg.Add(1)
 	go func() {
@@ -114,6 +112,10 @@ func runOutboxWorker(ctx context.Context, log *slog.Logger, repo *repository.Ema
 }
 
 func drainOutboxOnce(ctx context.Context, log *slog.Logger, repo *repository.EmailOutboxRepository, sender email.Sender, maxAttempts int) {
+	const staleAfter = 5 * time.Minute
+	if _, err := repo.RecoverStaleProcessing(ctx, time.Now().Add(-staleAfter)); err != nil {
+		log.ErrorContext(ctx, "email_outbox: stale claim recovery failed", "error", err)
+	}
 	if pending, err := repo.CountPending(ctx); err != nil {
 		log.ErrorContext(ctx, "email_outbox: count pending failed", "error", err)
 	} else {

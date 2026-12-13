@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
@@ -23,11 +24,15 @@ func (f *fakeProbe) CheckVKHealth(_ context.Context, _ uuid.UUID, _ string) Resu
 }
 
 type fakeDispatcher struct {
-	resp *a2a.ToolResponse
-	err  error
+	capture func(a2a.ToolRequest)
+	resp    *a2a.ToolResponse
+	err     error
 }
 
-func (f *fakeDispatcher) RequestTool(_ context.Context, _ string, _ a2a.ToolRequest, _ time.Duration) (*a2a.ToolResponse, error) {
+func (f *fakeDispatcher) RequestTool(_ context.Context, _ string, req a2a.ToolRequest, _ time.Duration) (*a2a.ToolResponse, error) {
+	if f.capture != nil {
+		f.capture(req)
+	}
 	return f.resp, f.err
 }
 
@@ -130,6 +135,29 @@ func TestCheckIntegration_FailSoftKeepsPriorActive(t *testing.T) {
 	if persisted.Status != StatusActive {
 		t.Fatalf("expected persisted status active, got %q", persisted.Status)
 	}
+}
+
+func TestProbeYandex_BranchTarget(t *testing.T) {
+	var req a2a.ToolRequest
+	dispatch := &fakeDispatcher{
+		capture: func(r a2a.ToolRequest) { req = r },
+		resp:    &a2a.ToolResponse{Code: "channel_not_found"},
+	}
+	c := NewChecker(nil, dispatch, newFakeStore(), nil)
+	integ := domain.Integration{BusinessID: uuid.New(), ExternalID: "branch-2"}
+	got := c.probeYandex(context.Background(), integ, time.Now())
+	require.Equal(t, "branch-2", req.Args["external_id"])
+	require.Equal(t, true, req.Args["strict_target"])
+	require.Equal(t, StatusUnknown, got.Status)
+	require.Equal(t, ReasonInconclusive, got.ReasonCode)
+
+	integ.ExternalID = ""
+	dispatch.resp = &a2a.ToolResponse{Code: codeIntegrationTokenInvalid}
+	got = c.probeYandex(context.Background(), integ, time.Now())
+	require.NotContains(t, req.Args, "external_id")
+	require.NotContains(t, req.Args, "strict_target")
+	require.Equal(t, StatusBroken, got.Status)
+	require.Equal(t, ReasonYandexSessionExpiry, got.ReasonCode)
 }
 
 func TestProbeYandex_SessionExpiredMapsBroken(t *testing.T) {

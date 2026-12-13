@@ -249,5 +249,3 @@ func ownerChatIDFromMetadata(meta map[string]interface{}) string {
 	id, _ := meta["telegram_user_id"].(string)
 	return strings.TrimSpace(id)
 }
-
-// marshalToolRequest serializes an a2a.ToolRequest for NATS dispatch.

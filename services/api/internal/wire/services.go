@@ -540,6 +540,9 @@ func BuildServices(ctx context.Context, log *slog.Logger, cfg *config.Config, re
 	s.AgentTask = service.NewAgentTaskService(repos.AgentTask, s.Business, h.NATS, s.TaskVerification)
 	platformSyncer := platform.NewSyncer(adapter, repos.AgentTask, s.TaskHub, perPlatform, s.TaskVerification)
 	s.PlatformSyncRunner = platform.NewSyncRunner(platformSyncer, platformSyncQueueSize)
+	if h.PG != nil {
+		s.PlatformSyncRunner.WithDurableOutbox(repository.NewExternalOperationRepository(h.PG), repos.Business)
+	}
 	s.PlatformSync = s.PlatformSyncRunner
 	s.Reconciler = service.NewReconciliationService(
 		repos.SyncState,

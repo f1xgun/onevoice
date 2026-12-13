@@ -197,6 +197,9 @@ func (h *Handler) getBrowserForExternalID(ctx context.Context, req a2a.ToolReque
 	if err != nil {
 		return nil, err
 	}
+	if strict, _ := req.Args["strict_target"].(bool); strict && resolveExternalID != info.ExternalID {
+		return nil, a2a.NewCodedError("channel_not_found", a2a.NewNonRetryableError(fmt.Errorf("yandex: original connected branch is unavailable")))
+	}
 	if info.AccessToken != "" {
 		return h.pool.ForBusiness(req.BusinessID, info.AccessToken, info.ExternalID), nil
 	}
@@ -383,6 +386,9 @@ func (h *Handler) getReviews(ctx context.Context, req a2a.ToolRequest) (*a2a.Too
 	reviews, err := browser.GetReviews(ctx, limit)
 	if err != nil {
 		return nil, fmt.Errorf("yandex: get reviews: %w", classifyYandexError(err))
+	}
+	if reviews == nil {
+		reviews = []map[string]interface{}{}
 	}
 	return a2a.OK(req, map[string]any{"reviews": reviews, "count": len(reviews)}), nil
 }
