@@ -355,38 +355,6 @@ func TestChatProxy_FreshTurn_ErrorEvent_PersistsAssistantWithError(t *testing.T)
 	assert.Equal(t, "STREAM_ERROR", assistant.ErrorCode)
 }
 
-// TestChatProxy_LoadHistory_SkipsEmptyAssistant guards against the OpenAI
-// 400 vector that bricked conversation 69f05dcb…: an assistant Message left
-// in DB with content="" and no tool_calls. Even one such row makes every
-// subsequent turn 400 with `Provider returned error`. loadHistory now drops
-// these rows so a stale empty assistant cannot poison the next turn.
-func TestChatProxy_LoadHistory_SkipsEmptyAssistant(t *testing.T) {
-	convID := "conv-skip-empty"
-	msgRepo := &MockMessageRepository{
-		ListByConversationIDFunc: func(_ context.Context, _ string, _, _ int) ([]domain.Message, error) {
-			return []domain.Message{
-				{ID: "u1", ConversationID: convID, Role: "user", Content: "hello"},
-				{ID: "a1", ConversationID: convID, Role: "assistant", Content: "hi there"},
-				{ID: "u2", ConversationID: convID, Role: "user", Content: "still there?"},
-				{ID: "a2", ConversationID: convID, Role: "assistant", Content: ""},
-				{ID: "u3", ConversationID: convID, Role: "user", Content: "?"},
-				{ID: "a3", ConversationID: convID, Role: "assistant", Content: "", ToolCalls: []domain.ToolCall{{ID: "tc-1", Name: "x"}}},
-			}, nil
-		},
-	}
-	h := &ChatProxyHandler{messageRepo: msgRepo}
-	got := h.loadHistory(context.Background(), convID)
-
-	require.Len(t, got, 5, "5 entries: 3 user + 1 non-empty assistant + 1 tool-call assistant; empty bare assistant dropped")
-	assert.Equal(t, "user", got[0]["role"])
-	assert.Equal(t, "assistant", got[1]["role"])
-	assert.Equal(t, "hi there", got[1]["content"])
-	assert.Equal(t, "user", got[2]["role"])
-	assert.Equal(t, "user", got[3]["role"], "after dropping empty assistant, the two user turns are now adjacent — expected; LLM tolerates this")
-	assert.Equal(t, "assistant", got[4]["role"])
-	assert.Empty(t, got[4]["content"], "tool-call assistant content stays empty (the tool_calls metadata isn't in this projection)")
-}
-
 // TestChatProxy_NoBusiness verifies that a 404 is returned when the user
 // has no business profile.
 func TestChatProxy_NoBusiness(t *testing.T) {
@@ -1967,4 +1935,41 @@ func TestChatProxy_FreshTurn_ConcurrentInFlight_Returns409(t *testing.T) {
 	assert.Zero(t, orchHits, "the rejected turn must NOT invoke the orchestrator (no second parallel stream)")
 	assert.Empty(t, created, "the rejected turn must not persist a user message or a second placeholder")
 	assert.Empty(t, updated, "the rejected turn must not force-complete the in-flight placeholder")
+}
+
+func TestChatProxyPreStreamFailuresReturn503(t *testing.T) {
+	for _, stage := range []string{"active", "pending", "enrich"} {
+		t.Run(stage, func(t *testing.T) {
+			user, biz := uuid.New(), uuid.New()
+			business := new(MockBusinessService)
+			if stage == "enrich" {
+				business.On("GetByID", mock.Anything, biz).Return(nil, errors.New("postgres unavailable"))
+			}
+			conv := &MockConversationRepository{GetByIDFunc: func(_ context.Context, id string) (*domain.Conversation, error) {
+				return &domain.Conversation{ID: id, BusinessID: biz.String(), UserID: user.String()}, nil
+			}}
+			messages := &MockMessageRepository{FindByConversationActiveFunc: func(context.Context, string) (*domain.Message, error) {
+				switch stage {
+				case "active":
+					return nil, errors.New("mongo unavailable")
+				case "pending":
+					return &domain.Message{ID: "pending", Status: domain.MessageStatusPendingApproval}, nil
+				default:
+					return nil, domain.ErrMessageNotFound
+				}
+			}, UpdateFunc: func(context.Context, *domain.Message) error { t.Fatal("active message was finalized"); return nil }}
+			pending := &MockPendingToolCallRepository{ListPendingByConversationFunc: func(context.Context, string) ([]*domain.PendingToolCallBatch, error) {
+				return nil, errors.New("mongo unavailable")
+			}}
+			h := NewChatProxyHandler(business, new(MockIntegrationService), &noopProjectService{}, conv, messages, pending, nil, nil, nil, nil, orchestratorclient.New("http://unused", nil), nil, nil, 0)
+			route := chi.NewRouteContext()
+			route.URLParams.Add("conversationID", "conv")
+			req := httptest.NewRequest(http.MethodPost, "/chat/conv", strings.NewReader(`{"message":"hello"}`))
+			req = req.WithContext(context.WithValue(chatProxyBizCtx(biz, user), chi.RouteCtxKey, route))
+			rr := httptest.NewRecorder()
+			h.Chat(rr, req)
+			require.Equal(t, http.StatusServiceUnavailable, rr.Code)
+			require.Contains(t, rr.Body.String(), "service temporarily unavailable")
+		})
+	}
 }

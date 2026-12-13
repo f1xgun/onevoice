@@ -385,8 +385,7 @@ func (t *Turn) markIntegrationTokenExpired(ctx context.Context, businessID, plat
 // carries the integration's external_id. The agents accept these as the channel
 // / community selector and resolve the same external_id from them; reusing the
 // mapping here scopes a token-expiry flip to the integration the failing call
-// targeted. Platforms whose calls carry no per-integration identifier (RPA-based
-// Yandex.Business, Google Business) are absent, so their flips stay platform-wide.
+// targeted. Google uses several possible fields and is handled separately.
 var tokenExpiryExternalIDFields = map[string]string{
 	a2a.AgentTelegram: "channel_id",
 	a2a.AgentVK:       "group_id",
@@ -397,6 +396,17 @@ var tokenExpiryExternalIDFields = map[string]string{
 // or the LLM omitted it (in which case the caller falls back to a platform-wide
 // flip).
 func externalIDFromToolArgs(platform string, toolArgs map[string]interface{}) string {
+	if platform == a2a.AgentGoogleBusiness {
+		for _, field := range []string{"location_name", "external_id"} {
+			if id, _ := toolArgs[field].(string); id != "" {
+				return id
+			}
+		}
+		name, _ := toolArgs["review_name"].(string)
+		if location, _, ok := strings.Cut(name, "/reviews/"); ok && strings.HasPrefix(location, "accounts/") && strings.Contains(location, "/locations/") {
+			return location
+		}
+	}
 	field, ok := tokenExpiryExternalIDFields[platform]
 	if !ok {
 		return ""

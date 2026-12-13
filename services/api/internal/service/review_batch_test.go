@@ -57,7 +57,7 @@ func (m *multiReviewRepo) UpdateReply(_ context.Context, id, replyText, status s
 	return nil
 }
 
-func (m *multiReviewRepo) ClaimReplyForPublishing(_ context.Context, review *domain.Review, opID, _, _ string) error {
+func (m *multiReviewRepo) ClaimReplyForPublishing(_ context.Context, review *domain.Review, opID, _, _ string, _ bool) error {
 	m.byID[review.ID].ReplyPublishOwner = opID
 	return nil
 }
@@ -502,4 +502,16 @@ func TestManualDraftNeverPublishesOrSkips(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestBatchDraftReportsLostClaimAsSkipped(t *testing.T) {
+	biz := uuid.New()
+	review := positiveReview("1", biz.String(), 5)
+	drafts := &fakeReviewRepo{claimDenyIDs: map[string]bool{"1": true}}
+	orch := &fakeDraftClient{}
+	svc := &reviewService{repo: &multiReviewRepo{byID: map[string]*domain.Review{"1": review}}, businessService: &healthyBusinessService{}, drafter: NewReviewDrafter(drafts, nil, orch, 1, 1)}
+	results, err := svc.BatchDraft(t.Context(), biz, []string{"1"})
+	require.NoError(t, err)
+	require.Equal(t, []BatchItemResult{{ReviewID: "1", Status: BatchItemStatusSkipped, Error: "already_claimed"}}, results)
+	require.Empty(t, orch.requests)
 }

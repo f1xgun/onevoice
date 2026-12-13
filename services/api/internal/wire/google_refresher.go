@@ -9,8 +9,11 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 )
+
+const maxGoogleRefreshRespBytes = 64 << 10
 
 // googleTokenEndpoint is the Google OAuth2 token-exchange endpoint URL.
 // Duplicated locally because the equivalent const in handler/oauth.go lives
@@ -55,26 +58,41 @@ func (r *googleTokenRefresher) RefreshToken(ctx context.Context, refreshToken st
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("refresh request: %w", err)
+		return "", "", 0, fmt.Errorf("refresh request: %w: %w", domain.ErrServiceUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGoogleRefreshRespBytes+1))
+	if err != nil {
+		return "", "", 0, fmt.Errorf("read refresh response: %w: %w", domain.ErrServiceUnavailable, err)
+	}
+	if len(body) > maxGoogleRefreshRespBytes {
+		return "", "", 0, fmt.Errorf("oversized refresh response: %w", domain.ErrServiceUnavailable)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		return "", "", 0, fmt.Errorf("refresh HTTP %d: %w", resp.StatusCode, domain.ErrServiceUnavailable)
+	}
 	var tokenResp struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int64  `json:"expires_in"`
 		Error        string `json:"error"`
-		ErrorDesc    string `json:"error_description"`
 	}
 	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return "", "", 0, fmt.Errorf("parse refresh response: %w", err)
+		return "", "", 0, fmt.Errorf("parse refresh response: %w: %w", domain.ErrServiceUnavailable, err)
 	}
-	if tokenResp.Error != "" {
-		return "", "", 0, fmt.Errorf("google token refresh error: %s — %s", tokenResp.Error, tokenResp.ErrorDesc)
-	}
-	if tokenResp.AccessToken == "" {
-		return "", "", 0, fmt.Errorf("google token refresh returned empty access token")
+	if tokenResp.Error != "" || resp.StatusCode != http.StatusOK || tokenResp.AccessToken == "" {
+		cause := domain.ErrServiceUnavailable
+		switch tokenResp.Error {
+		case "", "temporarily_unavailable", "server_error", "rate_limit_exceeded", "slow_down":
+		case "invalid_grant", "unauthorized_client", "invalid_client":
+			cause = domain.ErrTokenExpired
+		default:
+			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+				cause = domain.ErrTokenExpired
+			}
+		}
+		return "", "", 0, fmt.Errorf("google refresh HTTP %d: %w", resp.StatusCode, cause)
 	}
 	return tokenResp.AccessToken, tokenResp.RefreshToken, tokenResp.ExpiresIn, nil
 }

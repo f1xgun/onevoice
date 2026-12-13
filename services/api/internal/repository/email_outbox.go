@@ -6,7 +6,6 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -34,6 +33,7 @@ type OutboxRow struct {
 	BodyHTML  string
 	Attempts  int
 	CreatedAt time.Time
+	ClaimedAt *time.Time
 }
 
 // OutboxEnqueueInput is the minimum a caller needs to schedule a send.
@@ -49,10 +49,6 @@ type OutboxEnqueueInput struct {
 	BodyHTML   string
 	BusinessID *uuid.UUID
 }
-
-// ErrEmailOutboxNotFound is a forward-compatibility sentinel for a future
-// Get(id) accessor; no method returns it today.
-var ErrEmailOutboxNotFound = errors.New("email_outbox: row not found")
 
 // EmailOutboxRepository owns every SQL statement against email_outbox.
 // See docs/api/repositories/email-outbox.md.
@@ -185,7 +181,7 @@ func (r *EmailOutboxRepository) DrainPending(ctx context.Context, limit int) ([]
 		UPDATE email_outbox e
 		SET status = 'processing', claimed_at = NOW()
 		FROM due WHERE e.id = due.id
-		RETURNING e.id, e.to_email, e.subject, e.body_text, COALESCE(e.body_html, ''), e.attempts, e.created_at`
+		RETURNING e.id, e.to_email, e.subject, e.body_text, COALESCE(e.body_html, ''), e.attempts, e.created_at, e.claimed_at`
 	rows, err := r.pool.Query(ctx, q, limit)
 	if err != nil {
 		return nil, fmt.Errorf("email_outbox: drain query: %w", err)
@@ -194,7 +190,7 @@ func (r *EmailOutboxRepository) DrainPending(ctx context.Context, limit int) ([]
 	var out []OutboxRow
 	for rows.Next() {
 		var row OutboxRow
-		if err := rows.Scan(&row.ID, &row.ToEmail, &row.Subject, &row.BodyText, &row.BodyHTML, &row.Attempts, &row.CreatedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.ToEmail, &row.Subject, &row.BodyText, &row.BodyHTML, &row.Attempts, &row.CreatedAt, &row.ClaimedAt); err != nil {
 			return nil, fmt.Errorf("email_outbox: drain scan: %w", err)
 		}
 		out = append(out, row)
@@ -203,6 +199,15 @@ func (r *EmailOutboxRepository) DrainPending(ctx context.Context, limit int) ([]
 		return nil, fmt.Errorf("email_outbox: drain rows: %w", err)
 	}
 	return out, nil
+}
+
+// ClaimNextPending starts the lease immediately before delivery.
+func (r *EmailOutboxRepository) ClaimNextPending(ctx context.Context) (*OutboxRow, error) {
+	rows, err := r.DrainPending(ctx, 1)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return &rows[0], nil
 }
 
 // CountPending returns the number of rows still in status='pending',
@@ -225,7 +230,7 @@ func (r *EmailOutboxRepository) CountPending(ctx context.Context) (int, error) {
 // SHA-256 hash, so the outbox must not be the one place the usable secret
 // lingers at rest. 'sent' is terminal (no transition leaves it), so no retry
 // re-reads the body; subject + to_email are kept for audit/dedupe.
-func (r *EmailOutboxRepository) MarkSent(ctx context.Context, id uuid.UUID, providerJobID string) error {
+func (r *EmailOutboxRepository) MarkSent(ctx context.Context, id uuid.UUID, providerJobID string, claimedAt *time.Time) error {
 	const q = `
 		UPDATE email_outbox
 		   SET status = 'sent',
@@ -235,8 +240,8 @@ func (r *EmailOutboxRepository) MarkSent(ctx context.Context, id uuid.UUID, prov
 		       attempts = attempts + 1,
 		       body_text = '',
 		       body_html = NULL
-		 WHERE id = $1 AND status IN ('pending', 'processing')`
-	if _, err := r.pool.Exec(ctx, q, id); err != nil {
+		 WHERE id = $1 AND status IN ('pending', 'processing') AND claimed_at IS NOT DISTINCT FROM $2`
+	if _, err := r.pool.Exec(ctx, q, id, claimedAt); err != nil {
 		return fmt.Errorf("email_outbox: mark sent: %w", err)
 	}
 	_ = providerJobID
@@ -250,7 +255,7 @@ func (r *EmailOutboxRepository) MarkSent(ctx context.Context, id uuid.UUID, prov
 // The retry path leaves body_text/body_html intact (a later attempt re-reads
 // them), but the terminal 'failed' branch scrubs them so a non-delivered row
 // doesn't keep a usable recovery token at rest.
-func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, currentAttempts int, lastErr string, maxAttempts int) error {
+func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, currentAttempts int, lastErr string, maxAttempts int, claimedAt *time.Time) error {
 	newAttempts := currentAttempts + 1
 	if newAttempts >= maxAttempts {
 		const q = `
@@ -261,8 +266,8 @@ func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, cu
 			       last_error = $3,
 			       body_text = '',
 			       body_html = NULL
-			 WHERE id = $1 AND status IN ('pending', 'processing')`
-		if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr)); err != nil {
+			 WHERE id = $1 AND status IN ('pending', 'processing') AND claimed_at IS NOT DISTINCT FROM $4`
+		if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr), claimedAt); err != nil {
 			return fmt.Errorf("email_outbox: reschedule->failed: %w", err)
 		}
 		return nil
@@ -275,50 +280,21 @@ func (r *EmailOutboxRepository) Reschedule(ctx context.Context, id uuid.UUID, cu
 		       claimed_at = NULL,
 		       last_error = $3,
 		       next_attempt_at = NOW() + ($4::interval)
-		 WHERE id = $1 AND status IN ('pending', 'processing')`
-	if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr), fmt.Sprintf("%d seconds", int(backoff.Seconds()))); err != nil {
+		 WHERE id = $1 AND status IN ('pending', 'processing') AND claimed_at IS NOT DISTINCT FROM $5`
+	if _, err := r.pool.Exec(ctx, q, id, newAttempts, truncateOutboxErr(lastErr), fmt.Sprintf("%d seconds", int(backoff.Seconds())), claimedAt); err != nil {
 		return fmt.Errorf("email_outbox: reschedule: %w", err)
 	}
 	return nil
 }
 
-// RescheduleStrandedSent handles the row whose Send succeeded but whose
-// MarkSent persist failed, leaving it claimed. Unlike Reschedule it always
-// scrubs body_text/body_html: delivery already happened, so the body — and the
-// live recovery token it may carry — is no longer needed and must not linger at
-// rest. It still bumps next_attempt_at by exp-backoff (so the row is not
-// re-drained on the very next tick) and counts the attempt (so it eventually
-// transitions to 'failed' at maxAttempts rather than re-sending forever).
-func (r *EmailOutboxRepository) RescheduleStrandedSent(ctx context.Context, id uuid.UUID, currentAttempts, maxAttempts int) error {
-	newAttempts := currentAttempts + 1
-	if newAttempts >= maxAttempts {
-		const q = `
-			UPDATE email_outbox
-			   SET status = 'failed',
-			       claimed_at = NULL,
-			       attempts = $2,
-			       last_error = 'stranded after successful delivery',
-			       body_text = '',
-			       body_html = NULL
-			 WHERE id = $1 AND status IN ('pending', 'processing')`
-		if _, err := r.pool.Exec(ctx, q, id, newAttempts); err != nil {
-			return fmt.Errorf("email_outbox: reschedule stranded->failed: %w", err)
-		}
-		return nil
-	}
-	backoff := time.Duration(math.Pow(outboxBackoffBase, float64(newAttempts))) * time.Minute
-	const q = `
-		UPDATE email_outbox
-		   SET attempts = $2,
-		       status = 'pending',
-		       claimed_at = NULL,
-		       last_error = 'stranded after successful delivery',
-		       next_attempt_at = NOW() + ($3::interval),
-		       body_text = '',
-		       body_html = NULL
-		 WHERE id = $1 AND status IN ('pending', 'processing')`
-	if _, err := r.pool.Exec(ctx, q, id, newAttempts, fmt.Sprintf("%d seconds", int(backoff.Seconds()))); err != nil {
-		return fmt.Errorf("email_outbox: reschedule stranded: %w", err)
+// MarkSentStranded retries persistence only. Delivery has already succeeded.
+func (r *EmailOutboxRepository) MarkSentStranded(ctx context.Context, id uuid.UUID, claimedAt *time.Time) error {
+	const q = `UPDATE email_outbox SET status = 'sent', sent_at = NOW(), claimed_at = NULL,
+ last_error = 'stranded after successful delivery', attempts = attempts + 1,
+ body_text = '', body_html = NULL
+ WHERE id = $1 AND status = 'processing' AND claimed_at = $2`
+	if _, err := r.pool.Exec(ctx, q, id, claimedAt); err != nil {
+		return fmt.Errorf("persist stranded delivery: %w", err)
 	}
 	return nil
 }
@@ -327,7 +303,7 @@ func (r *EmailOutboxRepository) RescheduleStrandedSent(ctx context.Context, id u
 // The status guard preserves a previously committed MarkSent, ensuring
 // "successful delivery is final". 'failed' is terminal, so the same UPDATE
 // scrubs body_text/body_html to avoid keeping a usable recovery token at rest.
-func (r *EmailOutboxRepository) MarkFailed(ctx context.Context, id uuid.UUID, lastErr string) error {
+func (r *EmailOutboxRepository) MarkFailed(ctx context.Context, id uuid.UUID, lastErr string, claimedAt *time.Time) error {
 	const q = `
 		UPDATE email_outbox
 		   SET status = 'failed',
@@ -336,8 +312,8 @@ func (r *EmailOutboxRepository) MarkFailed(ctx context.Context, id uuid.UUID, la
 		       last_error = $2,
 		       body_text = '',
 		       body_html = NULL
-		 WHERE id = $1 AND status IN ('pending', 'processing')`
-	if _, err := r.pool.Exec(ctx, q, id, truncateOutboxErr(lastErr)); err != nil {
+		 WHERE id = $1 AND status IN ('pending', 'processing') AND claimed_at IS NOT DISTINCT FROM $3`
+	if _, err := r.pool.Exec(ctx, q, id, truncateOutboxErr(lastErr), claimedAt); err != nil {
 		return fmt.Errorf("email_outbox: mark failed: %w", err)
 	}
 	return nil

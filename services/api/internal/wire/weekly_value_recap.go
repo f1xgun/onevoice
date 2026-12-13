@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/f1xgun/onevoice/pkg/metrics"
+	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
 const weeklyValueRecapLockSQL = `SELECT pg_try_advisory_xact_lock(hashtext('weekly_value_recap')::bigint)`
@@ -65,16 +66,18 @@ func runWeeklyValueRecapPass(ctx context.Context, log *slog.Logger, pool *pgxpoo
 		}
 		return
 	}
-	count, err := sweep(passCtx, time.Now().UTC())
-	if err != nil {
-		metrics.AddSweeperItems(metrics.SweeperWeeklyValueRecap, count)
-		metrics.IncSweeperRun(metrics.SweeperWeeklyValueRecap, metrics.SweeperResultError)
-		log.WarnContext(ctx, "weekly recap sweep failed", "error", err)
-		return
-	}
+	count, sweepErr := sweep(repository.WithWeeklyRecapTx(passCtx, tx), time.Now().UTC())
+	// Sweep reports per-business failures together. Commit successful tenants
+	// before reporting a partial failure to the worker metrics.
 	if err := tx.Commit(passCtx); err != nil {
 		metrics.IncSweeperRun(metrics.SweeperWeeklyValueRecap, metrics.SweeperResultError)
 		log.WarnContext(ctx, "weekly recap lock commit failed", "error", err)
+		return
+	}
+	if sweepErr != nil {
+		metrics.AddSweeperItems(metrics.SweeperWeeklyValueRecap, count)
+		metrics.IncSweeperRun(metrics.SweeperWeeklyValueRecap, metrics.SweeperResultError)
+		log.WarnContext(ctx, "weekly recap sweep failed", "error", sweepErr)
 		return
 	}
 	metrics.IncSweeperRun(metrics.SweeperWeeklyValueRecap, metrics.SweeperResultOK)

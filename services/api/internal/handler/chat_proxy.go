@@ -45,20 +45,9 @@ const maxChatBodyBytes = 1 << 20
 
 // ChatProxyHandler is a thin HTTP-facade over chatturn.Turn — parses, gates,
 // maps TurnOutcome to HTTP. See docs/api/handlers/chat-proxy.md.
-//
-// messageRepo is retained for one legacy test (TestChatProxy_LoadHistory_SkipsEmptyAssistant)
-// that constructs the handler via struct literal; loadHistory reads it
-// directly so the test does not need a fully-wired *chatturn.Turn.
 type ChatProxyHandler struct {
 	attachmentStorage storage.Uploader
 	turn              *chatturn.Turn
-	messageRepo       domain.MessageRepository
-
-	// historyLimit caps how many prior messages loadHistory fetches. Mirrors
-	// the value threaded into chatturn.Deps so the legacy struct-literal test
-	// path stays consistent with the production lifecycle.
-	historyLimit int
-
 	// sseCounter caps in-flight SSE streams per user; nil disables the gate.
 	sseCounter *ssecounter.Counter
 
@@ -174,9 +163,7 @@ func NewChatProxyHandler(
 	})
 
 	return &ChatProxyHandler{
-		turn:         turn,
-		messageRepo:  messageRepo,
-		historyLimit: historyLimit,
+		turn: turn,
 	}
 }
 
@@ -281,6 +268,9 @@ func (h *ChatProxyHandler) Chat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "turn_already_in_progress")
 	case chatturn.OutcomeOrchestratorUnavailable:
 		writeJSONError(w, http.StatusBadGateway, "orchestrator unavailable")
+	case chatturn.OutcomePreStreamError:
+		slog.ErrorContext(r.Context(), "chat turn failed before streaming", "error", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "service temporarily unavailable")
 	case chatturn.OutcomeError:
 		if err != nil {
 			slog.ErrorContext(r.Context(), "chat turn errored", "error", err)
@@ -300,32 +290,6 @@ func resolveTurnLocale(ctx context.Context, bodyLocale *string) language.Tag {
 		return i18n.MatchAcceptLanguage(*bodyLocale)
 	}
 	return i18n.LocaleFromContext(ctx)
-}
-
-// loadHistory loads conversation history through the message repository.
-func (h *ChatProxyHandler) loadHistory(ctx context.Context, conversationID string) []map[string]string {
-	limit := h.historyLimit
-	if limit <= 0 {
-		limit = defaultHistoryLimit
-	}
-	msgs, err := h.messageRepo.ListByConversationID(ctx, conversationID, limit, 0)
-	if err != nil {
-		slog.ErrorContext(ctx, "failed to load conversation history", "error", err)
-		return nil
-	}
-	history := make([]map[string]string, 0, len(msgs))
-	for _, m := range msgs {
-		switch m.Role {
-		case domain.MessageRoleUser:
-			history = append(history, map[string]string{"role": domain.MessageRoleUser, "content": m.Content})
-		case domain.MessageRoleAssistant:
-			if m.Content == "" && len(m.ToolCalls) == 0 {
-				continue
-			}
-			history = append(history, map[string]string{"role": domain.MessageRoleAssistant, "content": m.Content})
-		}
-	}
-	return history
 }
 
 // fireAutoTitleIfPending / fireAutoTitleIfPendingResume are test-only

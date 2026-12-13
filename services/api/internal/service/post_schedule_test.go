@@ -17,6 +17,7 @@ type schedulePostRepo struct {
 	mutationPostRepo
 	created        *domain.Post
 	recoveryCutoff time.Time
+	manualCutoff   time.Time
 }
 
 func (r *schedulePostRepo) Create(_ context.Context, p *domain.Post) error {
@@ -38,6 +39,11 @@ func (r *schedulePostRepo) UpdateScheduled(_ context.Context, business, id strin
 	r.post.Status = status
 	return true, nil
 }
+func (r *schedulePostRepo) SettleStaleManualOperations(_ context.Context, cutoff time.Time) (int64, error) {
+	r.manualCutoff = cutoff
+	return 1, nil
+}
+
 func (r *schedulePostRepo) RecoverStaleProcessing(_ context.Context, cutoff time.Time) (int64, error) {
 	r.recoveryCutoff = cutoff
 	return 0, nil
@@ -214,4 +220,17 @@ func TestScheduleRequiresOwnedMedia(t *testing.T) {
 	_, err := svc.Schedule(ctx, id, "@own", "", []string{media(id)}, at)
 	require.NoError(t, err)
 	require.NotNil(t, repo.created)
+}
+
+func TestPostSchedulerSettlesManualClaimsWithoutDispatch(t *testing.T) {
+	repo := &schedulePostRepo{}
+	repo.post.Status = "processing"
+	requester := &mutationRequester{}
+	svc := WithPostDispatcher(NewPostService(repo, nil), requester)
+	count, err := svc.PublishDue(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.WithinDuration(t, time.Now().Add(-stalePostClaimAge), repo.manualCutoff, time.Second)
+	require.Equal(t, repo.recoveryCutoff, repo.manualCutoff)
+	require.Zero(t, requester.calls)
 }

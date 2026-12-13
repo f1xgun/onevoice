@@ -235,6 +235,7 @@ func TestEmailOutboxConcurrentDrainAndRecovery(t *testing.T) {
 		}()
 	}
 	close(start)
+	claims := map[uuid.UUID]*time.Time{}
 	seen := map[uuid.UUID]bool{}
 	ids := make([]uuid.UUID, 0, 8)
 	for i := 0; i < 2; i++ {
@@ -244,6 +245,8 @@ func TestEmailOutboxConcurrentDrainAndRecovery(t *testing.T) {
 		for _, row := range got.rows {
 			require.False(t, seen[row.ID])
 			seen[row.ID] = true
+			require.NotNil(t, row.ClaimedAt)
+			claims[row.ID] = row.ClaimedAt
 			ids = append(ids, row.ID)
 		}
 	}
@@ -254,13 +257,13 @@ func TestEmailOutboxConcurrentDrainAndRecovery(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM email_outbox WHERE status='processing' AND claimed_at IS NOT NULL").Scan(&claimed))
 	require.Equal(t, 8, claimed)
 
-	require.NoError(t, r.MarkSent(ctx, ids[0], "job"))
-	require.NoError(t, r.Reschedule(ctx, ids[1], 0, "temporary", 5))
-	require.NoError(t, r.MarkFailed(ctx, ids[2], "permanent"))
-	require.NoError(t, r.RescheduleStrandedSent(ctx, ids[3], 0, 5))
-	require.NoError(t, r.Reschedule(ctx, ids[4], 4, "final", 5))
-	require.NoError(t, r.RescheduleStrandedSent(ctx, ids[5], 4, 5))
-	for i, status := range []string{"sent", "pending", "failed", "pending", "failed", "failed"} {
+	require.NoError(t, r.MarkSent(ctx, ids[0], "job", claims[ids[0]]))
+	require.NoError(t, r.Reschedule(ctx, ids[1], 0, "temporary", 5, claims[ids[1]]))
+	require.NoError(t, r.MarkFailed(ctx, ids[2], "permanent", claims[ids[2]]))
+	require.NoError(t, r.MarkSentStranded(ctx, ids[3], claims[ids[3]]))
+	require.NoError(t, r.Reschedule(ctx, ids[4], 4, "final", 5, claims[ids[4]]))
+	require.NoError(t, r.MarkSentStranded(ctx, ids[5], claims[ids[5]]))
+	for i, status := range []string{"sent", "pending", "failed", "sent", "failed", "sent"} {
 		var ok bool
 		require.NoError(t, pool.QueryRow(ctx, `SELECT status=$2 AND claimed_at IS NULL
 			AND (status <> 'pending' OR next_attempt_at > NOW()) AND body_text=$3
@@ -282,4 +285,10 @@ func TestEmailOutboxConcurrentDrainAndRecovery(t *testing.T) {
 	require.Equal(t, ids[6], rows[0].ID)
 	require.Equal(t, in.BodyText, rows[0].BodyText)
 	require.Zero(t, rows[0].Attempts)
+	require.NoError(t, r.MarkSent(ctx, ids[6], "late", claims[ids[6]]))
+	require.NoError(t, r.MarkFailed(ctx, ids[6], "late", claims[ids[6]]))
+	require.NoError(t, r.Reschedule(ctx, ids[6], 0, "late", 5, claims[ids[6]]))
+	var intact bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT status='processing' AND claimed_at=$2 AND body_text='body' FROM email_outbox WHERE id=$1", ids[6], rows[0].ClaimedAt).Scan(&intact))
+	require.True(t, intact)
 }

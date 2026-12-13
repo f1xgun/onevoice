@@ -87,7 +87,10 @@ func (s *reviewService) BatchDraft(ctx context.Context, businessID uuid.UUID, re
 	for i := range targets {
 		review := &targets[i]
 		item := BatchItemResult{ReviewID: review.ID, Status: BatchItemStatusDrafted}
-		if err := s.drafter.DraftReviewByID(ctx, business, review, examples); err != nil {
+		if err := s.drafter.DraftReviewByID(ctx, business, review, examples); errors.Is(err, ErrReviewDraftAlreadyClaimed) {
+			item.Status = BatchItemStatusSkipped
+			item.Error = "already_claimed"
+		} else if err != nil {
 			item.Status = BatchItemStatusFailed
 			item.Error = err.Error()
 		}

@@ -240,3 +240,15 @@ func TestGetToken_Expired(t *testing.T) {
 
 	mockTokenService.AssertExpectations(t)
 }
+
+func TestGetTokenTemporaryFailure(t *testing.T) {
+	id := uuid.New()
+	svc := new(MockTokenService)
+	svc.On("GetDecryptedToken", mock.Anything, id, "google_business", "", "unknown").Return(nil, fmt.Errorf("refresh: %w", domain.ErrServiceUnavailable))
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/tokens?business_id="+id.String()+"&platform=google_business", http.NoBody)
+	rr := httptest.NewRecorder()
+	NewInternalTokenHandler(svc).GetToken(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got HTTP %d", rr.Code)
+	}
+}

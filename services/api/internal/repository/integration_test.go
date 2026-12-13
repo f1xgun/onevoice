@@ -767,3 +767,16 @@ func TestIntegrationReplace(t *testing.T) {
 		})
 	}
 }
+
+func TestGoogleExpiryMatchesLegacyAccountWithoutSiblingFallback(t *testing.T) {
+	repo, pool := newTestIntegrationRepo(t)
+	defer pool.Close()
+	const target = "accounts/1/locations/2"
+	pool.ExpectExec(`UPDATE integrations SET .+external_id = \$3 OR .+metadata->>'account_id'.+external_id = \$4.+business_id = \$5`).
+		WithArgs("token_expired", pgxmock.AnyArg(), target, target, pgxmock.AnyArg(), "google_business", "active").
+		WillReturnResult(pgxmock.NewResult("UPDATE", 0))
+	n, err := repo.MarkTokenExpired(t.Context(), uuid.New(), "google_business", target)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.NoError(t, pool.ExpectationsWereMet())
+}

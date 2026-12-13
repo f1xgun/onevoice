@@ -72,7 +72,8 @@ func TestFreshTurnGate_ResumingBatchRejectsAsInProgress(t *testing.T) {
 	}}
 	turn := &Turn{deps: Deps{Messages: repo, Pending: pending}}
 
-	action, activeMsg, batch, batchID := turn.gateOnRequest(context.Background(), convID, "")
+	action, activeMsg, batch, batchID, gateErr := turn.gateOnRequest(context.Background(), convID, "")
+	require.NoError(t, gateErr)
 	assert.Equal(t, gateRejoinResume, action,
 		"a fresh turn arriving while a resume is in flight (batch at resuming) must route to the resume path, not gateHealStranded")
 	require.NotNil(t, activeMsg)

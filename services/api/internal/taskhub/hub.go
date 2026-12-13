@@ -1,11 +1,16 @@
-// Package taskhub implements an in-process pub/sub hub for agent task events.
+// Package taskhub implements a pub/sub hub with optional NATS fan-out for agent task events.
 // Subscribers are scoped per business; publishers emit created/updated events
 // that the SSE handler forwards to connected clients.
 package taskhub
 
 import (
+	"encoding/json"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
+
+	"github.com/nats-io/nats.go"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
 )
@@ -28,6 +33,7 @@ const subscriberBuffer = 64
 
 // Hub multiplexes events from publishers to per-business subscribers.
 type Hub struct {
+	nc   *nats.Conn
 	mu   sync.RWMutex
 	subs map[string]map[*subscription]struct{}
 }
@@ -81,6 +87,19 @@ func (h *Hub) Subscribe(businessID string) (events <-chan Event, unsub func()) {
 // channel mid-send.
 func (h *Hub) Publish(businessID string, ev Event) {
 	h.mu.RLock()
+	nc := h.nc
+	h.mu.RUnlock()
+	if nc != nil && nc.IsConnected() && businessID != "" && !strings.ContainsAny(businessID, ".*> \t\r\n") {
+		data, err := json.Marshal(envelope{BusinessID: businessID, Event: ev})
+		if err == nil && nc.Publish(taskSubject+businessID, data) == nil {
+			return
+		}
+	}
+	h.publishLocal(businessID, ev)
+}
+
+func (h *Hub) publishLocal(businessID string, ev Event) {
+	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	for s := range h.subs[businessID] {
@@ -94,4 +113,42 @@ func (h *Hub) Publish(businessID string, ev Event) {
 			)
 		}
 	}
+}
+
+const taskSubject = "tasks.events."
+
+type envelope struct {
+	BusinessID string `json:"business_id"`
+	Event      Event  `json:"event"`
+}
+
+// AttachNATS uses a plain subscription so each replica, including the sender,
+// receives one copy. The returned function detaches just this subscription.
+func (h *Hub) AttachNATS(nc *nats.Conn) (func(), error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if nc == nil || h.nc != nil {
+		return nil, fmt.Errorf("invalid task hub connection")
+	}
+	sub, err := nc.Subscribe(taskSubject+"*", h.receive)
+	if err != nil {
+		return nil, fmt.Errorf("subscribe task hub: %w", err)
+	}
+	h.nc = nc
+	return sync.OnceFunc(func() {
+		h.mu.Lock()
+		h.nc = nil
+		h.mu.Unlock()
+		if err := sub.Unsubscribe(); err != nil {
+			slog.Warn("unsubscribe task hub", "error", err)
+		}
+	}), nil
+}
+
+func (h *Hub) receive(msg *nats.Msg) {
+	var e envelope
+	if json.Unmarshal(msg.Data, &e) != nil || e.BusinessID == "" || msg.Subject != taskSubject+e.BusinessID || e.Event.Task.BusinessID != e.BusinessID {
+		return
+	}
+	h.publishLocal(e.BusinessID, e.Event)
 }

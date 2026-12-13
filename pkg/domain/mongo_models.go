@@ -137,9 +137,10 @@ type ToolResult struct {
 }
 
 type AgentTask struct {
-	ID         string `json:"id" bson:"_id,omitempty"`
-	BusinessID string `json:"businessId" bson:"business_id"`
-	Type       string `json:"type" bson:"type"`
+	ClaimedAt  *time.Time `json:"-" bson:"claimed_at,omitempty"`
+	ID         string     `json:"id" bson:"_id,omitempty"`
+	BusinessID string     `json:"businessId" bson:"business_id"`
+	Type       string     `json:"type" bson:"type"`
 	// DisplayName is the legacy Russian-only label written before i18n landed
 	// Kept as the fallback for documents that have not yet been
 	// backfilled; new writes always populate DisplayNameKey in addition.

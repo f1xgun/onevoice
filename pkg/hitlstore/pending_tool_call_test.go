@@ -884,3 +884,26 @@ func TestDecisionQueuePendingReadIsActorScoped(t *testing.T) {
 	require.NotContains(t, batches[0].Calls[0].Arguments, "chat_id")
 	require.NotContains(t, batches[0].Calls[0].Arguments, "access_token")
 }
+
+func TestAtomicTransitionsRecheckExpiry(t *testing.T) {
+	db := setupPendingToolCallDB(t, "expiry_transition")
+	repo := hitlstore.NewPendingToolCallRepository(db)
+	coll := db.Collection("pending_tool_calls")
+	ctx := t.Context()
+	for _, status := range []string{"pending", "resolving"} {
+		_, err := coll.InsertOne(ctx, bson.M{"_id": status, "status": status, "expires_at": time.Now().Add(time.Hour)})
+		require.NoError(t, err)
+		before, err := repo.GetByBatchID(ctx, status)
+		require.NoError(t, err)
+		require.Equal(t, status, before.Status)
+		_, err = coll.UpdateByID(ctx, status, bson.M{"$set": bson.M{"expires_at": time.Now().UTC()}})
+		require.NoError(t, err)
+		if status == "pending" {
+			_, err = repo.AtomicResolve(ctx, status, nil)
+		} else {
+			_, err = repo.AtomicTransitionResolvingToResuming(ctx, status)
+		}
+		require.ErrorIs(t, err, domain.ErrBatchExpired)
+		require.NoError(t, coll.FindOne(ctx, bson.M{"_id": status, "status": status}).Err())
+	}
+}

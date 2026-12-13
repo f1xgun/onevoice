@@ -6,11 +6,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
 
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/orchestratorclient"
@@ -147,7 +149,7 @@ func (f *fakeBusinessRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.Busi
 	return f.business, nil
 }
 func (f *fakeBusinessRepo) Update(context.Context, *domain.Business) error { panic("unused") }
-func (f *fakeBusinessRepo) UpdateLogoURL(context.Context, uuid.UUID, string) error {
+func (f *fakeBusinessRepo) UpdateLogoURL(context.Context, uuid.UUID, string) (*domain.Business, string, error) {
 	panic("unused")
 }
 func (f *fakeBusinessRepo) UpdateSettingsKeys(context.Context, uuid.UUID, map[string]interface{}) error {
@@ -586,5 +588,71 @@ func TestDraftPermanentHTTPFailure(t *testing.T) {
 		if err == nil || repo.permanent != permanent || repo.updateDraftCalls[1].Status != domain.ReviewDraftStatusFailed {
 			t.Errorf("status %d: permanent=%v, updates=%+v, err=%v", code, repo.permanent, repo.updateDraftCalls, err)
 		}
+	}
+}
+
+type blockedDraftClient struct{ t *testing.T }
+
+func (c blockedDraftClient) DraftReply(ctx context.Context, _ orchestratorclient.DraftReplyRequest) (*orchestratorclient.DraftReplyResponse, error) {
+	deadline, ok := ctx.Deadline()
+	require.True(c.t, ok)
+	require.LessOrEqual(c.t, time.Until(deadline), draftReplyTimeout)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type draftFailureRepo struct {
+	*fakeReviewRepo
+	persisted bool
+}
+
+func (r *draftFailureRepo) UpdateDraft(ctx context.Context, _, _, status, _ string, _ bool) error {
+	deadline, ok := ctx.Deadline()
+	r.persisted = ok && time.Until(deadline) <= draftFailureTimeout && ctx.Err() == nil && status == domain.ReviewDraftStatusFailed
+	return ctx.Err()
+}
+
+func TestDraftDeadlinePersistsFailureAfterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, parentTimeout := range []time.Duration{time.Minute * 2, time.Second} {
+			repo := &draftFailureRepo{fakeReviewRepo: &fakeReviewRepo{}}
+			d := NewReviewDrafter(repo, nil, blockedDraftClient{t}, 1, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
+			start := time.Now()
+			err := d.DraftReviewByID(ctx, businessWithID(), positiveTelegramReview(), nil)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, min(parentTimeout, draftReplyTimeout), time.Since(start))
+			require.True(t, repo.persisted)
+		}
+	})
+}
+
+func TestAutopilotDoesNotPublishAfterConcurrentReviewSync(t *testing.T) {
+	for _, field := range []string{"rating", "text", "draft"} {
+		t.Run(field, func(t *testing.T) {
+			biz := businessWithID()
+			original := positiveTelegramReview()
+			live := *original
+			live.DraftReply = "Спасибо!"
+			repo := &stubReviewRepo{review: &live}
+			publisher := &reviewService{repo: repo}
+			d := newAutopilotDrafter(t, publisher, nil, live.DraftReply)
+			d.orch = &fakeDraftClient{respFn: func(orchestratorclient.DraftReplyRequest) (*orchestratorclient.DraftReplyResponse, error) {
+				switch field {
+				case "rating":
+					live.Rating = 1
+				case "text":
+					live.Text = "Плохо"
+				case "draft":
+					live.DraftReply = "Edited"
+				}
+				return &orchestratorclient.DraftReplyResponse{DraftReply: "Спасибо!"}, nil
+			}}
+			require.NoError(t, runDraftOne(t, d, biz, original))
+			require.Empty(t, repo.owner)
+			require.Zero(t, repo.updateReplies)
+			require.Equal(t, domain.ReviewReplyStatusPending, live.ReplyStatus)
+		})
 	}
 }

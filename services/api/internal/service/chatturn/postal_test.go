@@ -2,7 +2,9 @@ package chatturn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/google/uuid"
@@ -1002,4 +1004,24 @@ func TestRecordPosts_FailedVKScheduleRetainsPublishDate(t *testing.T) {
 	require.NotNil(t, post.ScheduledAt)
 	require.Equal(t, int64(1893456000), post.ScheduledAt.Unix())
 	require.Nil(t, post.PublishedAt)
+}
+
+func TestGoogleReviewWireRoundTripAndExpiryScope(t *testing.T) {
+	// The agent's success test pins its serialized output to the same fixture.
+	data, err := os.ReadFile("../../../../agent-google-business/internal/agent/testdata/review.json")
+	require.NoError(t, err)
+	var row map[string]any
+	require.NoError(t, json.Unmarshal(data, &row))
+	repo := &fakeReviewRepo{}
+	turn := &Turn{deps: Deps{Reviews: repo}}
+	turn.recordPostsAndReviews(t.Context(), "biz", "msg", []domain.ToolCall{{ID: "call", Name: tools.GoogleBusinessGetReviews}}, []domain.ToolResult{{ToolCallID: "call", Content: map[string]any{"reviews": []any{row}}}})
+	require.Len(t, repo.upserted, 1)
+	review := repo.upserted[0]
+	const location = "accounts/1/locations/2"
+	require.Equal(t, location+"/reviews/rev-1", review.ExternalID)
+	require.Equal(t, "Great place!", review.Text)
+	require.Equal(t, 5, review.Rating)
+	for key, value := range map[string]string{"review_name": review.ExternalID, "external_id": location, "location_name": location} {
+		require.Equal(t, location, externalIDFromToolArgs(a2a.AgentGoogleBusiness, map[string]any{key: value}))
+	}
 }

@@ -174,7 +174,8 @@ func TestReviewTelemetry_AutoPublishEmitsNoApprovalEvents(t *testing.T) {
 		approvalTelemetry: sink,
 	}
 
-	require.NoError(t, svc.Reply(withAutoPublishSignal(context.Background()), biz, review.ID, "PRIVATE"))
+	review.DraftReply = "PRIVATE"
+	require.NoError(t, svc.Reply(withAutoPublishSignal(context.Background(), autoPublishSnapshot{Text: review.Text, Rating: review.Rating, Draft: review.DraftReply}), biz, review.ID, "PRIVATE"))
 	require.Empty(t, sink.events)
 }
 

@@ -16,6 +16,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/f1xgun/onevoice/pkg/domain"
+	"github.com/f1xgun/onevoice/services/api/internal/repository"
 )
 
 func recapWorkerPool(t *testing.T) *pgxpool.Pool {
@@ -97,4 +100,37 @@ func TestStartWeeklyValueRecapDisabledDoesNotJoinWaitGroup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("disabled worker changed wait group")
 	}
+}
+
+func TestWeeklyRecapSingleConnectionCommitsSuccessfulTenants(t *testing.T) {
+	base := recapWorkerPool(t)
+	cfg := base.Config()
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err = pool.Exec(ctx, `CREATE TABLE businesses(id uuid PRIMARY KEY,deleted_at timestamptz);
+ CREATE TABLE weekly_value_recaps(business_id uuid,week_start timestamptz,week_end timestamptz,
+ published_posts int CHECK(published_posts >= 0),dispatched_review_replies int,completed_syncs int,
+ PRIMARY KEY(business_id,week_start))`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "INSERT INTO businesses(id) VALUES ($1),($2)", uuid.New(), uuid.New())
+	require.NoError(t, err)
+	repo := repository.NewWeeklyValueRecapRepository(pool)
+	runWeeklyValueRecapPass(ctx, recapTestLogger(), pool, func(ctx context.Context, now time.Time) (int, error) {
+		ids, err := repo.EnumerateActiveBusinessIDs(ctx)
+		require.NoError(t, err)
+		require.Len(t, ids, 2)
+		v := domain.WeeklyValueRecap{BusinessID: ids[0], WeekStart: now, WeekEnd: now.AddDate(0, 0, 7), PublishedPosts: -1}
+		failed := repo.Upsert(ctx, v)
+		require.Error(t, failed)
+		v.BusinessID, v.PublishedPosts = ids[1], 1
+		require.NoError(t, repo.Upsert(ctx, v))
+		return 1, failed
+	})
+	var n int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM weekly_value_recaps").Scan(&n))
+	require.Equal(t, 1, n)
 }

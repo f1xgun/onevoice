@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -80,6 +81,9 @@ func NewLoggerWithResolver(repo domain.AuditLogRepository, resolver UserResolver
 }
 
 type loggerImpl struct {
+	mu       sync.Mutex
+	writes   sync.WaitGroup
+	drained  chan struct{}
 	repo     domain.AuditLogRepository
 	resolver UserResolver
 }
@@ -94,7 +98,31 @@ const (
 // write uses a detached context.Background-derived ctx so a
 // response-time cancellation does not abort the write (Pitfall 1).
 func (l *loggerImpl) Log(ctx context.Context, e Entry) {
-	go l.write(ctx, e)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.drained != nil {
+		l.fail(ctx, e, context.Canceled)
+		return
+	}
+	l.writes.Add(1)
+	go func() { defer l.writes.Done(); l.write(ctx, e) }()
+}
+
+// Close stops accepting async entries and waits for all attempts, including retries.
+func (l *loggerImpl) Close(ctx context.Context) error {
+	l.mu.Lock()
+	if l.drained == nil {
+		l.drained = make(chan struct{})
+		go func() { l.writes.Wait(); close(l.drained) }()
+	}
+	done := l.drained
+	l.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (l *loggerImpl) write(reqCtx context.Context, e Entry) {

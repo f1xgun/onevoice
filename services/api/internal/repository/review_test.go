@@ -842,10 +842,10 @@ func TestReviewPublishClaimAndOwnedCompletion(t *testing.T) {
 	require.NoError(t, r.Upsert(ctx, row))
 	other := *row
 	other.BusinessID = "other"
-	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &other, "wrong", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &other, "wrong", "text", "key", false), domain.ErrReviewAlreadyAnswered)
 	errs := make(chan error, 2)
 	for _, owner := range []string{"one", "two"} {
-		go func() { errs <- r.ClaimReplyForPublishing(ctx, row, owner, "text", "key") }()
+		go func() { errs <- r.ClaimReplyForPublishing(ctx, row, owner, "text", "key", false) }()
 	}
 	winners := 0
 	for range 2 {
@@ -865,10 +865,10 @@ func TestReviewPublishClaimAndOwnedCompletion(t *testing.T) {
 	require.Equal(t, "key", inFlight.DispatchApprovalID)
 	require.Equal(t, "text", inFlight.ReplyText)
 	require.WithinDuration(t, time.Now(), claimed.ReplyClaimedAt, time.Minute)
-	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key", false), domain.ErrReviewAlreadyAnswered)
 	_, err = db.Collection("reviews").UpdateOne(ctx, bson.M{"_id": row.ID}, bson.M{"$set": bson.M{"reply_claimed_at": time.Now().Add(-6 * time.Minute)}})
 	require.NoError(t, err)
-	require.NoError(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key"))
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, claimed, "next", "text", "key", false))
 	require.ErrorIs(t, r.CompleteReply(ctx, row.ID, claimed.ReplyPublishOwner, "text", "replied", "key", nil), domain.ErrReviewAlreadyAnswered)
 	require.NoError(t, r.CompleteReply(ctx, row.ID, "next", "text", "error", "key", nil))
 	failed, err := r.GetByID(ctx, row.ID)
@@ -878,10 +878,10 @@ func TestReviewPublishClaimAndOwnedCompletion(t *testing.T) {
 	require.Empty(t, failed.ReplyPublishOwner)
 	older := *failed
 	older.DispatchApprovalID = ""
-	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &older, "stale", "text", "old-key"), domain.ErrReviewAlreadyAnswered)
-	require.NoError(t, r.ClaimReplyForPublishing(ctx, failed, "retry", "edited", "new-key"))
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, &older, "stale", "text", "old-key", false), domain.ErrReviewAlreadyAnswered)
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, failed, "retry", "edited", "new-key", false))
 	require.NoError(t, r.CompleteReply(ctx, row.ID, "retry", "edited", "replied", "new-key", &domain.ReviewDraftFeedback{EditDistance: 3}))
-	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, failed, "late", "text", "key"), domain.ErrReviewAlreadyAnswered)
+	require.ErrorIs(t, r.ClaimReplyForPublishing(ctx, failed, "late", "text", "key", false), domain.ErrReviewAlreadyAnswered)
 	got, err := r.GetByID(ctx, row.ID)
 	require.NoError(t, err)
 	require.Equal(t, "replied", got.ReplyStatus)
@@ -903,6 +903,23 @@ func TestReviewPublishClaimAndOwnedCompletion(t *testing.T) {
 	skippedRow, err := r.GetByID(ctx, skipped.ID)
 	require.NoError(t, err)
 	require.Equal(t, domain.ReviewReplyStatusSkipped, skippedRow.ReplyStatus)
-	require.NoError(t, r.ClaimReplyForPublishing(ctx, skippedRow, "manual-after-skip", "reply", "key-s"))
+	require.NoError(t, r.ClaimReplyForPublishing(ctx, skippedRow, "manual-after-skip", "reply", "key-s", false))
 	require.NoError(t, r.CompleteReply(ctx, skipped.ID, "manual-after-skip", "reply", domain.ReviewReplyStatusReplied, "key-s", nil))
+}
+
+func TestAutomaticClaimRequiresUnchangedReview(t *testing.T) {
+	db := setupMongoTestDB(t)
+	repo := NewReviewRepository(db).(*reviewRepository)
+	ctx := t.Context()
+	row := &domain.Review{ID: "r", BusinessID: "biz", Rating: 5, Text: "great", DraftReply: "thanks", ReplyStatus: "pending"}
+	_, err := db.Collection("reviews").InsertOne(ctx, row)
+	require.NoError(t, err)
+	for field, value := range (bson.M{"text": "bad", "rating": 1, "draft_reply": "edited"}) {
+		_, err = db.Collection("reviews").UpdateByID(ctx, row.ID, bson.M{"$set": bson.M{field: value}})
+		require.NoError(t, err)
+		require.ErrorIs(t, repo.ClaimReplyForPublishing(ctx, row, "op", "thanks", "key", true), domain.ErrReviewAlreadyAnswered)
+		_, err = db.Collection("reviews").ReplaceOne(ctx, bson.M{"_id": row.ID}, row)
+		require.NoError(t, err)
+	}
+	require.NoError(t, repo.ClaimReplyForPublishing(ctx, row, "op", "thanks", "key", true))
 }

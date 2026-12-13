@@ -48,7 +48,7 @@ func (s *stubReviewRepo) UpdateReply(_ context.Context, _, replyText, status str
 	return nil
 }
 
-func (s *stubReviewRepo) ClaimReplyForPublishing(_ context.Context, _ *domain.Review, opID, _, _ string) error {
+func (s *stubReviewRepo) ClaimReplyForPublishing(_ context.Context, _ *domain.Review, opID, _, _ string, _ bool) error {
 	if s.claimErr != nil {
 		return s.claimErr
 	}
@@ -310,7 +310,8 @@ func TestReply_AutopilotDoesNotDoubleAudit(t *testing.T) {
 	auditLog := &captureAuditLogger{}
 	svc := &reviewService{repo: repo, nc: &capturingRequester{}, dispatchTimeout: time.Second, auditLog: auditLog}
 
-	ctx := withAutoPublishSignal(context.Background())
+	review.DraftReply = "спасибо"
+	ctx := withAutoPublishSignal(context.Background(), autoPublishSnapshot{Text: review.Text, Rating: review.Rating, Draft: review.DraftReply})
 	require.NoError(t, svc.Reply(ctx, biz, "rev-auto", "спасибо"))
 	require.Empty(t, auditLog.entries, "autopilot auto-publish must not emit a second review-reply audit row")
 }

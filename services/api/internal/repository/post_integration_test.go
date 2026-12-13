@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -51,4 +52,32 @@ func TestPostOperationClaimScopesAndSerializes(t *testing.T) {
 	require.Equal(t, "deleted", got.Status)
 	require.Equal(t, post.MediaURLs, got.MediaURLs)
 	require.Equal(t, "edited", got.Content)
+}
+
+func TestStaleManualPostSettlementNeverRequeues(t *testing.T) {
+	repo := NewPostRepository(setupMongoTestDB(t)).(*postRepository)
+	ctx := t.Context()
+	post := &domain.Post{BusinessID: "biz", Status: "published", PlatformResults: map[string]domain.PlatformResult{"telegram": {ExternalID: "own", Status: "published"}}}
+	require.NoError(t, repo.Create(ctx, post))
+	claimed, err := repo.ClaimOperation(ctx, "biz", post.ID, "published", "op")
+	require.NoError(t, err)
+	require.True(t, claimed)
+	current, err := repo.GetByID(ctx, post.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current.ClaimedAt)
+	cutoff := current.ClaimedAt.Add(time.Minute)
+	n, err := repo.RecoverStaleProcessing(ctx, cutoff)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = repo.SettleStaleManualOperations(ctx, cutoff)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	saved, err := repo.GetByID(ctx, post.ID)
+	require.NoError(t, err)
+	require.Equal(t, "uncertain", saved.Status)
+	require.Equal(t, "op", saved.OperationID)
+	require.ErrorIs(t, repo.CompleteOperation(ctx, post, "op"), domain.ErrPostConflict)
+	due, err := repo.ClaimDue(ctx, cutoff)
+	require.NoError(t, err)
+	require.Nil(t, due)
 }

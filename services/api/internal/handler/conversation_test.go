@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,8 +281,8 @@ func (s *noopBusinessService) GetByID(ctx context.Context, id uuid.UUID) (*domai
 func (s *noopBusinessService) Update(_ context.Context, _ *domain.Business, _ uuid.UUID) (*domain.Business, error) {
 	return nil, nil
 }
-func (s *noopBusinessService) UpdateLogoURL(_ context.Context, _ uuid.UUID, _ string, _ uuid.UUID) (*domain.Business, error) {
-	return nil, nil
+func (s *noopBusinessService) UpdateLogoURL(_ context.Context, _ uuid.UUID, _ string, _ uuid.UUID) (*domain.Business, string, error) {
+	return nil, "", nil
 }
 func (s *noopBusinessService) UpdateSettingsKeys(_ context.Context, _ uuid.UUID, _ map[string]interface{}, _ uuid.UUID) (*domain.Business, error) {
 	return nil, nil
@@ -2390,4 +2391,78 @@ func TestConversation_Unpin_CrossTenant_Returns404(t *testing.T) {
 	h.Unpin(w, r)
 
 	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
+type blockingProjects struct {
+	*stubProjectRepoForHandler
+	mu      sync.Mutex
+	waiting chan []uuid.UUID
+	deleted bool
+}
+
+func (p *blockingProjects) WithProjectLocks(ctx context.Context, ids []uuid.UUID, fn func(context.Context) error) error {
+	p.waiting <- ids
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return fn(ctx)
+}
+
+func TestCreateAndMoveSerializeWithProjectDeletion(t *testing.T) {
+	for _, operation := range []string{"create", "move"} {
+		t.Run(operation, func(t *testing.T) {
+			biz, user, src, dst := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			projects := &blockingProjects{stubProjectRepoForHandler: &stubProjectRepoForHandler{}, waiting: make(chan []uuid.UUID, 1)}
+			projects.GetByIDFunc = func(_ context.Context, id uuid.UUID) (*domain.Project, error) {
+				if projects.deleted {
+					return nil, domain.ErrProjectNotFound
+				}
+				return &domain.Project{ID: id, BusinessID: biz}, nil
+			}
+			source, target := src.String(), dst.String()
+			written := false
+			repo := &MockConversationRepository{
+				GetByIDFunc: func(context.Context, string) (*domain.Conversation, error) {
+					return &domain.Conversation{ID: "conv", UserID: user.String(), BusinessID: biz.String(), ProjectID: &source}, nil
+				},
+				CreateFunc:                  func(context.Context, *domain.Conversation) error { written = true; return nil },
+				UpdateProjectAssignmentFunc: func(context.Context, string, *string) error { written = true; return nil },
+			}
+			msgs := &MockMessageRepository{}
+			svc := newRealConvSvcForMoveTest(t, repo, msgs, projects)
+			h, err := NewConversationHandler(repo, msgs, &noopBusinessService{}, service.NewProjectService(projects, nil), svc)
+			require.NoError(t, err)
+			projects.mu.Lock()
+			done := make(chan bool, 1)
+			go func() {
+				if operation == "move" {
+					_, err := svc.MoveToProject(t.Context(), "conv", biz, user, &target)
+					done <- errors.Is(err, domain.ErrProjectNotFound)
+					return
+				}
+				body, _ := json.Marshal(map[string]string{"title": "Chat", "projectId": target})
+				req := httptest.NewRequest(http.MethodPost, "/conversations", bytes.NewReader(body)).WithContext(convBizCtx(biz, user))
+				rr := httptest.NewRecorder()
+				h.CreateConversation(rr, req)
+				done <- rr.Code == http.StatusNotFound
+			}()
+			select {
+			case ids := <-projects.waiting:
+				want := []uuid.UUID{dst}
+				if operation == "move" {
+					want = append(want, src)
+				}
+				assert.ElementsMatch(t, want, ids)
+			case <-done:
+				projects.mu.Unlock()
+				t.Fatal("write bypassed project lock")
+			case <-time.After(time.Second):
+				projects.mu.Unlock()
+				t.Fatal("write never reached lock")
+			}
+			projects.deleted = true
+			projects.mu.Unlock()
+			require.True(t, <-done)
+			require.False(t, written)
+		})
+	}
 }

@@ -275,3 +275,15 @@ func TestNopLogger_LogSyncReturnsNil(t *testing.T) {
 	l := Nop()
 	require.NoError(t, l.LogSync(context.Background(), Entry{Action: ActionIntegrationTokenDecrypted, Resource: "integration"}))
 }
+
+func TestCloseWaitsForRetryAndRespectsDeadline(t *testing.T) {
+	repo := &stubRepo{}
+	repo.failTimes.Store(1)
+	logger := NewLogger(repo).(*loggerImpl)
+	logger.Log(t.Context(), Entry{Action: "test"})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, logger.Close(ctx), context.DeadlineExceeded)
+	require.NoError(t, logger.Close(t.Context()))
+	require.Len(t, repo.inserted, 1)
+}

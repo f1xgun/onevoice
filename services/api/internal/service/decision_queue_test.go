@@ -97,12 +97,13 @@ func TestReviewSkipPersistsAndAllowsLaterManualReply(t *testing.T) {
 		ID:          "r1",
 		BusinessID:  business.String(),
 		Platform:    "unsupported",
+		DraftReply:  "auto",
 		ReplyStatus: domain.ReviewReplyStatusPending,
 	}}
 	svc := &reviewService{repo: repo, nc: &capturingRequester{}, dispatchTimeout: time.Second}
 	require.NoError(t, svc.Skip(context.Background(), business, "r1"))
 	require.Equal(t, "skipped", repo.review.ReplyStatus)
-	require.ErrorIs(t, svc.Reply(withAutoPublishSignal(context.Background()), business, "r1", "auto"), domain.ErrReviewAlreadyAnswered)
+	require.ErrorIs(t, svc.Reply(withAutoPublishSignal(context.Background(), autoPublishSnapshot{Text: repo.review.Text, Rating: repo.review.Rating, Draft: repo.review.DraftReply}), business, "r1", "auto"), domain.ErrReviewAlreadyAnswered)
 	require.NoError(t, svc.Reply(context.Background(), business, "r1", "manual"))
 	require.Equal(t, "replied", repo.review.ReplyStatus)
 	require.ErrorIs(t, svc.Skip(context.Background(), uuid.New(), "r1"), domain.ErrReviewNotFound)

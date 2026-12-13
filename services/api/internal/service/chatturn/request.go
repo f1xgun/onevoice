@@ -113,6 +113,7 @@ const (
 	// two concurrent resumes cannot each run a billed LLM continuation. Nothing
 	// is written to the wire and no second resume stream is opened.
 	OutcomeResumeInProgress
+	OutcomePreStreamError
 )
 
 // String is for log lines; the value names are part of the
@@ -121,6 +122,8 @@ func (o TurnOutcome) String() string {
 	switch o {
 	case OutcomeDone:
 		return "done"
+	case OutcomePreStreamError:
+		return "pre_stream_error"
 	case OutcomeError:
 		return "error"
 	case OutcomePauseHITL:

@@ -20,6 +20,13 @@ import (
 	"github.com/f1xgun/onevoice/services/api/internal/service"
 )
 
+func canonicalGoogleLocationName(accountName, locationName string) string {
+	if accountName != "" && strings.HasPrefix(locationName, "locations/") {
+		return strings.TrimRight(accountName, "/") + "/" + strings.TrimLeft(locationName, "/")
+	}
+	return locationName
+}
+
 func googleTempKey(businessID, userID uuid.UUID) string {
 	return fmt.Sprintf("google_temp:%s:%s", businessID.String(), userID.String())
 }
@@ -162,7 +169,7 @@ func (h *OAuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 			BusinessID:   stateData.BusinessID,
 			ActorID:      stateData.UserID,
 			Platform:     a2a.AgentGoogleBusiness,
-			ExternalID:   loc.LocationName,
+			ExternalID:   canonicalGoogleLocationName(loc.AccountName, loc.LocationName),
 			AccessToken:  tokenResp.AccessToken,
 			RefreshToken: tokenResp.RefreshToken,
 			ExpiresAt:    &expiresAt,
@@ -365,7 +372,7 @@ func (h *OAuthHandler) GoogleSelectLocation(w http.ResponseWriter, r *http.Reque
 		BusinessID:   bc.BusinessID,
 		ActorID:      bc.UserID,
 		Platform:     a2a.AgentGoogleBusiness,
-		ExternalID:   req.LocationId,
+		ExternalID:   canonicalGoogleLocationName(req.AccountId, req.LocationId),
 		AccessToken:  tempData.AccessToken,
 		RefreshToken: tempData.RefreshToken,
 		ExpiresAt:    &expiresAt,

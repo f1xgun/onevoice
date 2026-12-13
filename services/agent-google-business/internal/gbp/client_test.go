@@ -12,53 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestClient_ListAccounts(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
-		assert.Equal(t, "/v1/accounts", r.URL.Path)
-		resp := ListAccountsResponse{
-			Accounts: []Account{
-				{Name: "accounts/123", AccountName: "Test Business", Type: "PERSONAL"},
-			},
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer srv.Close()
-
-	c := New("test-token")
-	c.AccountsBaseURL = srv.URL
-
-	accounts, err := c.ListAccounts(context.Background())
-	require.NoError(t, err)
-	require.Len(t, accounts, 1)
-	assert.Equal(t, "accounts/123", accounts[0].Name)
-	assert.Equal(t, "Test Business", accounts[0].AccountName)
-}
-
-func TestClient_ListLocations(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
-		assert.Contains(t, r.URL.Path, "/v1/accounts/123/locations")
-		assert.Equal(t, "name,title,storefrontAddress", r.URL.Query().Get("readMask"))
-		resp := ListLocationsResponse{
-			Locations: []Location{
-				{Name: "locations/456", Title: "My Shop"},
-			},
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer srv.Close()
-
-	c := New("test-token")
-	c.BusinessInfoBaseURL = srv.URL
-
-	locations, err := c.ListLocations(context.Background(), "accounts/123")
-	require.NoError(t, err)
-	require.Len(t, locations, 1)
-	assert.Equal(t, "locations/456", locations[0].Name)
-	assert.Equal(t, "My Shop", locations[0].Title)
-}
-
 func TestClient_GetReviews(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
@@ -121,9 +74,9 @@ func TestClient_GetReviews_FollowsNextPageToken(t *testing.T) {
 				},
 				AverageRating:    4.0,
 				TotalReviewCount: 4,
-				NextPageToken:    "page-2",
+				NextPageToken:    "p+&=# 2",
 			})
-		case "page-2":
+		case "p+&=# 2":
 			_ = json.NewEncoder(w).Encode(ListReviewsResponse{
 				Reviews: []Review{
 					{ReviewID: "rev-3", StarRating: "TWO"},
@@ -213,10 +166,26 @@ func TestClient_APIError(t *testing.T) {
 	defer srv.Close()
 
 	c := New("test-token")
-	c.AccountsBaseURL = srv.URL
+	c.ReviewsBaseURL = srv.URL
 
-	_, err := c.ListAccounts(context.Background())
+	_, err := c.GetReviews(context.Background(), "accounts/a/locations/b", 1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "google api error")
 	assert.Contains(t, err.Error(), "403")
+}
+
+func TestInvalidResourcesAndResponseLimit(t *testing.T) {
+	c := New("test")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(make([]byte, maxGBPRespBytes+1)) }))
+	defer srv.Close()
+	c.ReviewsBaseURL = srv.URL
+	const loc = "accounts/a/locations/b"
+	for _, id := range []string{"", "..", "x/other", "x?", "x#", "x y", "x\n", "x%2F", "x\x00"} {
+		_, err := c.GetReviews(t.Context(), "accounts/a/locations/"+id, 1)
+		require.ErrorContains(t, err, "invalid GBP")
+		_, err = c.ReplyReview(t.Context(), loc+"/reviews/"+id, "hi")
+		require.ErrorContains(t, err, "invalid GBP")
+	}
+	_, err := c.GetReviews(t.Context(), loc, 1)
+	require.ErrorContains(t, err, "exceeds")
 }

@@ -788,6 +788,11 @@ func (s *integrationService) gateBusiness(ctx context.Context, businessID uuid.U
 	return nil
 }
 
+type integrationTxRepository interface {
+	GetByIDInTx(context.Context, pgx.Tx, uuid.UUID) (*domain.Integration, error)
+	UpdateInTx(context.Context, pgx.Tx, *domain.Integration) error
+}
+
 // GetDecryptedToken returns decrypted tokens, refreshing on expiry; empty externalID falls back to first-active.
 // Rows with a non-nil WrappedDEK are decrypted via the envelope path; rows with
 // nil WrappedDEK fall back to the legacy Encryptor inside the envelope.
@@ -812,6 +817,12 @@ func (s *integrationService) GetDecryptedToken(ctx context.Context, businessID u
 			return nil, fmt.Errorf("list integrations: %w", listErr)
 		}
 		for i := range integrations {
+			if platform == a2a.AgentGoogleBusiness && externalID != "" {
+				account, _ := integrations[i].Metadata["account_id"].(string)
+				if strings.TrimRight(account, "/")+"/"+integrations[i].ExternalID != externalID {
+					continue
+				}
+			}
 			if integrations[i].Status == domain.IntegrationStatusActive {
 				integration = &integrations[i]
 				break
@@ -833,7 +844,14 @@ func (s *integrationService) GetDecryptedToken(ctx context.Context, businessID u
 
 		if s.pool != nil {
 			lockErr := oauthlock.RefreshWithRetry(ctx, s.pool, integration.ID, integration.Platform, func(lockCtx context.Context, tx pgx.Tx) error {
-				fresh, rerr := s.repo.GetByID(lockCtx, integration.ID)
+				get, update := s.repo.GetByID, s.repo.Update
+				if repo, ok := s.repo.(integrationTxRepository); ok {
+					get = func(ctx context.Context, id uuid.UUID) (*domain.Integration, error) {
+						return repo.GetByIDInTx(ctx, tx, id)
+					}
+					update = func(ctx context.Context, i *domain.Integration) error { return repo.UpdateInTx(ctx, tx, i) }
+				}
+				fresh, rerr := get(lockCtx, integration.ID)
 				if rerr != nil {
 					return fmt.Errorf("re-read integration after lock: %w", rerr)
 				}
@@ -859,7 +877,7 @@ func (s *integrationService) GetDecryptedToken(ctx context.Context, businessID u
 						"platform", fresh.Platform,
 						"error", refreshErr,
 					)
-					return domain.ErrTokenExpired
+					return fmt.Errorf("refresh token: %w", refreshErr)
 				}
 
 				refreshPlaintext := []byte(newRefresh)
@@ -892,7 +910,7 @@ func (s *integrationService) GetDecryptedToken(ctx context.Context, businessID u
 				expiresAt := time.Now().Add(time.Duration(expiresIn) * time.Second)
 				fresh.TokenExpiresAt = &expiresAt
 
-				if uerr := s.repo.Update(lockCtx, fresh); uerr != nil {
+				if uerr := update(lockCtx, fresh); uerr != nil {
 					return fmt.Errorf("persist refreshed tokens: %w", uerr)
 				}
 				audit.LogIntegrationTokenRotated(lockCtx, s.audit, fresh.BusinessID, fresh.ID, fresh.Platform)
@@ -938,7 +956,7 @@ func (s *integrationService) GetDecryptedToken(ctx context.Context, businessID u
 						"platform", integration.Platform,
 						"error", rfErr,
 					)
-					return nil, domain.ErrTokenExpired
+					return nil, fmt.Errorf("refresh token: %w", rfErr)
 				}
 
 				refreshPlaintext := []byte(newRefresh)

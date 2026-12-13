@@ -98,9 +98,10 @@ var businessColumns = []string{
 
 // scanBusiness maps one businesses row into a domain.Business in businessColumns
 // order.
-func scanBusiness(row scanner) (domain.Business, error) {
+func scanBusiness(row scanner, extra ...any) (domain.Business, error) {
 	var business domain.Business
-	err := row.Scan(
+	fields := make([]any, 0, len(businessColumns)+len(extra))
+	fields = append(fields,
 		&business.ID,
 		&business.Name,
 		&business.Category,
@@ -116,6 +117,7 @@ func scanBusiness(row scanner) (domain.Business, error) {
 		&business.CreatedAt,
 		&business.UpdatedAt,
 	)
+	err := row.Scan(append(fields, extra...)...)
 	return business, err
 }
 
@@ -263,22 +265,25 @@ func (r *businessRepository) Update(ctx context.Context, business *domain.Busine
 	return nil
 }
 
-// UpdateLogoURL writes only the logo_url column (plus updated_at), leaving every
-// profile column untouched. A logo upload uses this targeted write so it never
-// carries forward a stale profile snapshot, and a concurrent profile Update —
-// which no longer writes logo_url — never reverts a freshly uploaded logo to a
-// deleted object. RowsAffected==0 (missing or soft-deleted row) maps to
-// ErrBusinessNotFound.
-func (r *businessRepository) UpdateLogoURL(ctx context.Context, id uuid.UUID, url string) error {
-	const sql = "UPDATE businesses SET logo_url = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL"
-	cmdTag, err := r.pool.Exec(ctx, sql, url, id)
+// UpdateLogoURL locks the active row and returns the exact object it replaced.
+func (r *businessRepository) UpdateLogoURL(ctx context.Context, id uuid.UUID, url string) (*domain.Business, string, error) {
+	const q = `WITH prev AS (
+ SELECT id,logo_url FROM businesses WHERE id=$2 AND deleted_at IS NULL FOR UPDATE
+ )
+ UPDATE businesses AS b SET logo_url=$1,updated_at=NOW()
+ FROM prev WHERE b.id=prev.id
+ RETURNING b.id,b.name,b.category,b.address,b.phone,b.website,b.description,
+ b.logo_url,b.settings,b.deleted_at,b.deletion_requested_at,b.deletion_canceled_at,
+ b.created_at,b.updated_at,COALESCE(prev.logo_url,'')`
+	var prior string
+	business, err := scanBusiness(r.pool.QueryRow(ctx, q, url, id), &prior)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", domain.ErrBusinessNotFound
+	}
 	if err != nil {
-		return fmt.Errorf("update business logo_url: %w", err)
+		return nil, "", fmt.Errorf("replace business logo: %w", err)
 	}
-	if cmdTag.RowsAffected() == 0 {
-		return domain.ErrBusinessNotFound
-	}
-	return nil
+	return &business, prior, nil
 }
 
 // includingDeletedSQL builds the SELECT-by-id query (no `deleted_at IS NULL`

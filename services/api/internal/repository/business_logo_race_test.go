@@ -38,7 +38,10 @@ func TestBusinessRepository_LogoAndProfileWriters_NoLostUpdate(t *testing.T) {
 	require.Equal(t, "old", snapshotA.LogoURL, "precondition: logo starts at 'old'")
 
 	// Writer B: logo upload commits the new logo through the targeted path.
-	require.NoError(t, repo.UpdateLogoURL(ctx, id, "new"))
+	updated, prior, err := repo.UpdateLogoURL(ctx, id, "new")
+	require.NoError(t, err)
+	require.Equal(t, "old", prior)
+	require.Equal(t, "new", updated.LogoURL)
 
 	// Writer A: commits its name change from the stale snapshot. The targeted
 	// profile Update omits logo_url, so A's stale 'old' logo snapshot is NOT
@@ -92,13 +95,40 @@ func TestBusinessRepository_UpdateLogoURL_NotFound(t *testing.T) {
 	ctx := context.Background()
 	pool, repo := settingsRacePool(t)
 
-	err := repo.UpdateLogoURL(ctx, uuid.New(), "x")
+	_, _, err := repo.UpdateLogoURL(ctx, uuid.New(), "x")
 	require.ErrorIs(t, err, domain.ErrBusinessNotFound, "missing row must map to ErrBusinessNotFound")
 
 	deleted := uuid.New()
 	_, err = pool.Exec(ctx, `INSERT INTO businesses (id, name, deleted_at) VALUES ($1, $2, now())`, deleted, "Gone")
 	require.NoError(t, err)
 
-	err = repo.UpdateLogoURL(ctx, deleted, "x")
+	_, _, err = repo.UpdateLogoURL(ctx, deleted, "x")
 	require.ErrorIs(t, err, domain.ErrBusinessNotFound, "soft-deleted row must map to ErrBusinessNotFound")
+}
+
+func TestConcurrentLogoWritersReturnExactlyTheDisplacedObjects(t *testing.T) {
+	pool, repo := settingsRacePool(t)
+	id := uuid.New()
+	_, err := pool.Exec(t.Context(), "INSERT INTO businesses(id,logo_url) VALUES ($1,'original')", id)
+	require.NoError(t, err)
+	type result struct {
+		prior string
+		err   error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, url := range []string{"one", "two"} {
+		go func() {
+			<-start
+			_, prior, err := repo.UpdateLogoURL(t.Context(), id, url)
+			results <- result{prior, err}
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	require.NoError(t, a.err)
+	require.NoError(t, b.err)
+	final, err := repo.GetByID(t.Context(), id)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"original", "one", "two"}, []string{a.prior, b.prior, final.LogoURL})
 }

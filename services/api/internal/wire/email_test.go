@@ -159,9 +159,13 @@ func expectPendingCount(mock pgxmock.PgxPoolIface, n int) {
 // drainRow seeds a single due pending row for DrainPending to return.
 func drainRow(mock pgxmock.PgxPoolIface, id uuid.UUID, attempts int) {
 	mock.ExpectQuery(`SELECT .+ FROM email_outbox WHERE status = 'pending'`).
-		WithArgs(outboxBatchLimit).
-		WillReturnRows(mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at"}).
-			AddRow(id, "u@example.com", "subj", "body", "", attempts, time.Now().UTC()))
+		WithArgs(1).
+		WillReturnRows(mock.NewRows([]string{"id", "to_email", "subject", "body_text", "body_html", "attempts", "created_at", "claimed_at"}).
+			AddRow(id, "u@example.com", "subj", "body", "", attempts, time.Now().UTC(), new(time.Time)))
+}
+
+func expectEmptyClaim(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery("WITH due AS").WithArgs(1).WillReturnRows(mock.NewRows([]string{"id"}))
 }
 
 func TestDrainOutboxOnceContinuesAfterRecoveryError(t *testing.T) {
@@ -175,8 +179,9 @@ func TestDrainOutboxOnceContinuesAfterRecoveryError(t *testing.T) {
 	id := uuid.New()
 	drainRow(mock, id, 0)
 	mock.ExpectExec(`UPDATE email_outbox SET status = 'sent'`).
-		WithArgs(id).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WithArgs(id, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 	var log bytes.Buffer
+	expectEmptyClaim(mock)
 	drainOutboxOnce(t.Context(), bufLogger(&log), repository.NewEmailOutboxRepository(mock), stubSender{}, 5)
 	require.Contains(t, log.String(), "recovery unavailable")
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -193,9 +198,10 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 		expectPendingCount(mock, 3)
 		drainRow(mock, id, 0)
 		mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'sent'`).
-			WithArgs(id).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			WithArgs(id, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 		before := testutil.ToFloat64(metrics.EmailsSentTotal.WithLabelValues("noop_dropped"))
+		expectEmptyClaim(mock)
 		drainOutboxOnce(context.Background(), bufLogger(&bytes.Buffer{}), repo, email.NewNoopSender(), 5)
 		after := testutil.ToFloat64(metrics.EmailsSentTotal.WithLabelValues("noop_dropped"))
 
@@ -214,10 +220,11 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 		expectPendingCount(mock, 1)
 		drainRow(mock, id, 0)
 		mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2`).
-			WithArgs(id, 1, fmt.Sprintf("%v", email.ErrTransient), "120 seconds").
+			WithArgs(id, 1, fmt.Sprintf("%v", email.ErrTransient), "120 seconds", pgxmock.AnyArg()).
 			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 		before := testutil.ToFloat64(metrics.EmailsRescheduledTotal)
+		expectEmptyClaim(mock)
 		drainOutboxOnce(context.Background(), bufLogger(&bytes.Buffer{}), repo, errSender{err: email.ErrTransient}, 5)
 		after := testutil.ToFloat64(metrics.EmailsRescheduledTotal)
 
@@ -235,10 +242,11 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 		expectPendingCount(mock, 1)
 		drainRow(mock, id, 0)
 		mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed'`).
-			WithArgs(id, fmt.Sprintf("%v", email.ErrPermanent)).
+			WithArgs(id, fmt.Sprintf("%v", email.ErrPermanent), pgxmock.AnyArg()).
 			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 		before := testutil.ToFloat64(metrics.EmailsDeadLetteredTotal)
+		expectEmptyClaim(mock)
 		drainOutboxOnce(context.Background(), bufLogger(&bytes.Buffer{}), repo, errSender{err: email.ErrPermanent}, 5)
 		after := testutil.ToFloat64(metrics.EmailsDeadLetteredTotal)
 
@@ -256,10 +264,11 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 		expectPendingCount(mock, 1)
 		drainRow(mock, id, 4)
 		mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'failed',\s+claimed_at = NULL,\s+attempts = \$2`).
-			WithArgs(id, 5, fmt.Sprintf("%v", email.ErrTransient)).
+			WithArgs(id, 5, fmt.Sprintf("%v", email.ErrTransient), pgxmock.AnyArg()).
 			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 		before := testutil.ToFloat64(metrics.EmailsDeadLetteredTotal)
+		expectEmptyClaim(mock)
 		drainOutboxOnce(context.Background(), bufLogger(&bytes.Buffer{}), repo, errSender{err: email.ErrTransient}, 5)
 		after := testutil.ToFloat64(metrics.EmailsDeadLetteredTotal)
 
@@ -268,9 +277,14 @@ func TestDrainOutboxOnce_Metrics(t *testing.T) {
 	})
 }
 
-// If delivery succeeds but MarkSent fails, a second write must back off
-// and scrub the body before stale recovery can expose the token again.
-func TestDrainOutboxOnce_StrandedSentBacksOffAndScrubs(t *testing.T) {
+type deliveryRecorder struct{ bodies []string }
+
+func (s *deliveryRecorder) Send(_ context.Context, msg email.Message) (string, error) {
+	s.bodies = append(s.bodies, msg.BodyText)
+	return "job", nil
+}
+
+func TestDrainOutboxOnce_StrandedSentIsTerminal(t *testing.T) {
 	mock, err := pgxmock.NewPool()
 	require.NoError(t, err)
 	t.Cleanup(mock.Close)
@@ -280,18 +294,24 @@ func TestDrainOutboxOnce_StrandedSentBacksOffAndScrubs(t *testing.T) {
 	expectPendingCount(mock, 1)
 	drainRow(mock, id, 0)
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'sent'`).
-		WithArgs(id).WillReturnError(fmt.Errorf("persist latency: connection reset"))
-	mock.ExpectExec(`UPDATE email_outbox\s+SET attempts = \$2,\s+status = 'pending',\s+claimed_at = NULL,\s+last_error = 'stranded after successful delivery',\s+next_attempt_at = NOW\(\) \+ \(\$3::interval\),\s+body_text = '',\s+body_html = NULL\s+WHERE id = \$1 AND status IN \('pending', 'processing'\)`).
-		WithArgs(id, 1, "120 seconds").
+		WithArgs(id, pgxmock.AnyArg()).WillReturnError(fmt.Errorf("persist latency: connection reset"))
+	mock.ExpectExec(`UPDATE email_outbox SET status = 'sent', sent_at = NOW\(\), claimed_at = NULL, last_error = 'stranded after successful delivery'.+body_text = '', body_html = NULL.+claimed_at = \$2`).
+		WithArgs(id, pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	before := testutil.ToFloat64(metrics.OutboxStrandedSentRows)
-	drainOutboxOnce(context.Background(), bufLogger(&bytes.Buffer{}), repo, stubSender{}, 5)
+	expectEmptyClaim(mock)
+	sender := &deliveryRecorder{}
+	drainOutboxOnce(t.Context(), bufLogger(&bytes.Buffer{}), repo, sender, 5)
+	expectPendingCount(mock, 0)
+	expectEmptyClaim(mock)
+	drainOutboxOnce(t.Context(), bufLogger(&bytes.Buffer{}), repo, sender, 5)
+	require.Equal(t, []string{"body"}, sender.bodies)
 	after := testutil.ToFloat64(metrics.OutboxStrandedSentRows)
 
 	require.Equal(t, 1.0, after-before, "stranded-sent metric must still increment")
 	require.NoError(t, mock.ExpectationsWereMet(),
-		"after a failed MarkSent the worker must issue the bump+scrub UPDATE so a second tick would not immediately re-Send")
+		"the fallback must be terminal and scrub both bodies")
 }
 
 // syncBuffer is a bytes.Buffer guarded by a mutex so the worker goroutine and
@@ -422,7 +442,7 @@ func TestDrainOutboxOnce_MarkSentSurvivesCanceledParent(t *testing.T) {
 	expectPendingCount(mock, 1)
 	drainRow(mock, id, 0)
 	mock.ExpectExec(`UPDATE email_outbox\s+SET status = 'sent'`).
-		WithArgs(id).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WithArgs(id, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
