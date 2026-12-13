@@ -2,8 +2,10 @@ package chatturn
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,11 +25,12 @@ import (
 // terminal status. Safe for concurrent use.
 type statefulMsgRepo struct {
 	domain.MessageRepository
-	mu          sync.Mutex
-	all         map[string]domain.Message
-	createCalls int
-	updateCalls int
-	listCalls   int
+	mu            sync.Mutex
+	all           map[string]domain.Message
+	createCalls   int
+	updateCalls   int
+	listCalls     int
+	beforeReserve func()
 }
 
 func newStatefulMsgRepo() *statefulMsgRepo {
@@ -35,9 +38,17 @@ func newStatefulMsgRepo() *statefulMsgRepo {
 }
 
 func (r *statefulMsgRepo) Create(_ context.Context, m *domain.Message) error {
+	active := m.Role == domain.MessageRoleAssistant &&
+		(m.Status == domain.MessageStatusInProgress || m.Status == domain.MessageStatusPendingApproval)
+	if active && r.beforeReserve != nil {
+		r.beforeReserve()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.createCalls++
+	if active && r.activeLocked(m.ConversationID) != nil {
+		return domain.ErrActiveTurnExists
+	}
 	r.all[m.ID] = *m
 	return nil
 }
@@ -63,6 +74,14 @@ func (r *statefulMsgRepo) ListByConversationID(_ context.Context, _ string, _, _
 func (r *statefulMsgRepo) FindByConversationActive(_ context.Context, conversationID string) (*domain.Message, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	found := r.activeLocked(conversationID)
+	if found == nil {
+		return nil, domain.ErrMessageNotFound
+	}
+	return found, nil
+}
+
+func (r *statefulMsgRepo) activeLocked(conversationID string) *domain.Message {
 	var found *domain.Message
 	for id := range r.all {
 		m := r.all[id]
@@ -77,10 +96,7 @@ func (r *statefulMsgRepo) FindByConversationActive(_ context.Context, conversati
 			found = &cp
 		}
 	}
-	if found == nil {
-		return nil, domain.ErrMessageNotFound
-	}
-	return found, nil
+	return found
 }
 
 // noBatchPendingRepo reports no pending/resolving batches, so the gate sees an
@@ -130,7 +146,7 @@ func TestConcurrentFreshTurn_SecondGateRejectsInFlightTurn(t *testing.T) {
 	require.Equal(t, gateFresh, preAction,
 		"with no in-flight turn the first request must gate as a fresh turn")
 
-	turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-1", time.Now())
+	require.NoError(t, turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-1", time.Now()))
 
 	secondAction, activeMsg, _, _ := turn.gateOnRequest(context.Background(), convID, "")
 	assert.Equal(t, gateRejectInProgress, secondAction,
@@ -212,7 +228,7 @@ func TestConcurrentFreshTurn_StalePlaceholderIsHealed(t *testing.T) {
 
 	const convID = "conv-stale"
 	stale := time.Now().Add(-streamBudget - time.Minute)
-	turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-stale", stale)
+	require.NoError(t, turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-stale", stale))
 
 	action, activeMsg, _, _ := turn.gateOnRequest(context.Background(), convID, "")
 	assert.Equal(t, gateHealStranded, action,
@@ -231,7 +247,7 @@ func TestReserveThenFinalize_NoStrandedActiveMessage(t *testing.T) {
 
 	const convID = "conv-finalize"
 	start := time.Now()
-	turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-9", start)
+	require.NoError(t, turn.reserveAssistantPlaceholder(context.Background(), convID, "placeholder-9", start))
 
 	state := newStreamState()
 	state.doneSeen = true
@@ -312,4 +328,70 @@ func TestFinalize_AbsentPlaceholder_Pause_PersistsViaCreate(t *testing.T) {
 	require.Len(t, repo.all, 1,
 		"the pause finalize must Create the pending_approval message when the placeholder is absent")
 	assert.Equal(t, domain.MessageStatusPendingApproval, repo.all["absent-pause-1"].Status)
+}
+
+func TestConcurrentFreshTurn_OnlyOneReservationWins(t *testing.T) {
+	// Force both requests past the read gate, then hold the winning stream open
+	// until the other request has returned from the competing insert.
+	repo := newStatefulMsgRepo()
+	var ready sync.WaitGroup
+	ready.Add(2)
+	repo.beforeReserve = func() {
+		ready.Done()
+		ready.Wait()
+	}
+	var streams atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		streams.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"done\"}\n\n"))
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	req := TurnRequest{BusinessID: uuid.New(), UserID: uuid.New(), ConversationID: "conv", Message: "hello"}
+	turn := New(Deps{
+		Business: ownershipStubBusiness{}, Integrations: ownershipStubInteg{}, Projects: ownershipStubProject{},
+		Conversations: &freshTurnConvRepo{conv: &domain.Conversation{
+			ID: req.ConversationID, UserID: req.UserID.String(), BusinessID: req.BusinessID.String(),
+		}},
+		Messages: repo, Pending: noBatchPendingRepo{}, Orch: orchestratorclient.New(server.URL, server.Client()),
+	})
+	type result struct {
+		outcome TurnOutcome
+		err     error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			outcome, err := turn.Run(t.Context(), httptest.NewRecorder(), req, nil)
+			results <- result{outcome, err}
+		}()
+	}
+	for _, want := range []TurnOutcome{OutcomeTurnInProgress, OutcomeDone} {
+		select {
+		case got := <-results:
+			require.NoError(t, got.err)
+			require.Equal(t, want, got.outcome)
+			unblock()
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent turn did not return")
+		}
+	}
+	assert.Equal(t, int32(1), streams.Load())
+	require.Len(t, repo.all, 2)
+	var user, assistant domain.Message
+	for _, m := range repo.all {
+		if m.Role == domain.MessageRoleUser {
+			user = m
+		} else {
+			assistant = m
+		}
+	}
+	require.Equal(t, req.Message, user.Content)
+	require.Equal(t, domain.MessageStatusComplete, assistant.Status)
+	assert.Less(t, user.CreatedAt.UnixMilli(), assistant.CreatedAt.UnixMilli())
 }

@@ -36,3 +36,7 @@ func (c *Client) HTTPTimeout() time.Duration {
 func (c *Client) SetHTTPTimeout(d time.Duration) {
 	c.vk.Client = &http.Client{Timeout: d}
 }
+
+func (c *Client) SharesLimiter(other *Client) bool {
+	return c.limiter == other.limiter
+}

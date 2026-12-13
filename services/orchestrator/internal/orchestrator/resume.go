@@ -1,11 +1,14 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -27,41 +30,41 @@ type ResumeRequest struct {
 	ActiveIntegrations       []string
 	WhitelistMode            domain.WhitelistMode
 	AllowedTools             []string
-	// Model / Tier preserved from the original request so post-resume
-	// iterations keep routing to the same provider tier.
-	Model string
-	Tier  string
+	// The handler default only applies to snapshots without a saved model.
+	Model         string
+	FallbackModel string
+	Tier          string
 }
 
 // Resume continues a paused agent turn from its persisted PendingToolCallBatch
 // snapshot. See docs/orchestrator/resume.md for the goroutine lifecycle.
 func (o *Orchestrator) Resume(ctx context.Context, req ResumeRequest) (<-chan Event, error) {
 	ch := make(chan Event, 32)
+	fail := func(code, content string) (<-chan Event, error) {
+		select {
+		case ch <- Event{Type: EventError, Code: code, Content: content}:
+		case <-ctx.Done():
+		}
+		close(ch)
+		return ch, nil
+	}
 
 	if o.pendingRepo == nil {
 		slog.ErrorContext(ctx, "resume: HITL not configured but resume requested", "batch_id", req.BatchID)
-		go func() {
-			defer close(ch)
-			ch <- Event{Type: EventError, Code: "internal_error", Content: friendlyInternalErrorMessage(ctx)}
-		}()
-		return ch, nil
+		return fail("internal_error", friendlyInternalErrorMessage(ctx))
 	}
 
 	batch, err := o.pendingRepo.GetByBatchID(ctx, req.BatchID)
 	if err != nil {
 		slog.ErrorContext(ctx, "resume: approval batch not found", "error", err, "batch_id", req.BatchID)
-		go func() {
-			defer close(ch)
-			ch <- Event{Type: EventError, Code: "internal_error", Content: friendlyInternalErrorMessage(ctx)}
-		}()
-		return ch, nil
+		return fail("internal_error", friendlyInternalErrorMessage(ctx))
 	}
-	if batch.Status == "expired" {
-		go func() {
-			defer close(ch)
-			ch <- Event{Type: EventError, Code: "approval_expired", Content: friendlyApprovalExpiredMessage(ctx)}
-		}()
-		return ch, nil
+	switch batch.Status {
+	case "resolving", "resuming":
+	case "expired":
+		return fail("approval_expired", friendlyApprovalExpiredMessage(ctx))
+	default:
+		return fail("invalid_batch_state", friendlyInternalErrorMessage(ctx))
 	}
 
 	go func() {
@@ -75,6 +78,8 @@ func (o *Orchestrator) Resume(ctx context.Context, req ResumeRequest) (<-chan Ev
 // snapshotDecoded carries the decoded fields of a pause snapshot.
 // See docs/orchestrator/resume.md for V1-legacy vs V2-envelope semantics.
 type snapshotDecoded struct {
+	Model                   string `json:"model,omitempty"`
+	ImageGenUsed            int64  `json:"image_gen_used,omitempty"`
 	Messages                []llm.Message
 	SystemPlatform          string
 	SystemBusiness          string
@@ -104,6 +109,8 @@ func decodeSnapshot(raw []byte) (snapshotDecoded, error) {
 		if uErr := json.Unmarshal(raw, &env); uErr != nil {
 			return snapshotDecoded{}, uErr
 		}
+		out.Model = env.Model
+		out.ImageGenUsed = env.ImageGenUsed
 		out.Messages = env.Messages
 		out.SystemPlatform = env.SystemPlatform
 		out.SystemBusiness = env.SystemBusiness
@@ -148,7 +155,10 @@ func (o *Orchestrator) resumeGoroutine(ctx context.Context, batch *domain.Pendin
 	snap, err := decodeSnapshot(batch.ModelMessages)
 	if err != nil {
 		slog.ErrorContext(ctx, "resume: corrupt pause snapshot", "error", err, "batch_id", batch.ID)
-		out <- Event{Type: EventError, Code: "internal_error", Content: friendlyInternalErrorMessage(ctx)}
+		select {
+		case out <- Event{Type: EventError, Code: "internal_error", Content: friendlyInternalErrorMessage(ctx)}:
+		case <-ctx.Done():
+		}
 		return
 	}
 	if snap.Legacy {
@@ -176,7 +186,7 @@ func (o *Orchestrator) resumeGoroutine(ctx context.Context, batch *domain.Pendin
 		UserID:                   batch.UserID,
 		UserUUID:                 resumeUserUUID(ctx, batch.UserID),
 		MessageID:                batch.MessageID,
-		Model:                    req.Model,
+		Model:                    cmp.Or(req.Model, snap.Model, req.FallbackModel),
 		Tier:                     req.Tier,
 		Iter:                     batch.IterationIdx + 1,
 		AccumulatedInputTokens:   snap.AccumulatedInputTokens,
@@ -185,11 +195,17 @@ func (o *Orchestrator) resumeGoroutine(ctx context.Context, batch *domain.Pendin
 
 	ctx = a2a.WithBusinessID(ctx, batch.BusinessID)
 	ctx = a2a.WithConversationID(ctx, batch.ConversationID)
-	ctx = imagegen.WithTurnBudget(ctx)
+	ctx = imagegen.WithTurnBudgetUsed(ctx, snap.ImageGenUsed)
 
 	o.dispatchApprovedCalls(ctx, batch, req, state, out)
 
-	if err := o.pendingRepo.MarkResolved(ctx, batch.ID); err != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err = o.pendingRepo.MarkResolved(markCtx, batch.ID)
+	cancel()
+	if err != nil {
 		slog.WarnContext(ctx, "resume: failed to mark batch resolved",
 			"error", err,
 			"batch_id", batch.ID,
@@ -212,6 +228,7 @@ func (o *Orchestrator) dispatchApprovedCalls(
 	out chan<- Event,
 ) {
 	var wg sync.WaitGroup
+	defer wg.Wait() // Cancellation can also exit through a synchronous rejection send.
 	var mu sync.Mutex
 
 	sendOrCancel := func(ev Event) bool {
@@ -308,6 +325,21 @@ func (o *Orchestrator) dispatchApprovedCalls(
 			continue
 		}
 
+		// A retry also needs the edited history for already-dispatched calls.
+		args := call.Arguments
+		if call.Verdict == "edit" && call.EditedArgs != nil {
+			args = make(map[string]interface{}, len(call.Arguments)+len(call.EditedArgs))
+			maps.Copy(args, call.Arguments)
+			maps.Copy(args, call.EditedArgs)
+			if raw, err := json.Marshal(args); err != nil {
+				slog.WarnContext(ctx, "resume: failed to encode edited arguments", "error", err, "call_id", call.CallID)
+			} else {
+				mu.Lock()
+				setAssistantArgs(state.Messages, call.CallID, string(raw))
+				mu.Unlock()
+			}
+		}
+
 		if call.Dispatched {
 			mu.Lock()
 			state.Messages = append(state.Messages, llm.Message{
@@ -347,18 +379,6 @@ func (o *Orchestrator) dispatchApprovedCalls(
 				})
 			}()
 
-			args := c.Arguments
-			if c.Verdict == "edit" && c.EditedArgs != nil {
-				merged := make(map[string]interface{}, len(args)+len(c.EditedArgs))
-				for k, v := range args {
-					merged[k] = v
-				}
-				for k, v := range c.EditedArgs {
-					merged[k] = v
-				}
-				args = merged
-			}
-
 			approvalID := fmt.Sprintf("%s-%s", batch.ID, c.CallID)
 
 			if !sendOrCancel(Event{
@@ -397,7 +417,9 @@ func (o *Orchestrator) dispatchApprovedCalls(
 			resultProduced = true
 			mu.Unlock()
 
-			if markErr := o.pendingRepo.MarkDispatched(ctx, batch.ID, c.CallID); markErr != nil {
+			markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancelMark()
+			if markErr := o.pendingRepo.MarkDispatched(markCtx, batch.ID, c.CallID); markErr != nil {
 				slog.WarnContext(ctx, "resume: failed to mark call dispatched",
 					"error", markErr,
 					"batch_id", batch.ID,
@@ -417,6 +439,19 @@ func (o *Orchestrator) dispatchApprovedCalls(
 			})
 		}(call)
 	}
+}
 
-	wg.Wait()
+// Search newest first so a reused call ID cannot rewrite an earlier turn.
+func setAssistantArgs(messages []llm.Message, callID, args string) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		for j, tc := range messages[i].ToolCalls {
+			if tc.ID == callID {
+				messages[i].ToolCalls[j].Function.Arguments = args
+				return
+			}
+		}
+	}
 }

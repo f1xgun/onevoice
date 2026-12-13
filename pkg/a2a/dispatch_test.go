@@ -37,6 +37,18 @@ func TestRequestTool(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, &a2a.ToolResponse{TaskID: "id", Success: true}, resp)
 	})
+	t.Run("explicit deadline survives transport timeout", func(t *testing.T) {
+		explicit := time.Now().Add(time.Second)
+		nc := requesterFunc(func(_ context.Context, msg *natslib.Msg) (*natslib.Msg, error) {
+			var got a2a.ToolRequest
+			require.NoError(t, json.Unmarshal(msg.Data, &got))
+			require.NotNil(t, got.Deadline)
+			require.True(t, got.Deadline.Equal(explicit))
+			return &natslib.Msg{Data: []byte(`{"success":true}`)}, nil
+		})
+		_, err := a2a.RequestTool(ctx, nc, subject, a2a.ToolRequest{Deadline: &explicit}, time.Minute)
+		require.NoError(t, err)
+	})
 	t.Run("nil requester", func(t *testing.T) {
 		_, err := a2a.RequestTool(ctx, nil, subject, req, 0)
 		require.ErrorContains(t, err, "nil NATS requester")
@@ -61,8 +73,12 @@ func TestRequestTool(t *testing.T) {
 		require.ErrorContains(t, err, "decode agent response:")
 	})
 	t.Run("timeout", func(t *testing.T) {
-		nc := requesterFunc(func(reqCtx context.Context, _ *natslib.Msg) (*natslib.Msg, error) {
-			_, ok := reqCtx.Deadline()
+		nc := requesterFunc(func(reqCtx context.Context, msg *natslib.Msg) (*natslib.Msg, error) {
+			var got a2a.ToolRequest
+			require.NoError(t, json.Unmarshal(msg.Data, &got))
+			require.NotNil(t, got.Deadline)
+			dl, ok := reqCtx.Deadline()
+			require.True(t, got.Deadline.Equal(dl))
 			require.True(t, ok)
 			<-reqCtx.Done()
 			return nil, reqCtx.Err()
@@ -90,7 +106,13 @@ func TestDispatchTool(t *testing.T) {
 		{"rejected", `{"code":"channel_not_found","error":"missing","result":{"mutation_rejected":true}}`, "channel_not_found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			nc := requesterFunc(func(context.Context, *natslib.Msg) (*natslib.Msg, error) {
+			nc := requesterFunc(func(ctx context.Context, msg *natslib.Msg) (*natslib.Msg, error) {
+				var req a2a.ToolRequest
+				require.NoError(t, json.Unmarshal(msg.Data, &req))
+				dl, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.NotNil(t, req.Deadline)
+				require.True(t, req.Deadline.Equal(dl))
 				return &natslib.Msg{Data: []byte(tc.reply)}, nil
 			})
 			resp, err := a2a.DispatchTool(context.Background(), nc, "tasks.test", a2a.ToolRequest{}, time.Second)

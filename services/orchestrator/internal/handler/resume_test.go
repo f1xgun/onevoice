@@ -260,11 +260,7 @@ func TestResumeHandler_EmptyBody_UsesZeroValues(t *testing.T) {
 	}
 }
 
-// TestResumeHandler_EmptyModel_FallsBackToDefault — the chat_proxy implicit-
-// resume path sends http.NoBody, so the resume body carries no model. The
-// handler must substitute its configured defaultModel; otherwise the
-// post-approval continuation routes to model "" and the LLM router returns
-// ErrNoProvider, aborting the agent loop right after the first approved tool.
+// An empty request must leave the saved model ahead of the configured default.
 func TestResumeHandler_EmptyModel_FallsBackToDefault(t *testing.T) {
 	var got orchestrator.ResumeRequest
 	h := handler.NewResumeHandler(&stubResumer{fn: func(_ context.Context, req orchestrator.ResumeRequest) (<-chan orchestrator.Event, error) {
@@ -282,8 +278,8 @@ func TestResumeHandler_EmptyModel_FallsBackToDefault(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if got.Model != "cfg-default-model" {
-		t.Errorf("Model = %q, want cfg-default-model (defaultModel fallback)", got.Model)
+	if got.Model != "" || got.FallbackModel != "cfg-default-model" {
+		t.Errorf("got override %q and fallback %q, want only the configured fallback", got.Model, got.FallbackModel)
 	}
 }
 

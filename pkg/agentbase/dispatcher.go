@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"time"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/hitldedupe"
@@ -77,9 +78,7 @@ func (d *dispatcherImpl) Dispatch(
 
 // dedupeGate consults the Redis dedupe cache BEFORE tool dispatch when a HITL
 // approval is in play. It returns (resp, true) when the caller should stop
-// executing (in-flight elsewhere, or already-completed duplicate). On any
-// error the gate is best-effort — we log and fall through rather than fail
-// a turn because Redis blinked.
+// executing. Approved actions cannot safely proceed without a claim.
 //
 // The in-flight envelope carries the "transient" code so the orchestrator and
 // FE classify a concurrent-resume collision (double-click approve) as
@@ -90,9 +89,9 @@ func (d *dispatcherImpl) dedupeGate(ctx context.Context, req a2a.ToolRequest) (*
 	}
 	outcome, cached, err := d.dedupe.Claim(ctx, req.BusinessID, req.ApprovalID)
 	if err != nil {
-		slog.WarnContext(ctx, "hitl dedupe claim failed; proceeding without dedupe",
+		slog.WarnContext(ctx, "hitl dedupe claim failed; refusing approved action",
 			"error", err, "business_id", req.BusinessID, "approval_id", req.ApprovalID)
-		return nil, false
+		return &a2a.ToolResponse{TaskID: req.TaskID, Error: "dedupe unavailable: retry shortly", Code: "transient"}, true
 	}
 	switch outcome {
 	case hitldedupe.ClaimOutcomeInFlight:
@@ -128,6 +127,8 @@ func (d *dispatcherImpl) dedupeStore(ctx context.Context, req a2a.ToolRequest, r
 	if d.dedupe == nil || req.ApprovalID == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	if execErr != nil || resp == nil {
 		if rerr := d.dedupe.Release(ctx, req.BusinessID, req.ApprovalID); rerr != nil {
 			slog.WarnContext(ctx, "hitl dedupe release failed; executing sentinel will expire on its own",

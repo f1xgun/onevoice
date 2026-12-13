@@ -1,6 +1,7 @@
 package vk
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -9,11 +10,11 @@ import (
 
 // EditPost updates text while retaining the photos of posts published by OneVoice.
 // Unsupported attachments fail closed rather than silently stripping media.
-func (c *Client) EditPost(groupID string, postID int, text string) error {
-	if err := c.wait(); err != nil {
+func (c *Client) EditPost(ctx context.Context, groupID string, postID int, text string) error {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return fmt.Errorf("vk edit post: wait: %w", err)
 	}
-	existing, err := c.vk.WallGetByID(vkapi.Params{"posts": groupID + "_" + strconv.Itoa(postID)})
+	existing, err := c.vk.WallGetByID(vkapi.Params{"posts": groupID + "_" + strconv.Itoa(postID)}.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("vk wall.getById: %w", err)
 	}
@@ -31,10 +32,10 @@ func (c *Client) EditPost(groupID string, postID int, text string) error {
 		}
 		attachments = append(attachments, ref)
 	}
-	if err := c.wait(); err != nil {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return fmt.Errorf("vk edit post: wait: %w", err)
 	}
-	_, err = c.vk.WallEdit(vkapi.Params{"owner_id": groupID, "post_id": postID, "message": text, "attachments": attachments})
+	_, err = c.vk.WallEdit(vkapi.Params{"owner_id": groupID, "post_id": postID, "message": text, "attachments": attachments}.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("vk wall.edit: %w", err)
 	}
@@ -42,11 +43,11 @@ func (c *Client) EditPost(groupID string, postID int, text string) error {
 }
 
 // DeletePost deletes a post from the explicitly selected community wall.
-func (c *Client) DeletePost(groupID string, postID int) error {
-	if err := c.wait(); err != nil {
+func (c *Client) DeletePost(ctx context.Context, groupID string, postID int) error {
+	if err := c.limiter.Wait(ctx); err != nil {
 		return fmt.Errorf("vk delete post: wait: %w", err)
 	}
-	deleted, err := c.vk.WallDelete(vkapi.Params{"owner_id": groupID, "post_id": postID})
+	deleted, err := c.vk.WallDelete(vkapi.Params{"owner_id": groupID, "post_id": postID}.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("vk wall.delete: %w", err)
 	}

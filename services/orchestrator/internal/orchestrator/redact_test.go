@@ -147,6 +147,7 @@ func TestResume_PDnAllowlistSurvivesPauseRoundTrip(t *testing.T) {
 			require.Len(t, findEvents(paused, orchestrator.EventToolApprovalRequired), 1)
 			require.Len(t, repo.insertedBatches, 1)
 			batch := repo.insertedBatches[0]
+			batch.Status = "resuming"
 			var snapshot struct {
 				PDnAllowlist []string      `json:"pdn_allowlist"`
 				Messages     []llm.Message `json:"messages"`
@@ -228,6 +229,7 @@ func TestResume_UnregisteredContactsRemainRedacted(t *testing.T) {
 			require.Len(t, findEvents(paused, orchestrator.EventToolApprovalRequired), 1)
 			require.Len(t, repo.insertedBatches, 1)
 			batch := repo.insertedBatches[0]
+			batch.Status = "resuming"
 			var snapshot struct {
 				PDnAllowlist []string      `json:"pdn_allowlist"`
 				Messages     []llm.Message `json:"messages"`
@@ -278,7 +280,11 @@ func TestResume_UnregisteredContactsRemainRedacted(t *testing.T) {
 			require.NotEmpty(t, req.Messages)
 			assert.Equal(t, "Сделай пост: запись по телефону [Скрыто]", req.Messages[0].Content)
 			require.Len(t, req.Messages[1].ToolCalls, 1)
-			assert.JSONEq(t, `{"text":"[Скрыто]; [Скрыто]"}`, req.Messages[1].ToolCalls[0].Function.Arguments)
+			wantArgs := `{"text":"[Скрыто]; [Скрыто]"}`
+			if verdict == "edit" {
+				wantArgs = `{"text":"Запись: [Скрыто]; [Скрыто]"}`
+			}
+			assert.JSONEq(t, wantArgs, req.Messages[1].ToolCalls[0].Function.Arguments)
 			assert.NotContains(t, req.Messages[1].ToolCalls[0].Function.Arguments, "+78120000000")
 			switch verdict {
 			case "edit":

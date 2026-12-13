@@ -134,12 +134,17 @@ func TestChatProxy_ToolCallIDCorrelation(t *testing.T) {
 	defer msgRepo.mu.Unlock()
 
 	require.Len(t, msgRepo.messages, 2, "the fresh turn must Create the user message and the in_progress assistant placeholder")
-	require.Equal(t, "assistant", msgRepo.messages[1].Role)
-	assert.Equal(t, domain.MessageStatusInProgress, msgRepo.messages[1].Status,
+	placeholder, user := msgRepo.messages[0], msgRepo.messages[1]
+	require.Equal(t, domain.MessageRoleAssistant, placeholder.Role)
+	require.Equal(t, domain.MessageRoleUser, user.Role)
+	assert.Less(t, user.CreatedAt.UnixMilli(), placeholder.CreatedAt.UnixMilli())
+	assert.Equal(t, domain.MessageStatusInProgress, placeholder.Status,
 		"the reserved placeholder must be in_progress so a concurrent fresh turn gates on it")
 
 	require.Len(t, msgRepo.updated, 1, "the turn must finalize the reserved placeholder via Update")
 	assistant := msgRepo.updated[0]
+	assert.Equal(t, placeholder.ID, assistant.ID)
+	assert.Equal(t, placeholder.CreatedAt, assistant.CreatedAt)
 	require.Equal(t, "assistant", assistant.Role)
 	require.Len(t, assistant.ToolCalls, 2)
 	require.Len(t, assistant.ToolResults, 2)

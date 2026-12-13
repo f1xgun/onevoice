@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -393,4 +395,62 @@ func TestChatHandler_RateLimitExceeded_FriendlySSE(t *testing.T) {
 	ev := extractFirstSSEEvent(t, w.Body.String())
 	assert.Equal(t, "error", ev["type"])
 	assert.Equal(t, "rate_limit_exceeded", ev["code"])
+}
+
+type disconnectedWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *disconnectedWriter) SetWriteDeadline(d time.Time) error {
+	w.deadline = d
+	return nil
+}
+
+func (*disconnectedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+type openStream struct {
+	ctx    context.Context
+	events chan orchestrator.Event
+}
+
+func (s *openStream) Run(ctx context.Context, _ orchestrator.RunRequest) (<-chan orchestrator.Event, error) {
+	s.ctx = ctx
+	return s.events, nil
+}
+
+func (s *openStream) Resume(ctx context.Context, _ orchestrator.ResumeRequest) (<-chan orchestrator.Event, error) {
+	s.ctx = ctx
+	return s.events, nil
+}
+
+func TestSSEWriteFailureCancelsOpenStream(t *testing.T) {
+	for _, path := range []string{"/chat/c", "/chat/c/resume?batch_id=b"} {
+		t.Run(path, func(t *testing.T) {
+			stream := &openStream{events: make(chan orchestrator.Event, 1)}
+			stream.events <- orchestrator.Event{Type: orchestrator.EventText, Content: "hi"}
+			defer close(stream.events)
+			serve := handler.NewChatHandler(stream, "default").Chat
+			if strings.Contains(path, "resume") {
+				serve = handler.NewResumeHandler(stream, "default").Resume
+			}
+			w := &disconnectedWriter{ResponseRecorder: httptest.NewRecorder()}
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"message":"hi"}`))
+			start := time.Now()
+			done := make(chan struct{})
+			go func() {
+				serve(w, req)
+				close(done)
+			}()
+			select {
+			case <-done:
+				require.NotNil(t, stream.ctx)
+				assert.ErrorIs(t, stream.ctx.Err(), context.Canceled)
+				assert.WithinDuration(t, start.Add(30*time.Second), w.deadline, time.Second)
+				assert.False(t, w.Flushed)
+			case <-time.After(time.Second):
+				t.Fatal("handler kept waiting for events after write failure")
+			}
+		})
+	}
 }

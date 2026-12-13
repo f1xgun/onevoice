@@ -145,6 +145,7 @@ type IntegrationService interface {
 	GetDecryptedToken(ctx context.Context, businessID uuid.UUID, platform, externalID, reason string) (*TokenResponse, error)
 	ListByBusinessAndPlatform(ctx context.Context, businessID uuid.UUID, platform string) ([]domain.Integration, error)
 	UpdateMetadata(ctx context.Context, integrationID uuid.UUID, metadata map[string]interface{}) error
+	SetMetadataKeys(ctx context.Context, integrationID uuid.UUID, keys map[string]any) error
 	UpdateExternalID(ctx context.Context, integrationID uuid.UUID, externalID string) error
 	MarkTokenExpired(ctx context.Context, businessID uuid.UUID, platform, externalID string) error
 	SetSharedSession(ctx context.Context, params SharedSessionParams) (*domain.Integration, error)
@@ -336,6 +337,17 @@ func (s *integrationService) GetByBusinessAndPlatform(ctx context.Context, busin
 // status flip is never reverted by a stale read-modify-write snapshot.
 // See docs/services/integration.md.
 func (s *integrationService) UpdateMetadata(ctx context.Context, integrationID uuid.UUID, metadata map[string]interface{}) error {
+	return s.writeMetadata(ctx, integrationID, metadata, s.repo.UpdateMetadata)
+}
+
+// SetMetadataKeys preserves sibling keys written by other workers.
+func (s *integrationService) SetMetadataKeys(ctx context.Context, integrationID uuid.UUID, keys map[string]any) error {
+	return s.writeMetadata(ctx, integrationID, keys, s.repo.SetMetadataKeys)
+}
+
+func (s *integrationService) writeMetadata(ctx context.Context, integrationID uuid.UUID, metadata map[string]any,
+	write func(context.Context, uuid.UUID, map[string]any) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -355,7 +367,7 @@ func (s *integrationService) UpdateMetadata(ctx context.Context, integrationID u
 		return fmt.Errorf("get integration: %w", err)
 	}
 
-	if err := s.repo.UpdateMetadata(ctx, integrationID, metadata); err != nil {
+	if err := write(ctx, integrationID, metadata); err != nil {
 		if errors.Is(err, domain.ErrIntegrationNotFound) {
 			return err
 		}

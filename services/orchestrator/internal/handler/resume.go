@@ -43,11 +43,7 @@ type ResumeHandler struct {
 
 // NewResumeHandler constructs a ResumeHandler. resumer must be non-nil.
 //
-// defaultModel is applied when the resume body omits a model, mirroring
-// ChatHandler. The chat_proxy implicit-resume path sends http.NoBody, so
-// without this fallback post-approval iterations would resume with model ""
-// and the LLM router returns ErrNoProvider — aborting the agent loop right
-// after the first approved tool runs.
+// defaultModel is the fallback for legacy snapshots without a saved model.
 func NewResumeHandler(resumer Resumer, defaultModel string) *ResumeHandler {
 	if resumer == nil {
 		panic("NewResumeHandler: resumer cannot be nil")
@@ -107,10 +103,6 @@ func (h *ResumeHandler) Resume(w http.ResponseWriter, r *http.Request) {
 		ctx = logger.WithCorrelationID(ctx, corrID)
 	}
 
-	if req.Model == "" {
-		req.Model = h.defaultModel
-	}
-
 	resumeReq := orchestrator.ResumeRequest{
 		BatchID:                  batchID,
 		BusinessApprovals:        req.BusinessApprovals,
@@ -119,17 +111,23 @@ func (h *ResumeHandler) Resume(w http.ResponseWriter, r *http.Request) {
 		WhitelistMode:            domain.WhitelistMode(req.WhitelistMode),
 		AllowedTools:             req.AllowedTools,
 		Model:                    req.Model,
+		FallbackModel:            h.defaultModel,
 		Tier:                     req.Tier,
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	events, err := h.resumer.Resume(ctx, resumeReq)
 	if err != nil {
-		writeSSE(ctx, w, flusher, sse.Event{Type: "error", Content: err.Error()})
+		_ = writeSSE(ctx, w, flusher, sse.Event{Type: "error", Content: err.Error()})
 		return
 	}
 
 	for event := range events {
-		writeSSE(ctx, w, flusher, sseevent.FromEvent(event))
+		if err := writeSSE(ctx, w, flusher, sseevent.FromEvent(event)); err != nil {
+			cancel()
+			return
+		}
 	}
 }
 

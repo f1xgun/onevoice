@@ -31,7 +31,7 @@ func NewNATSTransport(nc *natslib.Conn) *NATSTransport {
 // the ToolResponse reply payload (see tool_dispatch_total) and are not
 // distinguishable at the transport layer.
 func (t *NATSTransport) Subscribe(subject string, handler func(subject, reply string, data []byte)) error {
-	sub, err := t.nc.Subscribe(subject, func(msg *natslib.Msg) {
+	sub, err := t.nc.QueueSubscribe(subject, "a2a-"+subject, func(msg *natslib.Msg) {
 		start := time.Now()
 		handler(msg.Subject, msg.Reply, msg.Data)
 		metrics.RecordNATSHandler(msg.Subject, "ok", time.Since(start))

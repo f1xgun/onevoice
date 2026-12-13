@@ -277,7 +277,7 @@ func (h *Handler) listCompanies(ctx context.Context, req a2a.ToolRequest) (*a2a.
 		}
 		return a2a.OK(req, map[string]any{"companies": companies}), nil
 	}
-	browser, err := h.getBrowserForExternalID(ctx, req, "")
+	browser, err := h.getBrowserForExternalID(ctx, req, requestedExternalID(req.Args))
 	if err != nil {
 		return nil, err
 	}

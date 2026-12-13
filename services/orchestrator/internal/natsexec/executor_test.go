@@ -386,3 +386,16 @@ func TestDispatch_AllowsCleanArgs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, rec.calls, "clean args must reach the requester unchanged")
 }
+
+func TestExecute_PropagatesDeadline(t *testing.T) {
+	fake := &fakeRequester{response: &a2a.ToolResponse{Success: true}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	_, err := natsexec.New(a2a.AgentVK, tools.VKPublishPost, fake).Execute(ctx, nil)
+	require.NoError(t, err)
+	var req a2a.ToolRequest
+	require.NoError(t, json.Unmarshal(fake.capturedReq, &req))
+	dl, _ := ctx.Deadline()
+	require.NotNil(t, req.Deadline)
+	require.True(t, req.Deadline.Equal(dl))
+}

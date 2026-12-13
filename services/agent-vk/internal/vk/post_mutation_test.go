@@ -41,10 +41,10 @@ func TestPostMutationsHTTP(t *testing.T) {
 			defer srv.Close()
 			client := vk.NewWithBaseURL("user-token", srv.URL+"/")
 			if remove {
-				require.NoError(t, client.DeletePost("-123", 42))
+				require.NoError(t, client.DeletePost(t.Context(), "-123", 42))
 				require.Equal(t, 1, calls)
 			} else {
-				require.NoError(t, client.EditPost("-123", 42, "New caption"))
+				require.NoError(t, client.EditPost(t.Context(), "-123", 42, "New caption"))
 				require.Equal(t, 2, calls)
 			}
 		})
@@ -64,7 +64,7 @@ func TestEditPostRefusesUnknownMediaOrForeignReceipt(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"response":{"items":[%s]}}`, post)
 			}))
 			defer srv.Close()
-			require.Error(t, vk.NewWithBaseURL("user-token", srv.URL+"/").EditPost("-123", 42, "Updated"))
+			require.Error(t, vk.NewWithBaseURL("user-token", srv.URL+"/").EditPost(t.Context(), "-123", 42, "Updated"))
 		})
 	}
 }
@@ -76,8 +76,8 @@ func TestPostMutationVKErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := vk.NewWithBaseURL("user-token", srv.URL+"/")
-	require.ErrorContains(t, client.EditPost("-123", 42, "Updated"), "Access denied")
-	require.ErrorContains(t, client.DeletePost("-123", 42), "Access denied")
+	require.ErrorContains(t, client.EditPost(t.Context(), "-123", 42, "Updated"), "Access denied")
+	require.ErrorContains(t, client.DeletePost(t.Context(), "-123", 42), "Access denied")
 }
 
 func TestDeletePostRequiresConfirmation(t *testing.T) {
@@ -86,5 +86,5 @@ func TestDeletePostRequiresConfirmation(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"response":0}`)
 	}))
 	defer srv.Close()
-	require.ErrorContains(t, vk.NewWithBaseURL("user-token", srv.URL+"/").DeletePost("-123", 42), "not confirmed")
+	require.ErrorContains(t, vk.NewWithBaseURL("user-token", srv.URL+"/").DeletePost(t.Context(), "-123", 42), "not confirmed")
 }

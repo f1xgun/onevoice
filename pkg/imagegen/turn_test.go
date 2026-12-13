@@ -77,3 +77,13 @@ func TestWithTurnBudget_PerTurnIsolation(t *testing.T) {
 	turn2 := WithTurnBudget(base)
 	assert.True(t, ReserveTurnSlot(turn2, 1), "turn 2 starts fresh")
 }
+
+func TestTurnBudgetUsed_Restore(t *testing.T) {
+	ctx := context.Background()
+	assert.Zero(t, TurnBudgetUsed(ctx))
+	assert.Zero(t, TurnBudgetUsed(WithTurnBudgetUsed(ctx, -1)))
+	resumed := WithTurnBudgetUsed(ctx, 1)
+	assert.True(t, ReserveTurnSlot(resumed, 2))
+	assert.Equal(t, int64(2), TurnBudgetUsed(resumed))
+	assert.False(t, ReserveTurnSlot(resumed, 2))
+}

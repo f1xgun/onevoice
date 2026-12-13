@@ -368,3 +368,51 @@ func TestDispatch_OrderingContract(t *testing.T) {
 	assert.False(t, mr.Exists(hitldedupe.KeyFor("biz-1", "appr-order")),
 		"classified error must still be a non-nil error — store must skip and release the sentinel")
 }
+
+func TestDispatch_ClaimFailureBlocksOnlyApprovedActions(t *testing.T) {
+	dedupe, mr := newTestDedupe(t)
+	mr.SetError("ERR unavailable")
+	d := agentbase.NewDispatcher(dedupe, nil)
+	calls := 0
+	exec := func(ctx context.Context, req a2a.ToolRequest) (*a2a.ToolResponse, error) {
+		calls++
+		return okExec(ctx, req)
+	}
+	req := a2a.ToolRequest{TaskID: "task", BusinessID: "biz", ApprovalID: "approval"}
+	resp, err := d.Dispatch(t.Context(), req, exec)
+	require.NoError(t, err)
+	require.Equal(t, &a2a.ToolResponse{TaskID: "task", Code: "transient", Error: "dedupe unavailable: retry shortly"}, resp)
+	require.Zero(t, calls)
+	req.ApprovalID = ""
+	resp, err = d.Dispatch(t.Context(), req, exec)
+	require.NoError(t, err)
+	require.True(t, resp.Success)
+	require.Equal(t, 1, calls)
+}
+
+func TestDispatch_FinalizesClaimAfterCancellation(t *testing.T) {
+	for _, success := range []bool{true, false} {
+		dedupe, _ := newTestDedupe(t)
+		d := agentbase.NewDispatcher(dedupe, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		req := a2a.ToolRequest{BusinessID: "biz", ApprovalID: "approval"}
+		_, err := d.Dispatch(ctx, req, func(context.Context, a2a.ToolRequest) (*a2a.ToolResponse, error) {
+			cancel()
+			if !success {
+				return nil, context.Canceled
+			}
+			return a2a.OK(req, nil), nil
+		})
+		cancel()
+		want := hitldedupe.ClaimOutcomeDuplicate
+		if success {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+			want = hitldedupe.ClaimOutcomeClaimed
+		}
+		outcome, _, err := dedupe.Claim(t.Context(), req.BusinessID, req.ApprovalID)
+		require.NoError(t, err)
+		require.Equal(t, want, outcome)
+	}
+}

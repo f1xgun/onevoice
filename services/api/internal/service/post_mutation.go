@@ -118,15 +118,19 @@ func (s *postService) Mutate(ctx context.Context, businessID uuid.UUID, id, acti
 		if url, ok := receipt.Result["url"].(string); ok && url != "" {
 			result.URL = url
 		}
-		post.Status = postStatusPublished
-		if action == postActionDelete {
+		switch {
+		case action == postActionDelete:
 			post.Status = "deleted"
+		case tool == tools.VKSchedulePost:
+			post.Status = postStatusScheduled
+		default:
+			post.Status = postStatusPublished
 		}
 		result.Status = post.Status
 		if action == actionEdit {
 			post.Content = *content
 		}
-		if action == postActionRetry {
+		if action == postActionRetry && post.Status == postStatusPublished {
 			now := time.Now().UTC()
 			post.PublishedAt = &now
 		}
@@ -152,6 +156,17 @@ func postOperation(post *domain.Post, platform string, result domain.PlatformRes
 	}
 	args[target] = result.ExternalID
 	if action == postActionRetry {
+		if platform == a2a.AgentVK && post.ScheduledAt != nil {
+			if !post.ScheduledAt.After(time.Now()) {
+				return "", nil, fmt.Errorf("%w: scheduled time has already passed; choose a new time", domain.ErrPostConflict)
+			}
+			if len(post.MediaURLs) > 0 {
+				return "", nil, fmt.Errorf("%w: scheduled VK posts do not support photo retries", domain.ErrPostConflict)
+			}
+			args["text"] = post.Content
+			args["publish_date"] = strconv.FormatInt(post.ScheduledAt.Unix(), 10)
+			return tools.VKSchedulePost, args, nil
+		}
 		if len(post.MediaURLs) > 1 {
 			return "", nil, fmt.Errorf("%w: retry supports one photo per post", domain.ErrPostConflict)
 		}

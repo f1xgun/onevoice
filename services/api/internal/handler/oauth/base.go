@@ -72,6 +72,7 @@ type OAuthIntegrationService interface {
 	Connect(ctx context.Context, params service.ConnectParams) (*domain.Integration, error)
 	ListByBusinessAndPlatform(ctx context.Context, businessID uuid.UUID, platform string) ([]domain.Integration, error)
 	UpdateMetadata(ctx context.Context, integrationID uuid.UUID, metadata map[string]interface{}) error
+	SetMetadataKeys(ctx context.Context, integrationID uuid.UUID, keys map[string]any) error
 	UpdateExternalID(ctx context.Context, integrationID uuid.UUID, externalID string) error
 	GetDecryptedToken(ctx context.Context, businessID uuid.UUID, platform, externalID, reason string) (*service.TokenResponse, error)
 	SetSharedSession(ctx context.Context, params service.SharedSessionParams) (*domain.Integration, error)

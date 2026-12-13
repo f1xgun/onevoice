@@ -2,14 +2,15 @@ package chatturn
 
 import (
 	"context"
+	"log/slog"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/f1xgun/onevoice/pkg/a2a"
 	"github.com/f1xgun/onevoice/pkg/domain"
 	"github.com/f1xgun/onevoice/pkg/tools"
-
-	"log/slog"
 )
 
 // failedPostTarget proves an explicit failed publish target against owned integrations.
@@ -28,6 +29,13 @@ func (t *Turn) failedPostTarget(ctx context.Context, businessID, platform string
 	if requested == "" {
 		return ""
 	}
+	// VK wall owner IDs are negative, while connected community IDs are positive.
+	lookupID := requested
+	if platform == a2a.AgentVK && strings.HasPrefix(requested, "-") {
+		if _, err := strconv.ParseUint(requested[1:], 10, 64); err == nil {
+			lookupID = requested[1:]
+		}
+	}
 	business, err := uuid.Parse(businessID)
 	if err != nil {
 		return ""
@@ -37,7 +45,8 @@ func (t *Turn) failedPostTarget(ctx context.Context, businessID, platform string
 		return ""
 	}
 	for _, integration := range integrations {
-		if integration.Platform == platform && integration.Status == "active" && integration.ExternalID == requested {
+		if integration.Platform == platform && integration.Status == "active" &&
+			(integration.ExternalID == requested || integration.ExternalID == lookupID) {
 			return integration.ExternalID
 		}
 	}

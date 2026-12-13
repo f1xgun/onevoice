@@ -553,3 +553,26 @@ func TestReviewToolsRejectReplacementBranch(t *testing.T) {
 		})
 	}
 }
+
+func TestListCompanies_UsesSelectedIntegrationAndRejectsFallback(t *testing.T) {
+	for _, id := range []string{"12345", "99999"} {
+		t.Run(id, func(t *testing.T) {
+			tokens := &fakeTokenFetcher{token: "cookies"}
+			pool := &stubPool{browser: &stubBrowser{}}
+			h := agent.NewHandler(tokens, pool, nil)
+			resp, err := h.Handle(t.Context(), a2a.ToolRequest{
+				BusinessID: "biz", Tool: tools.YandexBusinessListCompanies,
+				Args: map[string]any{"external_id": id, "strict_target": true},
+			})
+			require.Equal(t, id, tokens.lastExternalID)
+			if id == "99999" {
+				require.Equal(t, "channel_not_found", a2a.CodeOf(err))
+				require.False(t, pool.forBusinessCalled)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, resp.Success)
+			require.Equal(t, id, pool.lastPermalink)
+		})
+	}
+}

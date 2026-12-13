@@ -160,7 +160,13 @@ func (a *Agent) handle(ctx context.Context, reply string, data []byte) {
 	log.Info("a2a: tool request received")
 	start := time.Now()
 
-	resp, err := a.exec(ctx, req)
+	var resp *ToolResponse
+	var err error
+	if ctx.Err() != nil {
+		resp = &ToolResponse{TaskID: req.TaskID, Code: "transient", Error: "request deadline exceeded"}
+	} else {
+		resp, err = a.exec(ctx, req)
+	}
 	duration := time.Since(start)
 
 	switch {

@@ -324,6 +324,7 @@ func TestFindByConversationActive_ReturnsLatestMatching(t *testing.T) {
 		Status:         domain.MessageStatusInProgress,
 	}
 	require.NoError(t, repo.Create(ctx, newer))
+	require.NoError(t, EnsureMessageIndexes(ctx, db), "legacy duplicates must not block startup")
 
 	got, err := repo.FindByConversationActive(ctx, convID)
 	require.NoError(t, err)
@@ -435,6 +436,7 @@ func TestEnsureMessageIndexes_Idempotent(t *testing.T) {
 	}
 	assert.True(t, names["conversation_id_1_created_at_1"],
 		"index conversation_id_1_created_at_1 must exist")
+	assert.True(t, names["messages_one_active_assistant_per_conv"])
 	assert.True(t, names["messages_conversation_preview_recency"],
 		"named index messages_conversation_preview_recency must exist")
 	assert.True(t, names["messages_conversation_role_status_created_desc"],
@@ -481,4 +483,38 @@ func TestEnsureMessageIndexes_CoexistsWithInitJS(t *testing.T) {
 		"named index messages_conversation_role_status_created_desc must exist")
 	assert.True(t, names["messages_business_tool_approval"],
 		"named index messages_business_tool_approval must exist")
+}
+
+func TestMessageRepository_OneActiveAssistantPerConversation(t *testing.T) {
+	db := setupMongoTestDB(t)
+	ctx := t.Context()
+	require.NoError(t, EnsureMessageIndexes(ctx, db))
+	repo := NewMessageRepository(db)
+	now := time.Now().Truncate(time.Millisecond)
+	active := &domain.Message{
+		ConversationID: "conv", Role: domain.MessageRoleAssistant,
+		Status: domain.MessageStatusInProgress, CreatedAt: now.Add(time.Millisecond),
+	}
+	require.NoError(t, repo.Create(ctx, active))
+	require.NoError(t, repo.Create(ctx, &domain.Message{
+		ConversationID: "conv", Role: domain.MessageRoleUser, CreatedAt: now,
+	}))
+	history, err := repo.ListByConversationID(ctx, "conv", 10, 0)
+	require.NoError(t, err)
+	require.Len(t, history, 2)
+	assert.Equal(t, domain.MessageRoleUser, history[0].Role)
+	assert.True(t, history[0].CreatedAt.Before(history[1].CreatedAt))
+
+	next := &domain.Message{ConversationID: "conv", Role: domain.MessageRoleAssistant, Status: domain.MessageStatusPendingApproval}
+	require.ErrorIs(t, repo.Create(ctx, next), domain.ErrActiveTurnExists)
+	active.Status = domain.MessageStatusPendingApproval
+	require.NoError(t, repo.Update(ctx, active))
+	next.Status = domain.MessageStatusInProgress
+	require.ErrorIs(t, repo.Create(ctx, next), domain.ErrActiveTurnExists)
+	require.NoError(t, repo.Create(ctx, &domain.Message{
+		ConversationID: "another", Role: domain.MessageRoleAssistant, Status: domain.MessageStatusInProgress,
+	}))
+	active.Status = domain.MessageStatusComplete
+	require.NoError(t, repo.Update(ctx, active))
+	require.NoError(t, repo.Create(ctx, next))
 }
