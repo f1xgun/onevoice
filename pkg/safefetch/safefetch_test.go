@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateURL(t *testing.T) {
@@ -234,4 +235,12 @@ func testServerTLSConfig(srv *httptest.Server) *tls.Config {
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
 	return &tls.Config{RootCAs: pool, ServerName: "example.com", MinVersion: tls.VersionTLS12}
+}
+
+func TestNewBoundsIdleConnections(t *testing.T) {
+	tr := New(Options{}).client.Transport.(*http.Transport)
+	if tr.MaxIdleConns != 100 || tr.MaxIdleConnsPerHost != 10 || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("unexpected idle pool limits: total=%d per host=%d timeout=%v",
+			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout)
+	}
 }

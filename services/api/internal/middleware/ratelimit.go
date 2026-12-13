@@ -4,12 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
@@ -35,8 +34,7 @@ func incrWithHeal(ctx context.Context, client *redis.Client, key string, window 
 	return ratelimit.IncrWithHeal(ctx, client, key, window)
 }
 
-// RateLimit creates a rate limiting middleware using Redis
-// Uses token bucket algorithm with per-IP limiting
+// RateLimit limits requests per client IP and matched route in a fixed window.
 func RateLimit(redisClient *redis.Client, limit int, window time.Duration) func(http.Handler) http.Handler {
 	if redisClient == nil || limit <= 0 {
 		// No Redis client (tests / unconfigured) or a non-positive limit
@@ -53,7 +51,13 @@ func RateLimit(redisClient *redis.Client, limit int, window time.Duration) func(
 				return
 			}
 
-			key := fmt.Sprintf("ratelimit:%s:%s", clientIP, r.URL.Path)
+			pathKey := r.URL.Path
+			if rctx := chi.RouteContext(r.Context()); rctx != nil {
+				if pattern := rctx.RoutePattern(); pattern != "" {
+					pathKey = pattern
+				}
+			}
+			key := fmt.Sprintf("ratelimit:%s:%s", clientIP, pathKey)
 
 			ctx := r.Context()
 
@@ -170,37 +174,4 @@ func RateLimitByUser(redisClient *redis.Client, limit int, window time.Duration,
 			next.ServeHTTP(w, r)
 		})
 	}
-}
-
-// getClientIP extracts the client IP address from the request
-// Checks X-Forwarded-For header first (for proxied requests), then falls back to RemoteAddr.
-//
-// SECURITY NOTE: this helper still reads X-Forwarded-For and X-Real-IP
-// unconditionally. Rate-limit keying is best-effort — a sophisticated
-// attacker can rotate XFF to avoid per-IP buckets. For security-sensitive
-// client IP (lockout/captcha), call middleware.ClientIP which is the
-// trust-gated source of truth.
-func getClientIP(r *http.Request) string {
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		ips := strings.Split(xff, ",")
-		if len(ips) > 0 {
-			ip := strings.TrimSpace(ips[0])
-			if ip != "" {
-				return ip
-			}
-		}
-	}
-
-	xri := r.Header.Get("X-Real-IP")
-	if xri != "" {
-		return strings.TrimSpace(xri)
-	}
-
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-
-	return ip
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"testing"
 
 	openai "github.com/sashabaranov/go-openai"
@@ -144,4 +145,42 @@ func TestNew_Enabled_ReturnsGenerator(t *testing.T) {
 	gen := New(Config{Enabled: true, APIKey: "sk-x", Provider: "openai"})
 	require.NotNil(t, gen)
 	assert.Equal(t, "openai-image", gen.Name())
+}
+
+func TestClassifyOpenAIImageErrors(t *testing.T) {
+	for _, status := range []int{429, 408, 401, 403, 422} {
+		want := ErrProvider
+		if status == 422 {
+			want = ErrUnsafePrompt
+		}
+		assert.ErrorIs(t, classifyOpenAIErr(&openai.APIError{HTTPStatusCode: status}), want)
+		assert.ErrorIs(t, classifyOpenAIErr(&openai.RequestError{HTTPStatusCode: status, Err: errors.New("response")}), want)
+	}
+}
+
+func TestImageSizeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, encoded string
+		want          error
+	}{
+		{"exact padded cap", b64Of([]byte("abcd")), nil},
+		{"same encoded length over cap", b64Of([]byte("abcde")), ErrResultTooLarge},
+		{"oversize before decode", "!!!!!!!!!!!!", ErrResultTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			open := newGen(t, &fakeImageCreator{resp: openai.ImageResponse{
+				Data: []openai.ImageResponseDataInner{{B64JSON: tc.encoded}},
+			}}, 4)
+			yandex := newYandexGen(&fakeYandexDoer{submitOp: yandexOperation{
+				Done: true, Response: &yandexOpResponse{Image: tc.encoded},
+			}}, 4)
+			for _, gen := range []Generator{open, yandex} {
+				res, err := gen.Generate(t.Context(), Request{Prompt: "image"})
+				require.ErrorIs(t, err, tc.want, gen.Name())
+				if tc.want == nil {
+					assert.Equal(t, []byte("abcd"), res.Data)
+				}
+			}
+		})
+	}
 }

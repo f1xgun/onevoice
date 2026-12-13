@@ -1145,3 +1145,28 @@ func TestRouter_PublicRouter_DoesNotMountDailySpendRoute(t *testing.T) {
 	})
 	assert.False(t, found, "GET /internal/v1/billing/daily_spend must NOT be on the public mux")
 }
+
+func TestRouter_CORSPreflight(t *testing.T) {
+	r := buildTestRouter(t)
+	const allowed = "http://localhost:3000"
+	for _, origin := range []string{allowed, "https://untrusted.example"} {
+		t.Run(origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/api/v1/businesses/id", http.NoBody)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Access-Control-Request-Method", http.MethodPatch)
+			req.Header.Set("Access-Control-Request-Headers", "x-onevoice-resume-batch-id, x-captcha-token")
+			rr := httptest.NewRecorder()
+			r.ServeHTTP(rr, req)
+			if origin != allowed {
+				assert.Empty(t, rr.Header().Get("Access-Control-Allow-Origin"))
+				return
+			}
+			assert.Equal(t, allowed, rr.Header().Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "true", rr.Header().Get("Access-Control-Allow-Credentials"))
+			assert.Contains(t, rr.Header().Get("Access-Control-Allow-Methods"), http.MethodPatch)
+			headers := strings.ToLower(rr.Header().Get("Access-Control-Allow-Headers"))
+			assert.Contains(t, headers, "x-onevoice-resume-batch-id")
+			assert.Contains(t, headers, "x-captcha-token")
+		})
+	}
+}

@@ -155,3 +155,12 @@ func TestIsTransient_PlainBadRequest(t *testing.T) {
 		t.Fatal("plain validation error must not be transient")
 	}
 }
+
+func TestIsTransient_OpenAIRequestError(t *testing.T) {
+	for status, want := range map[int]bool{500: true, 429: true, 400: false} {
+		err := &openai.RequestError{HTTPStatusCode: status, Err: errors.New("unexpected response")}
+		if got := isTransientLLMError(fmt.Errorf("openai chat: %w", err)); got != want {
+			t.Errorf("status %d: got transient=%t, want %t", status, got, want)
+		}
+	}
+}

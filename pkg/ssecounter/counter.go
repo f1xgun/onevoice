@@ -14,7 +14,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -76,6 +75,17 @@ func NewWithKeyTTL(rdb *redis.Client, maxActive int, policy ratelimit.Policy, ke
 	}
 }
 
+// Check the cap before touching the counter so retries cannot prolong an abandoned slot.
+var acquireScript = redis.NewScript(`
+local n = tonumber(redis.call('GET', KEYS[1])) or 0
+if n >= tonumber(ARGV[1]) then
+  return -1
+end
+n = redis.call('INCR', KEYS[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return n
+`)
+
 // Acquire reserves an SSE concurrency slot for userID. tier is recorded
 // on the SSEConcurrencyBlocked counter and must be a stable label
 // (typically the user's subscription tier, defaulting to "free").
@@ -105,11 +115,9 @@ func (c *Counter) Acquire(ctx context.Context, userID uuid.UUID, tier string) (f
 
 	key := fmt.Sprintf("sse:user:%s:active", userID.String())
 
-	pipe := c.rdb.TxPipeline()
-	incr := pipe.Incr(ctx, key)
-	pipe.Expire(ctx, key, c.ttl)
-	if _, perr := pipe.Exec(ctx); perr != nil {
-		allowed, sentinel := c.policy.HandleRedisError(perr)
+	count, err := acquireScript.Run(ctx, c.rdb, []string{key}, c.max, c.ttl.Milliseconds()).Int64()
+	if err != nil {
+		allowed, sentinel := c.policy.HandleRedisError(err)
 		if !allowed {
 			metrics.SSEConcurrencyBlocked.WithLabelValues(tier).Inc()
 			return noopRelease, sentinel
@@ -118,13 +126,7 @@ func (c *Counter) Acquire(ctx context.Context, userID uuid.UUID, tier string) (f
 		return makeReleaseLocalFallback(), nil
 	}
 
-	count, _ := incr.Result()
-	if int(count) > c.max {
-		if derr := c.rdb.Decr(ctx, key).Err(); derr != nil {
-			slog.WarnContext(ctx, "ssecounter: over-cap rollback DECR failed; relying on TTL",
-				"user_id", userID.String(), "error", derr)
-			metrics.SSEConcurrencyRollbackFailed.WithLabelValues(tier).Inc()
-		}
+	if count < 0 {
 		metrics.SSEConcurrencyBlocked.WithLabelValues(tier).Inc()
 		return noopRelease, ErrConcurrencyExceeded
 	}

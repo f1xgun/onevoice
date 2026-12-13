@@ -42,17 +42,24 @@ func isTransientLLMError(err error) bool {
 	}
 	var oaErr *openai.APIError
 	if errors.As(err, &oaErr) {
-		return oaErr.HTTPStatusCode == http.StatusTooManyRequests ||
-			(oaErr.HTTPStatusCode >= 500 && oaErr.HTTPStatusCode < 600)
+		return transientStatus(oaErr.HTTPStatusCode)
+	}
+	var oaReqErr *openai.RequestError
+	if errors.As(err, &oaReqErr) {
+		return transientStatus(oaReqErr.HTTPStatusCode)
 	}
 	var anthErr *anthropic.Error
 	if errors.As(err, &anthErr) {
-		return anthErr.StatusCode == http.StatusTooManyRequests ||
-			(anthErr.StatusCode >= 500 && anthErr.StatusCode < 600)
+		return transientStatus(anthErr.StatusCode)
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "429") ||
 		strings.Contains(msg, "502") ||
 		strings.Contains(msg, "503") ||
 		strings.Contains(msg, "504")
+}
+
+func transientStatus(status int) bool {
+	const endServerErrors = 600
+	return status == http.StatusTooManyRequests || (status >= http.StatusInternalServerError && status < endServerErrors)
 }

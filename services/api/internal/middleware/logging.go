@@ -90,6 +90,21 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 	return rw.ResponseWriter.Write(b)
 }
 
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
+
+func (rw *responseWriter) Flush() {
+	_ = rw.FlushError()
+}
+
+// FlushError lets ResponseController report failures from the underlying connection.
+func (rw *responseWriter) FlushError() error {
+	err := http.NewResponseController(rw.ResponseWriter).Flush()
+	if err == nil {
+		rw.wroteHeader = true
+	}
+	return err
+}
+
 // RequestLogger creates a request logging middleware using structured logging
 func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

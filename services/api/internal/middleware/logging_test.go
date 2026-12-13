@@ -7,10 +7,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
 	"github.com/f1xgun/onevoice/pkg/logger"
+	"github.com/f1xgun/onevoice/pkg/metrics"
+	"github.com/f1xgun/onevoice/pkg/orchestratorclient"
 )
 
 func TestRequestLogger_Success(t *testing.T) {
@@ -285,5 +288,38 @@ func TestRequestLogger_PassThroughNonInvitationPaths(t *testing.T) {
 				"non-invitation paths must be logged verbatim")
 			assert.NotContains(t, buf.String(), "<redacted>")
 		})
+	}
+}
+
+type streamRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *streamRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	return nil
+}
+
+func TestRequestLogger_StreamThroughMetrics(t *testing.T) {
+	const frame = "data: {\"type\":\"done\"}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(frame))
+	}))
+	defer upstream.Close()
+	client := orchestratorclient.New(upstream.URL, upstream.Client())
+	handler := RequestLogger(slog.Default())(metrics.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := client.StreamSSE(r.Context(), orchestratorclient.StreamSSERequest{ConversationID: "chat", Writer: w})
+		assert.NoError(t, err)
+	})))
+	rr := &streamRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	assert.Equal(t, frame, rr.Body.String())
+	assert.True(t, rr.Flushed)
+	if assert.Len(t, rr.deadlines, 4) {
+		for i := 0; i < len(rr.deadlines); i += 2 {
+			assert.WithinDuration(t, time.Now().Add(30*time.Second), rr.deadlines[i], time.Second)
+			assert.True(t, rr.deadlines[i+1].IsZero())
+		}
 	}
 }

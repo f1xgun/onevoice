@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	openai "github.com/sashabaranov/go-openai"
 )
@@ -66,6 +68,7 @@ const (
 // by polling the operation until done. The executor bounds the whole loop by
 // ToolExecTimeout (~180s) via ctx, so these only shape the backoff.
 const (
+	defaultYandexHTTPTimeout     = 30 * time.Second
 	defaultYandexPollInterval    = 1 * time.Second
 	defaultYandexMaxPollInterval = 5 * time.Second
 )
@@ -154,7 +157,7 @@ type YandexARTGenerator struct {
 
 // NewYandexARTGenerator builds a generator backed by a real *http.Client.
 func NewYandexARTGenerator(cfg Config) *YandexARTGenerator {
-	return newYandexARTGenerator(&http.Client{}, cfg)
+	return newYandexARTGenerator(&http.Client{Timeout: defaultYandexHTTPTimeout}, cfg)
 }
 
 // newYandexARTGenerator is the seam tests call with a fake httpDoer.
@@ -225,10 +228,8 @@ type yandexOpError struct {
 }
 
 // Generate submits the prompt, polls the operation to completion, decodes the
-// base64 JPEG, enforces the byte cap, and stamps the static list price. A 4xx /
-// content-policy rejection surfaces as ErrUnsafePrompt (not retryable); a
-// 5xx/timeout/network error as ErrProvider. Style has no YandexART analog and
-// is accepted-and-ignored so the tool contract stays stable across providers.
+// base64 JPEG, enforces the byte cap, and stamps the static list price.
+// Style has no YandexART analog and is ignored.
 func (g *YandexARTGenerator) Generate(ctx context.Context, req Request) (*Result, error) {
 	size := mapSize(req.Size)
 	if size == "" {
@@ -253,12 +254,9 @@ func (g *YandexARTGenerator) Generate(ctx context.Context, req Request) (*Result
 		return nil, err
 	}
 
-	data, decErr := base64.StdEncoding.DecodeString(image)
-	if decErr != nil {
-		return nil, fmt.Errorf("%w: decode image: %v", ErrProvider, decErr)
-	}
-	if int64(len(data)) > g.maxBytes {
-		return nil, fmt.Errorf("%w: %d bytes exceeds cap %d", ErrResultTooLarge, len(data), g.maxBytes)
+	data, err := decodeImage(image, g.maxBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Result{
@@ -310,13 +308,13 @@ func (g *YandexARTGenerator) submit(ctx context.Context, body yandexGenRequest) 
 // checks ctx before each request and between polls so a hung generation cannot
 // outlive the executor's ToolExecTimeout budget.
 func (g *YandexARTGenerator) poll(ctx context.Context, opID string) (string, error) {
-	url := yandexOperationBaseURL + "/operations/" + opID
+	pollURL := yandexOperationBaseURL + "/operations/" + url.PathEscape(opID)
 	interval := g.pollInterval
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("%w: image generation timed out: %v", ErrProvider, err)
 		}
-		httpReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+		httpReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, http.NoBody)
 		if rErr != nil {
 			return "", fmt.Errorf("%w: build poll request: %v", ErrProvider, rErr)
 		}
@@ -348,9 +346,16 @@ func (g *YandexARTGenerator) do(req *http.Request) (*yandexOperation, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, g.maxBytes*2+pollResponseOverheadBytes))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	limit := int64(base64.StdEncoding.EncodedLen(int(g.maxBytes))) + pollResponseOverheadBytes
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, yandexStatusError(resp.StatusCode, string(raw))
+	}
+	if readErr != nil {
+		return nil, classifyYandexErr(readErr)
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrResultTooLarge, limit)
 	}
 	var op yandexOperation
 	if uErr := json.Unmarshal(raw, &op); uErr != nil {
@@ -396,14 +401,8 @@ func classifyYandexErr(err error) error {
 	return fmt.Errorf("%w: %v", ErrProvider, err)
 }
 
-// yandexStatusError maps a non-2xx HTTP status onto a sentinel: a 4xx (content
-// policy, bad request, auth) is non-retryable → ErrUnsafePrompt; a 5xx is
-// transient → ErrProvider. Mirrors classifyOpenAIErr's status split.
 func yandexStatusError(status int, body string) error {
-	if status >= 400 && status < 500 {
-		return fmt.Errorf("%w: yandexart http %d: %s", ErrUnsafePrompt, status, truncateBody(body))
-	}
-	return fmt.Errorf("%w: yandexart http %d: %s", ErrProvider, status, truncateBody(body))
+	return fmt.Errorf("%w: yandexart http %d: %s", imageStatusError(status), status, truncateBody(body))
 }
 
 // classifyYandexOpError maps a done-operation gRPC error code onto a sentinel.
@@ -420,7 +419,11 @@ func classifyYandexOpError(code int, msg string) error {
 // truncateBody bounds a provider-supplied string kept in a returned error.
 func truncateBody(s string) string {
 	if len(s) > yandexOpErrorBodyMax {
-		return s[:yandexOpErrorBodyMax]
+		end := yandexOpErrorBodyMax
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
 	}
 	return s
 }

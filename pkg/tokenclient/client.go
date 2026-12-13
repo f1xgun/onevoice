@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,6 +19,11 @@ import (
 // unavailable (broker down, late-joining pod), a deleted integration's token
 // can linger in an agent cache for at most this long.
 const defaultCacheTTL = 30 * time.Second
+
+const (
+	maxTokenRespBytes = 1 << 20
+	expiryMargin      = 5 * time.Minute
+)
 
 type TokenResponse struct {
 	IntegrationID    string                 `json:"integration_id"`
@@ -40,8 +46,9 @@ type Client struct {
 	httpClient *http.Client
 	cacheTTL   time.Duration
 
-	mu    sync.RWMutex
-	cache map[string]cacheEntry
+	mu              sync.RWMutex
+	cache           map[string]cacheEntry
+	invalidationGen uint64
 }
 
 // New constructs a token client. When mTLS is enabled
@@ -96,11 +103,11 @@ func (c *Client) GetToken(ctx context.Context, businessID, platform, externalID,
 	c.mu.RLock()
 	if entry, ok := c.cache[key]; ok {
 		if time.Since(entry.fetchedAt) < c.cacheTTL && !tokenExpiringSoon(entry.token) {
-			tk := *entry.token
 			c.mu.RUnlock()
-			return &tk, nil
+			return cloneToken(entry.token), nil
 		}
 	}
+	genBefore := c.invalidationGen
 	c.mu.RUnlock()
 
 	u := fmt.Sprintf("%s/internal/v1/tokens?business_id=%s&platform=%s&external_id=%s&reason=%s",
@@ -136,23 +143,59 @@ func (c *Client) GetToken(ctx context.Context, businessID, platform, externalID,
 	}
 
 	var token TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&token); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenRespBytes)).Decode(&token); err != nil {
 		return nil, fmt.Errorf("tokenclient: decode response: %w", err)
 	}
 
-	cached := token
 	c.mu.Lock()
-	c.cache[key] = cacheEntry{token: &cached, fetchedAt: time.Now()}
+	// A revoke during the request makes this response unsafe to cache.
+	if c.invalidationGen == genBefore {
+		c.cache[key] = cacheEntry{token: &token, fetchedAt: time.Now()}
+	}
 	c.mu.Unlock()
 
-	return &token, nil
+	return cloneToken(&token), nil
 }
 
 func tokenExpiringSoon(t *TokenResponse) bool {
-	if t.ExpiresAt == nil {
-		return false
+	return (t.ExpiresAt != nil && time.Until(*t.ExpiresAt) < expiryMargin) ||
+		(t.UserToken != "" && t.UserTokenExpires != nil && time.Until(*t.UserTokenExpires) < expiryMargin)
+}
+
+func cloneToken(t *TokenResponse) *TokenResponse {
+	out := *t
+	if t.ExpiresAt != nil {
+		expiry := *t.ExpiresAt
+		out.ExpiresAt = &expiry
 	}
-	return time.Until(*t.ExpiresAt) < 5*time.Minute
+	if t.UserTokenExpires != nil {
+		expiry := *t.UserTokenExpires
+		out.UserTokenExpires = &expiry
+	}
+	if t.Metadata != nil {
+		out.Metadata = cloneJSON(t.Metadata).(map[string]any)
+	}
+	return &out
+}
+
+// JSON metadata can contain nested maps and arrays, both mutable.
+func cloneJSON(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = cloneJSON(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneJSON(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // Invalidate drops cached tokens for an integration so a subsequent GetToken
@@ -165,6 +208,7 @@ func tokenExpiringSoon(t *TokenResponse) bool {
 func (c *Client) Invalidate(businessID, platform, externalID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.invalidationGen++
 	if externalID != "" {
 		delete(c.cache, cacheKey(businessID, platform, externalID))
 		return

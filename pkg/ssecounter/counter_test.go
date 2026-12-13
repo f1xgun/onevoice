@@ -260,3 +260,22 @@ func TestSSECounter_ReleaseAfterKeyExpired_NoNegativeNoLeak(t *testing.T) {
 	assert.Equal(t, "1", val,
 		"after a missed-key release, the next acquire must start from 0 -> 1, not from a negative residue")
 }
+
+func TestSSECounter_RejectedRetriesDoNotExtendTTL(t *testing.T) {
+	rdb, mr := newRedis(t)
+	c := ssecounter.New(rdb, 1, ratelimit.Policy{})
+	uid := uuid.New()
+	key := "sse:user:" + uid.String() + ":active"
+	release, err := c.Acquire(t.Context(), uid, "free")
+	require.NoError(t, err)
+	defer release()
+	mr.FastForward(ssecounter.MinKeyTTL - time.Second)
+	for range 3 {
+		rejected, err := c.Acquire(t.Context(), uid, "free")
+		require.ErrorIs(t, err, ssecounter.ErrConcurrencyExceeded)
+		rejected()
+		assert.Equal(t, time.Second, mr.TTL(key))
+	}
+	mr.FastForward(time.Second)
+	assert.False(t, mr.Exists(key))
+}

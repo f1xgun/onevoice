@@ -172,6 +172,21 @@ func TestRekeyRow_LegacyPath(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestRekeyRow_LegacyPartialFailure(t *testing.T) {
+	enc, err := crypto.NewEncryptor(make([]byte, crypto.AES256KeyLen))
+	require.NoError(t, err)
+	ct, err := enc.Encrypt([]byte("access"))
+	require.NoError(t, err)
+	row := domain.Integration{
+		ID: uuid.New(), Platform: "telegram", EncryptedAccessToken: ct,
+		EncryptedRefreshToken: []byte("bad"),
+	}
+	repo := &fakeRepo{rows: []domain.Integration{row}}
+	r := NewRekeyer(repo, testEnvelope(t), enc, nil, 1, 100, 1, false, discardLogger())
+	require.ErrorIs(t, r.rekeyRow(t.Context(), nil, row), crypto.ErrInvalidCiphertext)
+	assert.Nil(t, repo.rows[0].WrappedDEK)
+}
+
 func TestRekeyRow_EnvelopePath(t *testing.T) {
 	kFake := kmsfake.New()
 	envV1 := crypto.NewEnvelope(kFake, nil, "key-id", map[string]int16{"1": 1})
